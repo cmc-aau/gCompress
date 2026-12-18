@@ -579,7 +579,7 @@ read as before, and old binaries read new archives.
 | *E. coli* K-12 (genome 37 of 427) | 0.87 s, 2.11 GB | 0.68 s, 0.33 GB |
 | Last genome of that pack | 2.03 s, 2.11 GB | 1.91 s, 2.11 GB |
 | *Helicobacter* (2,903 genomes, 4.8 GB) to gzip-1 files, 32 threads | 13.39 s | 6.63 s |
-| Campylobacterales (14,392 genomes, 25.9 GB) into a pipe, 32 threads | 18.2–22.2 s over six runs | 14.9–16.4 s over two runs |
+| Campylobacterales (14,392 genomes, 25.9 GB) into a pipe, 32 threads | 18.2–22.2 s over six runs | 14.9–16.4 s over two runs; five later runs at the default thread count gave 15.8–23.8 s (§15.3), so over all seven the median is 16.2 s |
 | Campylobacterales verify (67 packs), 32 threads | 11.5–14.5 s over five runs | 12.8–14.6 s over four runs |
 | Full R232 verify (901,341 genomes), 48 threads | 1,046 s, 45,507 CPU-s, 26.8 GB peak | 1,030 s, 43,132 CPU-s, 32.3 GB peak |
 
@@ -594,3 +594,85 @@ M5 run is scheduling variation or an effect of these changes was not established
 
 Both full verifies passed for all 901,341 genomes with the changed decode path (`bench/review/r232_verify_after_fixes.log`
 for the final binary, `r232_verify_parallel_render_everywhere.log` for the first version).
+
+## 15. `info` and framed output (2026-12-18)
+
+Two quality-of-life items from the review. Neither changes the format or the decode path.
+
+### 15.1 `gcompress info`
+
+One screen about an archive, computed from the catalogue alone; no pack is read. On R232 it takes 0.44 s and 231 MB,
+which is the cost of opening the catalogue. The README shows the output.
+
+| Line | Source |
+|---|---|
+| Created, tool, versions | catalogue strings, superblock version, catalogue version |
+| Build, Append | the `params` string, one line per append; the codec's tuning constants are shown as `{…}` (`stats` prints them in full) |
+| Genomes, Taxa, Largest | genome table and the taxonomy strings still in use; ranks are counted by their `d__` … `s__` prefixes |
+| Sequence, FASTA, Archive | sums over the genome table; genomes stored verbatim have no base or contig counts and are reported on their own line |
+| Packs | packs that still hold genomes, split into packs of one species and pooled packs |
+| Unused | see below |
+
+Space that only a rebuild reclaims has three parts. Packs whose genomes were all removed are counted exactly (unless
+another pack still references them; those are listed separately as kept). For a pack that lost some genomes, the
+removed genomes' share is estimated by FASTA size, and the line then says "about". The catalogues and footers of
+earlier versions are exact: archive size minus superblock, packs, current catalogue and footer.
+
+New archives store `created` and the time of each append as ISO 8601 UTC. Earlier builds stored the debug form of
+`SystemTime`; `info` converts it, so old archives show the same thing.
+
+### 15.2 `extract --tar` and `--tag-headers`
+
+`extract -c` gave no way to tell which genome a contig came from.
+
+`--tar` writes a ustar stream to stdout: per genome a 512-byte header (name `<accession>.fna[.gz]`, mode 0644, owner
+0, modification time = the archive's creation time), the genome's bytes, and zero padding to 512 bytes. The stream
+ends with two zero blocks and is padded to a multiple of 10,240 bytes, as tar writers do. Sizes of 8 GiB and over use
+the GNU base-256 size field. The overhead on Campylobacterales is 11 MB in 25.86 GB (0.04%). Member order is the
+order in which packs finish decoding, as for `-c`. It uses the same writer thread as `-c`, with no dependency added
+(the header writer is 60 lines in `src/tar.rs`).
+
+Tar readers treat end of input between two members as a normal end of archive, so a stream cut short by a decode
+error would be accepted as complete by `tar -x` in a shell without `pipefail`. When a genome fails, the writer
+therefore ends the stream with a header for a member `EXTRACT_FAILED` and none of its bytes. GNU tar then exits 2
+with "Unexpected EOF in archive" and Python's `tarfile` raises `ReadError`; `gcompress` itself exits 1 as before.
+
+`--tag-headers[=SEP]` inserts the accession and a separator (default `|`) after the `>` of every header line, for any
+output mode. The separator may not contain whitespace, so the accession stays part of the sequence name.
+
+### 15.3 Checks and cost
+
+| Check | Result |
+|---|---|
+| `--tar` against `-O` (19 *Arcobacter* genomes), read by GNU tar | identical files |
+| Same, read by Python `tarfile` in stream mode | 19 members, identical |
+| `--tar --gzip 1` | members decompress to the `-O` files |
+| `--tag-headers`, tags removed again | identical to the `-O` files; 2,015 headers tagged |
+| Corrupt pack, `--tar \| tar -x` | `gcompress` exits 1, `tar` exits 2 |
+| `--tar \| head -c 2000` | exits 0 (closed pipe) |
+| All of Campylobacterales through `--tar \| tar -t` | 14,392 members |
+| `tests/cli.rs` | builds, appends with a removal, and checks `info`, `--tar`, `--tar --gzip`, `--tag-headers` and the failed stream through the binary |
+
+Campylobacterales from R232 (14,392 genomes, 25.86 GB), default thread count (96 cores):
+
+| Output | To `/dev/null` | Into a pipe (`\| wc -c`) |
+|---|---|---|
+| `-c`, binary before this section | 10.3–11.0 s (3 runs) | 15.8–23.8 s (5 runs) |
+| `-c` | 10.0–10.6 s (5 runs) | 17.9–22.3 s (7 runs) |
+| `--tar` | 9.7–10.1 s (2 runs) | 15.2–24.6 s (7 runs) |
+| `-c --tag-headers` | 10.4–11.2 s (2 runs) | not timed |
+| `--tar --gzip 1` | 11.1–11.6 s (2 runs) | not timed |
+
+Tar framing costs nothing measurable. Pipe times on this shared host spread over 9 s for the same binary and
+command, which is more than any difference between the rows; the two-run "after" figure first recorded in §14.2
+(14.9–16.4 s) understated that spread, and the row there now says so.
+
+### 15.4 Three small fixes (B8, B9, B11)
+
+| Problem | Now |
+|---|---|
+| A `--taxon` that matched nothing gave a warning and exit code 0 (B8) | It counts like a missing accession: exit code 1. `extract` still writes what the other selections matched. |
+| `extract --list` read `#` lines as accessions (B9) | `--list`, `append --remove` and `--order` share one reader: first tab-separated field, blank lines and `#` lines skipped. |
+| `append --remove` of an unknown accession was silent, and an append with nothing to do wrote a new catalogue, 31 MB each time on R232 (B11) | Unknown removals are named in a warning (exit code stays 0). An append that adds, removes and reclassifies nothing leaves the file untouched. |
+
+41 tests pass (32 unit, 9 integration) and clippy is clean.

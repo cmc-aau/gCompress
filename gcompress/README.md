@@ -39,19 +39,80 @@ gcompress -t 64 extract gtdb.gcz --all -O out/                 # one <accession>
 gcompress extract gtdb.gcz --all --gzip 6 -O out/              # ... as .fna.gz
 gcompress extract gtdb.gcz --taxon g__Escherichia -c > esch.fna
 gcompress extract gtdb.gcz --taxon g__Escherichia -c --gzip 6 > esch.fna.gz   # one gzip member per genome
+gcompress extract gtdb.gcz --taxon g__Escherichia --tar | tar -xf - -C out/   # tar stream, one member per genome
+gcompress extract gtdb.gcz --taxon g__Escherichia -c --tag-headers > esch.fna # ">GCF_000005845.2|NC_000913.3 ..."
 gcompress extract gtdb.gcz --genome GCF_000005845.2 -c
 gcompress extract gtdb.gcz --list accessions.txt -O out/ --verify
 gcompress extract gtdb.gcz --all --null                        # decode throughput test
 
+gcompress info  gtdb.gcz                                       # one-screen summary (below)
 gcompress list  gtdb.gcz --taxon "s__Escherichia coli" --long
 gcompress taxa  gtdb.gcz -r g                                  # genomes and packs per genus
-gcompress stats gtdb.gcz
+gcompress stats gtdb.gcz                                       # key/value lines, per-stream sizes, full parameters
 gcompress verify gtdb.gcz                                      # decode everything, check MD5s
 ```
 
 Taxon queries match one rank exactly (`g__Escherichia`, `s__Escherichia coli`) or a `;`-separated
 prefix of the full taxonomy string. Accessions may carry GTDB's `RS_`/`GB_` prefixes.
-A requested accession that is missing gives exit code 1.
+A requested accession that is missing, or a taxon with no genomes, gives a warning and exit code 1;
+whatever else was selected is still extracted. List files (`--list`, `--remove`, `--order`) hold
+one accession per line in the first tab-separated column; blank lines and lines starting with `#`
+are skipped. An `append` with nothing to add, remove or reclassify leaves the archive untouched.
+
+### What is in an archive
+
+`gcompress info` reads only the catalogue (0.4 s for all of GTDB R232):
+
+```text
+Archive        r232.gcz
+Created        2026-12-18T04:00:10Z, by gcompress 0.1.0 (container v1, catalogue v1)
+Build          min_pack_bases=200000000 max_pack_bases=2000000000 seq_codec=gseq anchors=0 MatchParams {…} order=r232_order.txt
+
+Genomes        901,341 (Archaea 22,343, Bacteria 878,998)
+Taxa           2 domains, 197 phyla, 645 classes, 2,351 orders, 6,747 families, 37,503 genera, 199,923 species
+Largest        s__Escherichia coli (36,408), s__Klebsiella pneumoniae (28,487), s__Salmonella enterica (21,527)
+Sequence       3.23 Tbp (128,195,961 contigs)
+FASTA          3.28 TB
+Archive        133.43 GB (24.6x smaller, 0.331 bits per base, 148.03 kB per genome)
+
+Packs          8,946 (median 13.57 MB, largest 43.11 MB)
+  one species  2,032 packs, 452,813 genomes, 1.86 TB -> 12.19 GB (152.6x)
+  pooled       6,914 packs, 448,528 genomes, 1.42 TB -> 121.21 GB (11.7x)
+
+Unused         none
+```
+
+After `append`, it adds one `Append` line per update, the number of packs that reference another
+pack, and what `Unused` is made of: packs whose genomes were all removed (exact), the removed
+genomes' share of packs that still hold others (an estimate, by FASTA size), and the catalogues of
+earlier versions (exact). It also reports a stale tail left by an interrupted append.
+
+### Keeping genomes apart in a stream
+
+`extract -c` concatenates genomes, in no fixed order, with nothing to mark where one ends. Two
+options keep them apart:
+
+* `--tar` writes a tar stream to stdout with one `<accession>.fna` member per genome
+  (`<accession>.fna.gz` with `--gzip`), byte for byte what `-O` would write. Any tar reader can
+  consume it as it arrives:
+
+  ```python
+  import subprocess, tarfile
+  p = subprocess.Popen(["gcompress", "extract", "gtdb.gcz", "--taxon", "g__Escherichia", "--tar"], stdout=subprocess.PIPE)
+  with tarfile.open(fileobj=p.stdout, mode="r|") as tar:
+      for member in tar:                       # member.name is "<accession>.fna"
+          fasta = tar.extractfile(member).read()
+  if p.wait() != 0:
+      raise RuntimeError("gcompress failed")
+  ```
+
+  If a genome cannot be decoded, the stream ends with a member named `EXTRACT_FAILED` whose bytes
+  are missing, so `tar` and `tarfile` fail with an unexpected-end-of-archive error instead of
+  returning some of the genomes as if they were all.
+* `--tag-headers[=SEP]` puts the accession and a separator (default `|`) in front of every
+  sequence name, for tools that read FASTA: `>NC_000913.3 ...` becomes
+  `>GCF_000005845.2|NC_000913.3 ...`. It applies to `-c`, `--tar` and `-O` alike. The output is
+  then no longer the stored file byte for byte (`--verify` still checks the stored bytes).
 
 ## Format (v1)
 

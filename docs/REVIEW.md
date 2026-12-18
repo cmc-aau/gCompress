@@ -2,9 +2,12 @@
 
 Scope: all gCompress source (`gcompress/src`, about 5,000 lines), the R232 archive built in M5,
 and the sources of AGC, MBGC, Hecate, MiniPhy and PhyloPack. Nothing in the repository was
-changed; every experiment ran on a scratch copy.
+changed during the review; every experiment ran on a scratch copy. Work done since then is
+recorded in the **Now** column of each table.
 
-How to read the status column:
+Each finding has two markers.
+
+**Evidence** says how the finding was established at review time:
 
 - **confirmed**: I reproduced it with the release binary or measured it.
 - **agent**: reproduced by the independent bug-hunt agent in a scratch copy (fuzz or unit test);
@@ -12,26 +15,47 @@ How to read the status column:
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-## Status after the review
+**Now** says where it stands (last updated 2026-12-18):
 
-Fixed on 2026-12-18 (details and before/after timings in [DESIGN.md](DESIGN.md) §14):
-B1–B7, B10, B14–B17, B19, Q1–Q3 and S3, plus `build --verify` and `gcompress repair`.
+- **fixed** or **done**: in the code, with the check that was made.
+- **partly**: some of it is in the code; the cell says which part is left.
+- **open**: nothing has been done.
 
-Still open: B8, B9, B11–B13, B18, Q4–Q7, S4, S5, everything in section 3, and the features in
-section 6 other than `--verify`, `--force`, temp-and-rename, `repair` and `--gzip` with `--stdout`.
+The findings themselves, and the file and line references in them, describe the code as it was
+reviewed.
 
-The tables below describe the code as it was reviewed.
+## Status at a glance
+
+| Section | Addressed | Open |
+|---|---|---|
+| 2. Bugs (19) | 16: B1–B11, B14–B17, B19. All four data-loss cases are among them. | 3: B12, B13, B18 |
+| 3. Compression | none | all of it |
+| 4. Queries (7) | 3: Q1, Q2, Q3 | 4: Q4, Q5, Q6, Q7 |
+| 5. Streaming (5) | S3; S2 in part | S4, S5 (S1 is advice on usage, not a change) |
+| 6. Features (24) | 11: `info`, readable timestamp, framing for `--stdout` (`--tar` and `--tag-headers`), `--gzip` with `--stdout`, non-zero exit for an empty taxon, `#` comments in `--list`, `build --verify`, safe overwrite (`.tmp` and rename), `--force`, input pre-flight, `repair` | 13, listed in section 6 |
+
+How far the addressed items were taken:
+
+- **Bug fixes, Q1–Q3 and S3** are finished: 5 regression tests added, 41 tests pass, clippy is
+  clean, and the full R232 archive verified with the fixed binary (901,341 genomes). Before
+  and after timings are in [DESIGN.md](DESIGN.md) §14 and the README is up to date.
+- **`info`, `--tar`, `--tag-headers` and the timestamp** were added later the same day. They
+  build, pass the tests and clippy, and were checked by hand on the Campylobacterales archives
+  (tar output against GNU tar and Python `tarfile`, byte for byte) and on R232 (`info` in
+  0.44 s; all 14,392 Campylobacterales genomes through `--tar | tar -t`). `tests/cli.rs` runs
+  them through the binary, and they are described in the README and in
+  [DESIGN.md](DESIGN.md) §15.
 
 ## 1. Summary
 
-| Area | Result |
-|---|---|
-| Data integrity | No encoder/decoder asymmetry found. About 330,000 fuzz iterations and 26 odd FASTA files round-tripped; the full R232 archive verified (901,341 MD5s). |
-| Bugs | One real data-loss case with a narrow trigger (`--anchors` with genomes that have no ACGT). Append is not crash-safe. `build` destroys an existing output on failure. Accessions are used as file names unchecked. Several panics on bad input. |
-| Compression | The cheap knobs are nearly exhausted: four ideas tested here gave 0.0–0.2%. The remaining headroom is literal coding in pooled packs (91% of the archive). |
-| Taxon and genome queries | Two small changes cut a 2 GB species pack from 7.9 s to 2.7 s (verify, 16 threads) and a gzip taxon extract from 13.3 s to 8.4 s. Single-genome queries waste a 2 GB allocation and 0.34 s on the catalogue. |
-| Streaming everything | About 80% of CPU time is literal decoding in pooled packs at 38 MB/s per thread. It scales with threads; going faster per thread needs a codec change. |
-| Quality of life | The largest gaps are an `info` summary, framing for `--stdout`, contig-level listing, safe overwrite, and a repair path for append. |
+| Area | Result of the review | Now |
+|---|---|---|
+| Data integrity | No encoder/decoder asymmetry found. About 330,000 fuzz iterations and 26 odd FASTA files round-tripped; the full R232 archive verified (901,341 MD5s). | Full R232 verify repeated with the fixed binary: OK. |
+| Bugs | One real data-loss case with a narrow trigger (`--anchors` with genomes that have no ACGT). Append is not crash-safe. `build` destroys an existing output on failure. Accessions are used as file names unchecked. Several panics on bad input. | All of these are fixed. Six lesser bugs are open (B8, B9, B11–B13, B18). |
+| Compression | The cheap knobs are nearly exhausted: four ideas tested here gave 0.0–0.2%. The remaining headroom is literal coding in pooled packs (91% of the archive). | Unchanged. |
+| Taxon and genome queries | Two small changes cut a 2 GB species pack from 7.9 s to 2.7 s (verify, 16 threads) and a gzip taxon extract from 13.3 s to 8.4 s. Single-genome queries waste a 2 GB allocation and 0.34 s on the catalogue. | Both changes and the allocation fix are in: 7.93 s to 2.61 s, 13.39 s to 6.63 s, and 2.11 GB to 0.23 GB resident. The 0.34 s catalogue load remains (Q5). |
+| Streaming everything | About 80% of CPU time is literal decoding in pooled packs at 38 MB/s per thread. It scales with threads; going faster per thread needs a codec change. | Unchanged, as expected: full verify 1,046 s before, 1,030 s after. Output into a pipe is faster (S3). |
+| Quality of life | The largest gaps are an `info` summary, framing for `--stdout`, contig-level listing, safe overwrite, and a repair path for append. | All done except contig-level listing. |
 
 ## 2. Bugs
 
@@ -40,52 +64,55 @@ passed `verify`.
 
 ### 2.1 Data loss or an unusable archive
 
-| # | Problem | Trigger | Status |
-|---|---|---|---|
-| B1 | `build --anchors N` can write a pack the decoder rejects (`bad gseq block count`). The encoder makes one block per non-anchor genome, including genomes with no ACGT; the decoder rejects more blocks than symbols plus one ([gseq/mod.rs:660](../gcompress/src/gseq/mod.rs)). | A pack with more non-anchor genomes than ACGT symbols: one species holding `>a\nA\n` plus four non-FASTA files, `--anchors 1`. Real genome packs cannot reach it. | confirmed |
-| B2 | `append` is not crash-safe. New packs go after the old footer and `open` only looks for a footer at end of file, so a killed append leaves `archive footer missing`. Old data is intact but the old length is stored nowhere. | SIGKILL, OOM kill, power loss or Ctrl-C during append. Each new pack decodes its reference pack, so OOM is plausible. | confirmed (trailing bytes after the footer make the archive unopenable; the agent also killed a live append) |
-| B3 | `build` truncates an existing output file before reading any input, and leaves a partial file on failure. | Any failed build onto an existing archive. A bad path in the TSV left a 16-byte file where a 2.7 MB archive had been. | confirmed |
-| B4 | Two appends to one archive at the same time write at the same offset; there is no lock. | Two concurrent `append` runs. | reading |
+| # | Problem | Trigger | Evidence | Now |
+|---|---|---|---|---|
+| B1 | `build --anchors N` can write a pack the decoder rejects (`bad gseq block count`). The encoder makes one block per non-anchor genome, including genomes with no ACGT; the decoder rejects more blocks than symbols plus one ([gseq/mod.rs:660](../gcompress/src/gseq/mod.rs)). | A pack with more non-anchor genomes than ACGT symbols: one species holding `>a\nA\n` plus four non-FASTA files, `--anchors 1`. Real genome packs cannot reach it. | confirmed | **fixed**. The decoder's bound now follows the size of the block table, so the archive that was unreadable verifies and extracts. Test `anchors_with_genomes_lacking_acgt`. |
+| B2 | `append` is not crash-safe. New packs go after the old footer and `open` only looks for a footer at end of file, so a killed append leaves `archive footer missing`. Old data is intact but the old length is stored nowhere. | SIGKILL, OOM kill, power loss or Ctrl-C during append. Each new pack decodes its reference pack, so OOM is plausible. | confirmed (trailing bytes after the footer make the archive unopenable; the agent also killed a live append) | **fixed**. `open` falls back to the last complete footer and warns; the next `append` or `gcompress repair` removes the tail; a failed append truncates to the old length. Checked with `kill -9` on a live append: the repaired file was byte-identical to the original. Test `interrupted_append_is_recoverable`. |
+| B3 | `build` truncates an existing output file before reading any input, and leaves a partial file on failure. | Any failed build onto an existing archive. A bad path in the TSV left a 16-byte file where a 2.7 MB archive had been. | confirmed | **fixed**. `build` writes `<out>.tmp` and renames it, removes it on failure, and refuses an existing output without `--force`. Test `failed_build_keeps_existing_archive`. |
+| B4 | Two appends to one archive at the same time write at the same offset; there is no lock. | Two concurrent `append` runs. | reading | **fixed**. `append` takes an exclusive lock before it reads the catalogue; a second append fails with "is being modified by another gcompress process". The lock is advisory: on a file system without lock support it warns and carries on. |
 
-Suggested fixes:
+Suggested fixes, all of which are now in:
 
 - **B1**: make the encoder skip empty blocks or relax the decoder bound to the genome count.
-  Relaxing the decoder also makes any existing affected archive readable.
+  Relaxing the decoder also makes any existing affected archive readable. *(The decoder was
+  relaxed.)*
 - **B2**: let `open` scan backwards for the last valid footer (magic plus catalogue hash) when
   none is at end of file, and have `append` truncate stale bytes before it starts. Add a lock
-  file for B4.
-- **B3**: write to `<out>.tmp` and rename; refuse to overwrite without `--force`.
+  file for B4. *(Done; the lock is on the archive itself, not a separate file.)*
+- **B3**: write to `<out>.tmp` and rename; refuse to overwrite without `--force`. *(Done.)*
 - **All builds**: add `build --verify`, which decodes each pack after encoding it. B1 was only
   visible to a later `verify`. Decode is about five times faster than encode, so the cost is
-  modest.
+  modest. *(Done, for `build` and `append`.)*
 
 ### 2.2 Wrong behaviour on valid use
 
-| # | Problem | Status |
-|---|---|---|
-| B5 | Accessions become output file names unchecked ([main.rs:410](../gcompress/src/main.rs)). An accession `../escaped` wrote outside the target directory; `sub/dir` fails with a bare I/O error; an empty accession gives `.fna`. | confirmed |
-| B6 | A write error during `build` does not stop the workers: `w.write_all(..)?` returns without setting `abort` ([archive.rs:181](../gcompress/src/archive.rs)). A full disk is reported only after every remaining pack is encoded, which is hours at GTDB scale. | agent (measured on `/dev/full`); code confirmed |
-| B7 | Missing input files are found only when their pack is reached; the size estimate silently uses 0 ([plan.rs:52](../gcompress/src/plan.rs)). With B3 this means a typo costs the old archive. | confirmed |
-| B8 | `--taxon` that matches nothing warns and exits 0, so a pipeline cannot tell. | confirmed |
-| B9 | `--list` treats `#` lines as accessions, so a header line fails the run; `--remove` skips them. | confirmed |
-| B10 | `--gzip` is silently ignored with `--stdout`. | agent |
-| B11 | `--remove` of an unknown accession is silent. A no-op `append` still writes a new catalogue, which is 31 MB of dead space each time on R232. | agent |
-| B12 | A genome removed with `--prune` and later re-added is compressed again although its bytes are still in the old pack. | agent |
-| B13 | Pack limits surface late: a pack of 2^32 residues or more fails only when it is encoded. Sizes are a 3.4x guess for `.gz` inputs when the TSV has no size column. | reading |
+| # | Problem | Evidence | Now |
+|---|---|---|---|
+| B5 | Accessions become output file names unchecked ([main.rs:410](../gcompress/src/main.rs)). An accession `../escaped` wrote outside the target directory; `sub/dir` fails with a bare I/O error; an empty accession gives `.fna`. | confirmed | **fixed**. Accessions are checked when the genome table is read and again before `extract -O` or `--tar` writes anything. Test `rejects_unsafe_accessions`. |
+| B6 | A write error during `build` does not stop the workers: `w.write_all(..)?` returns without setting `abort` ([archive.rs:181](../gcompress/src/archive.rs)). A full disk is reported only after every remaining pack is encoded, which is hours at GTDB scale. | agent (measured on `/dev/full`); code confirmed | **fixed**. Any error in the writer now stops the workers. With a 4 MB file-size limit a build failed after 14.7 CPU-seconds, against 30.5 for the complete build. |
+| B7 | Missing input files are found only when their pack is reached; the size estimate silently uses 0 ([plan.rs:52](../gcompress/src/plan.rs)). With B3 this means a typo costs the old archive. | confirmed | **fixed**. `build` and `append` check every input before they start and list up to ten problems. |
+| B8 | `--taxon` that matches nothing warns and exits 0, so a pipeline cannot tell. | confirmed | **fixed**. A taxon with no genomes counts like a missing accession: `list` prints nothing and exits 1; `extract` writes what the other selections matched, then exits 1. Checked on R232. Test `empty_matches_list_comments_and_noop_append`. |
+| B9 | `--list` treats `#` lines as accessions, so a header line fails the run; `--remove` skips them. | confirmed | **fixed**. `--list`, `--remove` and `--order` share one reader: first tab-separated field, `RS_`/`GB_` prefix dropped, blank lines and lines starting with `#` skipped. A header line without `#` is still read as an accession. Same test. |
+| B10 | `--gzip` is silently ignored with `--stdout`. | agent | **fixed**. `--stdout --gzip` writes one gzip member per genome; the decompressed stream equals the plain one. |
+| B11 | `--remove` of an unknown accession is silent. A no-op `append` still writes a new catalogue, which is 31 MB of dead space each time on R232. | agent | **fixed**. `append` warns with the accessions to remove that are not in the archive (first ten named) and still exits 0, since a withdrawn genome that was never added is not an error. An append that adds, removes and reclassifies nothing writes nothing: a copy of the 12,233-genome archive stayed byte-identical. Same test. `info` reports the space held by earlier catalogues. |
+| B12 | A genome removed with `--prune` and later re-added is compressed again although its bytes are still in the old pack. | agent | open |
+| B13 | Pack limits surface late: a pack of 2^32 residues or more fails only when it is encoded. Sizes are a 3.4x guess for `.gz` inputs when the TSV has no size column. | reading | open |
 
 ### 2.3 Panics and aborts instead of errors
 
-| # | Input | Result | Status |
-|---|---|---|---|
-| B14 | One flipped byte in the 40-byte footer (it has no checksum) | `memory allocation of 9151314442816849610 bytes failed`, exit 134 | confirmed |
-| B15 | `extract --gzip 12` | assertion panic, leaves a 0-byte `.fna.gz` | confirmed |
-| B16 | `order --sketch 0`, `-k 0`, `-k 32` | `unwrap` on `None` or assertion | confirmed (`--sketch 0`) |
-| B17 | `order --leaf-max 0` | infinite recursion, stack overflow | confirmed |
-| B18 | Crafted length fields: `pos + n` wraps in the varint reader, `off + comp_len` wraps in the pack reader, unchecked `with_capacity` in the catalogue and pack directory | slice or capacity panic. Needs a file whose checksums still match, so a hostile archive or library use. | agent |
-| B19 | Partial decode lacks the residue-count check that full decode has; 10 of 80,000 mutated packs panicked in the single-genome path | panic | agent |
+| # | Input | Result | Evidence | Now |
+|---|---|---|---|---|
+| B14 | One flipped byte in the 40-byte footer (it has no checksum) | `memory allocation of 9151314442816849610 bytes failed`, exit 134 | confirmed | **fixed**. The footer's offset and length must agree with its own position before the catalogue is read, and the catalogue hash is then checked: "corrupt archive footer", exit 1. Test `corrupt_footer_is_an_error`. |
+| B15 | `extract --gzip 12` | assertion panic, leaves a 0-byte `.fna.gz` | confirmed | **fixed**: range 1–9 is checked when arguments are parsed. |
+| B16 | `order --sketch 0`, `-k 0`, `-k 32` | `unwrap` on `None` or assertion | confirmed (`--sketch 0`) | **fixed**: `-k` 1–31 and `--sketch` at least 1 are checked when arguments are parsed. |
+| B17 | `order --leaf-max 0` | infinite recursion, stack overflow | confirmed | **fixed**: `--leaf-max` must be at least 2. |
+| B18 | Crafted length fields: `pos + n` wraps in the varint reader, `off + comp_len` wraps in the pack reader, unchecked `with_capacity` in the catalogue and pack directory | slice or capacity panic. Needs a file whose checksums still match, so a hostile archive or library use. | agent | open |
+| B19 | Partial decode lacks the residue-count check that full decode has; 10 of 80,000 mutated packs panicked in the single-genome path | panic | agent | **fixed**: the same check and a bounds-checked slice are in the partial path. The mutation fuzz has not been rerun. |
 
 Fix for the group: checksum the footer, use checked arithmetic and bounded allocation in the
-readers, and validate CLI ranges with clap.
+readers, and validate CLI ranges with clap. *(The ranges are validated. The footer is
+validated without a new checksum, so the format is unchanged. Checked arithmetic and bounded
+allocation in the readers are the open part, B18.)*
 
 ### 2.4 Checked and found sound
 
@@ -100,6 +127,8 @@ readers, and validate CLI ranges with clap.
 - `order` output is identical at 1 and 16 threads.
 
 ## 3. Compression
+
+Nothing in this section has been acted on. The archive format and the encoder are as reviewed.
 
 ### 3.1 Where the bytes are (R232, 133.43 GB)
 
@@ -118,15 +147,17 @@ coded as literals, literals take 81% of the bytes at 1.46 bits each, and the ave
 
 ### 3.2 Tested in this review
 
-| Idea | Source | Result | Verdict |
-|---|---|---|---|
-| Reference pack for pooled packs (neighbouring or unrelated pack as an indexed prefix) | AGC, Hecate `-R` | −0.10% to +0.14% | no gain |
-| Reverse-complement updates of the order-12 context | Hecate | −0.004%, decode 21% slower | no gain |
-| Larger or higher-order literal tables (up to order 24, 2^24 entries) | Hecate, M3 sweeps | within ±0.05%, decode up to 2x slower | no gain |
-| Header stream: split accession (delta-coded) from the description | AGC, MBGC | −27% with zstd, −39% with xz, on 145,899 Helicobacter headers | about 0.2–0.3 GB on R232 (0.2%) |
-| Larger pooled packs (M5 numbers) | MiniPhy, PhyloPack | −0.7% at 400 Mbp, −1.7% at 1 Gbp on Campylobacterales | real, but pooled single-genome queries slow down in proportion |
+| Idea | Source | Result | Verdict | Now |
+|---|---|---|---|---|
+| Reference pack for pooled packs (neighbouring or unrelated pack as an indexed prefix) | AGC, Hecate `-R` | −0.10% to +0.14% | no gain | dropped |
+| Reverse-complement updates of the order-12 context | Hecate | −0.004%, decode 21% slower | no gain | dropped |
+| Larger or higher-order literal tables (up to order 24, 2^24 entries) | Hecate, M3 sweeps | within ±0.05%, decode up to 2x slower | no gain | dropped |
+| Header stream: split accession (delta-coded) from the description | AGC, MBGC | −27% with zstd, −39% with xz, on 145,899 Helicobacter headers | about 0.2–0.3 GB on R232 (0.2%) | open |
+| Larger pooled packs (M5 numbers) | MiniPhy, PhyloPack | −0.7% at 400 Mbp, −1.7% at 1 Gbp on Campylobacterales | real, but pooled single-genome queries slow down in proportion | open; a `build` option today (`--min-pack-bases`), default unchanged |
 
 ### 3.3 Untested, in order of expected value
+
+All five are open.
 
 1. **Several alignment experts for literals.** Today one diagonal predicts each literal. In
    packs with many species per genus (762 Gbp, 61 GB) a second and third homologue often exist.
@@ -146,7 +177,7 @@ only order and batch.
 
 ## 4. Taxon and single-genome queries
 
-### 4.1 Measured stage costs (one thread)
+### 4.1 Measured stage costs (one thread, as reviewed)
 
 | Pack | sym buffer | token decode | symbols to ASCII | render | MD5 (verify only) |
 |---|---|---|---|---|---|
@@ -157,34 +188,52 @@ Single-genome times on R232: first genome of pack 592 0.80 s, last 2.03 s, both 
 resident; first genome of a pooled pack 0.59 s, last 2.99 s. Opening the catalogue takes
 0.34 s and 231 MB of every query.
 
+After Q1–Q3 (same archive, same host):
+
+| Query | Before | After |
+|---|---|---|
+| Pack 592, extract, 1 thread | 4.13 s | 2.51 s |
+| Pack 592, extract with MD5 check, 16 threads | 7.93 s | 2.61 s |
+| First genome of pack 592 | 0.80 s, 2.11 GB | 0.59 s, 0.23 GB |
+| *E. coli* K-12 (early in pack 592) | 0.87 s, 2.11 GB | 0.67–0.68 s, 0.33 GB |
+| Last genome of pack 592 | 2.03 s, 2.11 GB | 1.91 s, 2.11 GB |
+| *Helicobacter*, 2,903 genomes to gzip-1 files, 32 threads | 13.39 s | 6.63 s |
+| Campylobacterales verify | 11.5–14.5 s | 12.8–14.6 s (no change) |
+
 ### 4.2 Improvements
 
-| # | Change | Effect | Status |
-|---|---|---|---|
-| Q1 | Vectorisable symbol-to-ASCII conversion in `join_in_place` (arithmetic instead of a table lookup) | 1.98 s to 0.43 s on pack 592; whole-pack extract 4.2 s to 2.7 s. No format change. | confirmed in prototype, tests pass |
-| Q2 | Render, MD5, gzip and write genomes of a pack in parallel (`render_members` is serial today) | Pack 592 verify at 16 threads 7.9 s to 4.3 s, and to 2.7 s with Q1; *Helicobacter* gzip extract (2,903 genomes) 13.3 s to 8.4 s. Plain-file extract is unchanged because it is decode-bound. Must not be applied to `--stdout` as is: see S3. | confirmed in prototype |
-| Q3 | Partial decode allocates and zeroes the whole pack's symbol buffer; size it to the last needed position instead | Removes 2.1 GB resident and about 0.3 s of system time per single-genome query in a large pack. | reading; the 2.1 GB and 0.3 s are measured |
-| Q4 | Always stop decoding at the last wanted genome, not only when fewer than half the pack is wanted | A species at the front of a pooled pack stops early. | reading |
-| Q5 | Catalogue index for point lookups: sorted accession table and lazy sections | Removes most of the 0.34 s, which is 40% of the fastest single-genome query. Needs a catalogue format addition. | unmeasured |
-| Q6 | Emit each genome as soon as its symbols are decoded | Lower latency and peak memory for taxon queries; overlaps Q2. | unmeasured |
-| Q7 | Put the species representative first in each pack | The commonest single-genome query stops earliest. Compression effect expected near zero. | unmeasured |
+| # | Change | Effect | Evidence | Now |
+|---|---|---|---|---|
+| Q1 | Vectorisable symbol-to-ASCII conversion in `join_in_place` (arithmetic instead of a table lookup) | 1.98 s to 0.43 s on pack 592; whole-pack extract 4.2 s to 2.7 s. No format change. | confirmed in prototype, tests pass | **done**. Whole-pack extract 4.13 s to 2.51 s. Unit test `to_ascii_matches_table`. |
+| Q2 | Render, MD5, gzip and write genomes of a pack in parallel (`render_members` is serial today) | Pack 592 verify at 16 threads 7.9 s to 4.3 s, and to 2.7 s with Q1; *Helicobacter* gzip extract (2,903 genomes) 13.3 s to 8.4 s. Plain-file extract is unchanged because it is decode-bound. Must not be applied to `--stdout` as is: see S3. | confirmed in prototype | **done**, for queries that touch fewer packs than there are threads. With more packs it is switched off: on all of R232 it raised peak memory from 27 GB to 45 GB for no gain in time. |
+| Q3 | Partial decode allocates and zeroes the whole pack's symbol buffer; size it to the last needed position instead | Removes 2.1 GB resident and about 0.3 s of system time per single-genome query in a large pack. | reading; the 2.1 GB and 0.3 s are measured | **done**. First genome of pack 592: 2.11 GB to 0.23 GB resident, 0.80 s to 0.59 s. A genome at the end of a pack still needs the whole buffer. |
+| Q4 | Always stop decoding at the last wanted genome, not only when fewer than half the pack is wanted | A species at the front of a pooled pack stops early. | reading | open |
+| Q5 | Catalogue index for point lookups: sorted accession table and lazy sections | Removes most of the 0.34 s, which is 40% of the fastest single-genome query. Needs a catalogue format addition. | unmeasured | open |
+| Q6 | Emit each genome as soon as its symbols are decoded | Lower latency and peak memory for taxon queries; overlaps Q2. | unmeasured | open |
+| Q7 | Put the species representative first in each pack | The commonest single-genome query stops earliest. Compression effect expected near zero. | unmeasured | open |
 
 The last genome of a pooled pack (3 s) is bound by the literal model, which is sequential.
 Only anchor mode or smaller pooled packs change that, and both cost compression.
 
 ## 5. Streaming all genomes
 
-Full R232 verify: 1,046 s at 48 threads (3.1 GB/s), 45,507 CPU-seconds. Pooled packs decode
-at about 38 MB/s per thread and species packs at about 490 MB/s, so pooled packs take roughly
-80% of the CPU time (estimated from those rates) while holding 43% of the data.
+Full R232 verify as reviewed: 1,046 s at 48 threads (3.1 GB/s), 45,507 CPU-seconds, 26.8 GB
+peak. Pooled packs decode at about 38 MB/s per thread and species packs at about 490 MB/s, so
+pooled packs take roughly 80% of the CPU time (estimated from those rates) while holding 43%
+of the data.
 
-| # | Change | Effect | Status |
-|---|---|---|---|
-| S1 | Use more threads | CPU use was 4,459% of 4,800%; the host has 96 cores. | measured scaling |
-| S2 | Q1 and Q2 above | Species packs (57% of the data) decode about 1.5x faster; `verify` gains more because MD5 is half its time on those packs. Whole-archive gain is modest, since pooled packs dominate. | confirmed per pack |
-| S3 | A dedicated writer thread with a bounded queue for `--stdout` | Into a pipe, all of Campylobacterales took 18–22 s against 12.9 s to `/dev/null`. With Q2 applied naively it rose to 25 s, because rendering threads queue on the output lock. A 1 MiB pipe buffer was inconclusive (18.9 s and 24.1 s). | bottleneck confirmed; fix unmeasured |
-| S4 | Faster literal decoding | The model does two binary decisions per base, each with three table lookups and a five-input mix. Tables fit in L2 and huge pages are already on, so it is compute-bound. A cheaper path for confidently predicted literals needs a format change and may cost 1–3% in size. | unmeasured |
-| S5 | A faster content hash than MD5 for `verify` | MD5 runs at about 540 MB/s per thread. A stored xxh3 per genome would make verify decode-bound. Costs 8 bytes per genome. | reading |
+With the fixed binary: 1,030 s, 43,132 CPU-seconds, 32.3 GB peak
+(`bench/review/r232_verify_after_fixes.log`). The time is unchanged within run-to-run noise.
+The 5.5 GB rise in peak memory is unexplained: it may be scheduling variation or an effect of
+the changes, and that has not been established.
+
+| # | Change | Effect | Evidence | Now |
+|---|---|---|---|---|
+| S1 | Use more threads | CPU use was 4,459% of 4,800%; the host has 96 cores. | measured scaling | not a code change |
+| S2 | Q1 and Q2 above | Species packs (57% of the data) decode about 1.5x faster; `verify` gains more because MD5 is half its time on those packs. Whole-archive gain is modest, since pooled packs dominate. | confirmed per pack | **partly**. Q1 applies to every pack. Q2 is off when streaming everything (see Q2). Measured whole-archive gain: 1,046 s to 1,030 s, 5% less CPU time. |
+| S3 | A dedicated writer thread with a bounded queue for `--stdout` | Into a pipe, all of Campylobacterales took 18–22 s against 12.9 s to `/dev/null`. With Q2 applied naively it rose to 25 s, because rendering threads queue on the output lock. A 1 MiB pipe buffer was inconclusive (18.9 s and 24.1 s). | bottleneck confirmed; fix unmeasured | **done**. Campylobacterales into a pipe: 18.2–22.2 s (six runs) to 14.9–16.4 s (two runs). Five later runs of the same binary spread over 15.8–23.8 s, so the gain is smaller and less certain than the first two runs suggested; the median of all seven is 16.2 s. `--tar` uses the same writer and costs nothing measurable ([DESIGN.md](DESIGN.md) §15.3). |
+| S4 | Faster literal decoding | The model does two binary decisions per base, each with three table lookups and a five-input mix. Tables fit in L2 and huge pages are already on, so it is compute-bound. A cheaper path for confidently predicted literals needs a format change and may cost 1–3% in size. | unmeasured | open |
+| S5 | A faster content hash than MD5 for `verify` | MD5 runs at about 540 MB/s per thread. A stored xxh3 per genome would make verify decode-bound. Costs 8 bytes per genome. | reading | open |
 
 ## 6. Quality-of-life features
 
@@ -193,52 +242,67 @@ cost nothing in compression or decode speed.
 
 **Inspecting an archive**
 
-- `info`: one screen with genomes, species, taxa per rank, packs, input and archive size,
-  ratio, build date, tool version and parameters, reference packs, and dead space from removed
-  genomes. `stats`, `taxa` and `list` hold the pieces today, but none gives the overview and
-  none reports dead space.
-- `list --contigs`: contig names and lengths from the header and length streams alone.
-- `list --long` with a header row, MD5 and a `--columns` choice.
-- A human-readable `created` timestamp, and free-form metadata such as
-  `build --meta release=R232`.
+| Feature | Now |
+|---|---|
+| `info`: one screen with genomes, species, taxa per rank, packs, input and archive size, ratio, build date, tool version and parameters, reference packs, and dead space from removed genomes. `stats`, `taxa` and `list` hold the pieces, but none gives the overview and none reports dead space. | **done**: `gcompress info <archive>`. It reads the catalogue only (0.06 s on a 14,392-genome archive, 0.44 s on R232) and also reports genomes per domain, the three largest species, one-species against pooled packs, space held by earlier catalogues, and a stale tail from an interrupted append. |
+| `list --contigs`: contig names and lengths from the header and length streams alone. | open |
+| `list --long` with a header row, MD5 and a `--columns` choice. | open |
+| A human-readable `created` timestamp. | **done**: new archives store ISO 8601 UTC, and `info` converts the old form. |
+| Free-form metadata such as `build --meta release=R232`. | open |
 
 **Extracting**
 
-- Framing for `--stdout`. Genomes are concatenated with nothing to say where one ends, so a
-  consumer cannot assign contigs to genomes. Options: `--tar`, or prefixing each header with
-  the accession.
-- Nested output directories (`GCF/000/005/845/`). `--all` puts 901,341 files in one directory.
-- `--gzip` with `--stdout`; a non-zero exit when a taxon matches nothing; `#` comments in
-  `--list`.
-- Contig and range extraction (`ACCESSION:contig:from-to`); the range decoder already exists.
-- Write to a temporary name and rename, so a killed extract leaves no truncated FASTA.
+| Feature | Now |
+|---|---|
+| Framing for `--stdout`. Genomes are concatenated with nothing to say where one ends, so a consumer cannot assign contigs to genomes. Options: `--tar`, or prefixing each header with the accession. | **done**, both ways. `extract --tar` writes one `<accession>.fna[.gz]` member per genome; `--tag-headers[=SEP]` turns `>contig` into `>ACCESSION|contig` for any output. If a genome fails part-way, the tar stream is ended so that the reading `tar` fails too. |
+| Nested output directories (`GCF/000/005/845/`). `--all` puts 901,341 files in one directory. | open |
+| `--gzip` with `--stdout`. | **done** (B10) |
+| A non-zero exit when a taxon matches nothing. | **done** (B8) |
+| `#` comments in `--list`. | **done** (B9) |
+| Contig and range extraction (`ACCESSION:contig:from-to`); the range decoder already exists. | open |
+| Write to a temporary name and rename, so a killed extract leaves no truncated FASTA. | open |
 
 **Building and maintaining**
 
-- `build --verify`, temp-and-rename output, `--force` to overwrite, and a pre-flight check that
-  every input exists.
-- `append --dry-run` to report what would be added, removed and reclassified.
-- `repair` for an interrupted append (or the backward footer scan in B2), and `compact` to
-  drop dead packs and old catalogues.
-- `verify --quick`: pack and catalogue checksums only, with no decode.
-- `subset`: write a new archive from a selection, copying whole packs without re-encoding.
-- A memory-aware thread cap. The R232 build peaked at 106 GB at 48 threads.
+| Feature | Now |
+|---|---|
+| `build --verify`. | **done**, also `append --verify` |
+| Temp-and-rename output for `build`. | **done** (B3) |
+| `--force` to overwrite. | **done** (B3). Scripts that rebuild onto a fixed path now need it: `scripts/r2_throughput.sh` and `bench/m5/run_r232.sh` have not been updated. |
+| A pre-flight check that every input exists. | **done** (B7) |
+| `append --dry-run` to report what would be added, removed and reclassified. | open |
+| `repair` for an interrupted append (or the backward footer scan in B2). | **done**, both |
+| `compact` to drop dead packs and old catalogues. | open |
+| `verify --quick`: pack and catalogue checksums only, with no decode. | open |
+| `subset`: write a new archive from a selection, copying whole packs without re-encoding. | open |
+| A memory-aware thread cap. The R232 build peaked at 106 GB at 48 threads. | open |
 
 **Integration**
 
-- A small library API (Rust, then Python) that iterates genomes, so tools can stream without
-  temporary files. AGC ships C, C++ and Python bindings.
-- Shell completions.
+| Feature | Now |
+|---|---|
+| A small library API (Rust, then Python) that iterates genomes, so tools can stream without temporary files. AGC ships C, C++ and Python bindings. | open. The crate's `Archive::open` and `par_for_each` can be called from Rust, but there is no documented, stable API and no Python binding. |
+| Shell completions. | open |
 
 ## 7. Suggested order of work
 
-1. B1, B2, B3 with `build --verify`: the only paths to a lost or unusable archive.
-2. Q1, Q2 with the writer thread from S3, and Q3: small, measured, no format change.
-3. `info`, `--stdout` framing, nested output directories, B5 and B8–B10.
-4. Footer checksum and hardened readers (B14–B19).
-5. Header transform and the catalogue index, together, as one format revision.
-6. Research: several alignment experts and a more sensitive seed index, measured on the pooled
-   packs with fewer than two genomes per species.
+| Step | Now |
+|---|---|
+| 1. B1, B2, B3 with `build --verify`: the only paths to a lost or unusable archive. | **done** |
+| 2. Q1, Q2 with the writer thread from S3, and Q3: small, measured, no format change. | **done** |
+| 3. `info`, `--stdout` framing, nested output directories, B5 and B8–B10. | **partly**: nested output directories are left |
+| 4. Footer checksum and hardened readers (B14–B19). | **partly**: B18 is left |
+| 5. Header transform and the catalogue index, together, as one format revision. | open |
+| 6. Research: several alignment experts and a more sensitive seed index, measured on the pooled packs with fewer than two genomes per species. | open |
+
+What is left, smallest first:
+
+1. Nested output directories, temp-and-rename for `extract`, `append --dry-run`.
+2. B18 (checked arithmetic in the readers) and a rerun of the mutation fuzz from B19.
+3. Q4 and Q7, then `list --contigs` and range extraction.
+4. The format revision in step 5 (header transform, Q5), which could also carry S5.
+5. B12, B13, Q6 and the rest of section 6.
+6. The compression research in step 6, and S4.
 
 ## 8. Reproducing
 
@@ -247,3 +311,5 @@ cost nothing in compression or decode speed.
   a patched copy of the crate in the session scratch directory. The patches are a few lines
   each and are described above; the scratch directory is not durable.
 - Bug reproductions: the commands in section 2 on any small genome table.
+- Fixes: regression tests in `gcompress/tests/roundtrip.rs`; before and after timings in
+  [DESIGN.md](DESIGN.md) §14; full-archive verify logs in `bench/review/`.

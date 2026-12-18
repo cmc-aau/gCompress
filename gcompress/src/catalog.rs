@@ -38,6 +38,8 @@ pub struct GenomeEntry {
 
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
+    /// Version this catalogue was read as (set by [`Catalog::deserialize`]; not used on write).
+    pub version: u8,
     pub tool_version: String,
     pub created: String,
     pub params: String,
@@ -94,7 +96,7 @@ impl Catalog {
         if v == 0 || v > CATALOG_VERSION {
             bail!("unsupported catalogue version {v}");
         }
-        let mut c = Catalog { tool_version: r.str()?, created: r.str()?, params: r.str()?, ..Default::default() };
+        let mut c = Catalog { version: v, tool_version: r.str()?, created: r.str()?, params: r.str()?, ..Default::default() };
         let nt = r.uvar()? as usize;
         c.taxa = (0..nt).map(|_| r.str()).collect::<Result<_>>()?;
         let np = r.uvar()? as usize;
@@ -195,6 +197,7 @@ mod tests {
     #[test]
     fn roundtrip_and_query() {
         let c = Catalog {
+            version: 0,
             tool_version: "t".into(),
             created: "now".into(),
             params: "p".into(),
@@ -210,6 +213,7 @@ mod tests {
         };
         let d = Catalog::deserialize(&c.serialize()).unwrap();
         assert_eq!(d.genomes.len(), 2);
+        assert_eq!(d.version, 1);
         assert_eq!(d.genomes[1].accession, "GCA_2.1");
         assert!(d.genomes[1].raw_mode);
         assert_eq!(d.packs[0].xxh3, 7);
