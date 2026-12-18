@@ -282,11 +282,23 @@ fn write_packs<W: Write>(
     Ok((packs_final, genome_entries, pos))
 }
 
+#[derive(Default)]
 pub struct AppendOptions {
     /// Accessions to drop from the catalogue (their bytes stay in their packs).
     pub remove: Vec<String>,
     /// New taxonomy for existing genomes (accession -> taxonomy string).
     pub retaxonomy: HashMap<String, String>,
+    /// Removed genomes to list again, each with the taxonomy to give it. They come from
+    /// [`Archive::restorable`], which has checked that the input still has the stored content.
+    pub restore: Vec<RemovedGenome>,
+}
+
+/// A genome an append removed from the catalogue. Its bytes are still in its pack.
+#[derive(Clone, Debug)]
+pub struct RemovedGenome {
+    /// Its catalogue entry when it was removed. `taxon` is not meaningful: see `taxonomy`.
+    pub entry: GenomeEntry,
+    pub taxonomy: String,
 }
 
 #[derive(Default, Debug)]
@@ -295,6 +307,8 @@ pub struct AppendSummary {
     pub skipped_existing: usize,
     pub removed: usize,
     pub retaxonomized: usize,
+    /// Genomes listed again from packs already in the archive, without encoding anything.
+    pub restored: usize,
     pub old_bytes: u64,
     pub with_reference: usize,
     /// Accessions asked to be removed that are not in the archive.
@@ -305,6 +319,26 @@ pub struct AppendSummary {
     pub removed_genomes: Vec<(String, String)>,
     /// Only from [`preview_append`]: reclassified genomes as (accession, old, new taxonomy).
     pub reclassified: Vec<(String, String, String)>,
+    /// Only from [`preview_append`]: restored genomes as (accession, taxonomy, pack).
+    pub restored_genomes: Vec<(String, String, u32)>,
+}
+
+/// Every genome to restore must still have a free place in its pack and an unused accession.
+fn check_restore(cat: &Catalog, restore: &[RemovedGenome]) -> Result<()> {
+    if restore.is_empty() {
+        return Ok(());
+    }
+    let idx = cat.accession_index();
+    let mut taken: std::collections::HashSet<(u32, u32)> = cat.genomes.iter().map(|g| (g.pack, g.index)).collect();
+    let mut names = std::collections::HashSet::new();
+    for r in restore {
+        let e = &r.entry;
+        let in_pack = cat.packs.get(e.pack as usize).is_some_and(|p| e.index < p.n_genomes);
+        if !in_pack || idx.contains_key(e.accession.as_str()) || !names.insert(e.accession.as_str()) || !taken.insert((e.pack, e.index)) {
+            bail!("append: {} cannot be restored to pack {} (was the archive changed by another append?)", e.accession, e.pack);
+        }
+    }
+    Ok(())
 }
 
 /// Apply the removals and the reclassification of `aopts` to `cat` and count them in `sum`
@@ -335,6 +369,18 @@ fn edit_catalog(cat: &mut Catalog, aopts: &AppendOptions, sum: &mut AppendSummar
             }
         }
     }
+    for r in &aopts.restore {
+        let taxon = intern_taxon(&mut cat.taxa, &mut taxon_id, &r.taxonomy);
+        cat.genomes.push(GenomeEntry { taxon, ..r.entry.clone() });
+        if detail {
+            sum.restored_genomes.push((r.entry.accession.clone(), r.taxonomy.clone(), r.entry.pack));
+        }
+    }
+    sum.restored = aopts.restore.len();
+    if sum.restored > 0 {
+        // keep the genome table in (pack, index) order
+        cat.genomes.sort_by_key(|g| (g.pack, g.index));
+    }
     taxon_id
 }
 
@@ -348,10 +394,11 @@ pub fn preview_append(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
     if let Some(g) = { let idx = ar.catalog.accession_index(); genomes.iter().find(|g| idx.contains_key(g.accession.as_str())) } {
         bail!("append: {} is already in the archive", g.accession);
     }
+    check_restore(&ar.catalog, &aopts.restore)?;
     let mut cat = ar.catalog.clone();
     let mut sum = AppendSummary { old_bytes: ar.file_len, ..Default::default() };
     edit_catalog(&mut cat, aopts, &mut sum, true);
-    sum.unchanged = genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0;
+    sum.unchanged = genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0 && sum.restored == 0;
     sum.build.n_genomes = genomes.len();
     sum.build.n_packs = packs.len();
     sum.build.archive_bytes = ar.file_len;
@@ -531,6 +578,10 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
     if let Some(g) = { let idx = ar.catalog.accession_index(); genomes.iter().find(|g| idx.contains_key(g.accession.as_str())) } {
         bail!("append: {} is already in the archive (was it changed by another append?)", g.accession);
     }
+    check_restore(&ar.catalog, &aopts.restore)?;
+    if opts.verify {
+        ar.verify_restore(&aopts.restore)?;
+    }
     if ar.trailing_bytes > 0 {
         // left by an interrupted append
         file.set_len(old_len)?;
@@ -540,7 +591,7 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
 
     // catalogue edits: removals and reclassification
     let mut taxon_id = edit_catalog(&mut cat, aopts, &mut sum, false);
-    if genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0 {
+    if genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0 && sum.restored == 0 {
         // a new catalogue would only add dead space (31 MB each time on GTDB R232)
         sum.unchanged = true;
         sum.build.archive_bytes = old_len;
@@ -752,6 +803,101 @@ impl Archive {
         let fresh: Vec<InputGenome> = genomes.into_iter().filter(|g| !idx.contains_key(crate::catalog::normalize_accession(&g.accession))).collect();
         let skipped = n - fresh.len();
         (fresh, skipped)
+    }
+
+    /// The genomes that appends have removed and whose bytes are still in their packs.
+    ///
+    /// The current catalogue no longer names them, but an append never overwrites: every
+    /// earlier catalogue is still in the file, each one ending where the packs of the next
+    /// append begin. Walking back through them gives the last entry of every removed genome.
+    /// Nothing is read when the catalogue accounts for every genome of every pack.
+    pub fn removed_genomes(&self) -> Result<Vec<RemovedGenome>> {
+        let cat = &self.catalog;
+        let stored: u64 = cat.packs.iter().map(|p| p.n_genomes as u64).sum();
+        let n_removed = stored.saturating_sub(cat.genomes.len() as u64);
+        let mut out = Vec::new();
+        if n_removed == 0 {
+            return Ok(out);
+        }
+        let mut known: std::collections::HashSet<(u32, u32)> = cat.genomes.iter().map(|g| (g.pack, g.index)).collect();
+        // pack end -> pack start, to step back over the packs an append wrote
+        let pack_start: HashMap<u64, u64> = cat.packs.iter().filter(|p| p.len > 0).map(|p| (p.offset + p.len, p.offset)).collect();
+        let mut end = self.file_len - FOOTER_LEN - self.catalog_bytes;
+        while (out.len() as u64) < n_removed {
+            while let Some(&start) = pack_start.get(&end) {
+                end = start;
+            }
+            // what lies before the packs of an append is the footer of the state it started from
+            if end < SUPERBLOCK_LEN + FOOTER_LEN {
+                break;
+            }
+            let Some(z) = catalog_at(&self.file, end - FOOTER_LEN, false)? else { break };
+            end -= FOOTER_LEN + z.len() as u64;
+            let Ok(old) = zstd::stream::decode_all(&z[..]).map_err(anyhow::Error::from).and_then(|raw| Catalog::deserialize(&raw)) else { break };
+            for g in old.genomes {
+                let in_pack = cat.packs.get(g.pack as usize).is_some_and(|p| g.index < p.n_genomes);
+                if in_pack && known.insert((g.pack, g.index)) {
+                    let taxonomy = old.taxa.get(g.taxon as usize).cloned().unwrap_or_default();
+                    out.push(RemovedGenome { entry: g, taxonomy });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Split genomes that are not in the catalogue into those that need no encoding and the
+    /// rest. A genome needs none if an append removed it and its input file still has the
+    /// stored length and MD5: listing it again is enough. The returned entries carry the
+    /// taxonomy of the input, ready for [`AppendOptions::restore`]. Only inputs whose accession
+    /// matches a removed genome are read.
+    pub fn restorable(&self, genomes: Vec<InputGenome>) -> Result<(Vec<RemovedGenome>, Vec<InputGenome>)> {
+        let removed = self.removed_genomes()?;
+        if removed.is_empty() || genomes.is_empty() {
+            return Ok((Vec::new(), genomes));
+        }
+        let mut by_accession: HashMap<&str, Vec<&RemovedGenome>> = HashMap::new();
+        for r in &removed {
+            by_accession.entry(r.entry.accession.as_str()).or_default().push(r);
+        }
+        let found: Vec<Option<RemovedGenome>> = genomes
+            .par_iter()
+            .map(|g| {
+                let Some(candidates) = by_accession.get(crate::catalog::normalize_accession(&g.accession)) else { return Ok(None) };
+                let data = read_genome_file(&g.path)?;
+                let md5 = pack::md5_of(&data);
+                let same = candidates.iter().find(|r| r.entry.raw_size == data.len() as u64 && r.entry.md5 == md5);
+                Ok(same.map(|r| RemovedGenome { entry: r.entry.clone(), taxonomy: g.taxonomy.clone() }))
+            })
+            .collect::<Result<_>>()?;
+        let (mut restore, mut fresh) = (Vec::new(), Vec::new());
+        for (g, r) in genomes.into_iter().zip(found) {
+            match r {
+                Some(r) => restore.push(r),
+                None => fresh.push(g),
+            }
+        }
+        Ok((restore, fresh))
+    }
+
+    /// Decode every genome to restore from its pack and check its length and MD5.
+    fn verify_restore(&self, restore: &[RemovedGenome]) -> Result<()> {
+        let mut by_pack: BTreeMap<u32, Vec<&GenomeEntry>> = BTreeMap::new();
+        for r in restore {
+            by_pack.entry(r.entry.pack).or_default().push(&r.entry);
+        }
+        by_pack.par_iter().try_for_each(|(&p, entries)| {
+            let want: Vec<usize> = entries.iter().map(|e| e.index as usize).collect();
+            let d = self.decode_pack_subset(p, Some(&want)).with_context(|| format!("decoding pack {p}"))?;
+            let mut buf = Vec::new();
+            for e in entries {
+                buf.clear();
+                d.render_genome(e.index as usize, &mut buf)?;
+                if buf.len() as u64 != e.raw_size || pack::md5_of(&buf) != e.md5 {
+                    bail!("verify: {} in pack {p} does not decode to its input; it was not restored", e.accession);
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn read_pack_bytes(&self, pack: u32) -> Result<Vec<u8>> {

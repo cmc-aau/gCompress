@@ -61,6 +61,13 @@ whatever else was selected is still extracted. List files (`--list`, `--remove`,
 one accession per line in the first tab-separated column; blank lines and lines starting with `#`
 are skipped. An `append` with nothing to add, remove or reclassify leaves the archive untouched.
 
+Removing a genome only drops it from the catalogue; its bytes stay in its pack. If the genome is
+in a later `append` table again and its file still has the same content (length and MD5),
+`append` restores it: it is listed again in its old pack and nothing is encoded. So a `--prune`
+with the wrong table is undone by an `append` with the right one, at the cost of one catalogue.
+A genome whose file has changed is encoded as new. With `--verify`, each restored genome is
+decoded from its pack and checked first.
+
 `extract -O` puts every file in one directory, which is 901,341 files for all of GTDB R232.
 `--nested` files each genome under directories made from its accession, as on the NCBI genomes
 FTP site (`GCF_000005845.2` goes to `GCF/000/005/845/`), so no directory holds more than a
@@ -68,8 +75,9 @@ thousand assemblies. An accession of any other form stays at the top of the outp
 With `--tar`, `--nested` gives the members the same paths, so `tar -x` recreates the layout.
 
 `append --dry-run` plans the update and stops. It prints one tab-separated line per genome:
-`add` with its taxonomy, the pack it would go to and that pack's reference pack; `remove` with
-its taxonomy; `reclassify` with the old and the new taxonomy. The input files and pack sizes are
+`add` with its taxonomy, the pack it would go to and that pack's reference pack; `restore` with
+its taxonomy and the pack it is still in; `remove` with its taxonomy; `reclassify` with the old
+and the new taxonomy. The input files and pack sizes are
 checked as for a real run, and the archive is opened read-only.
 
 ### What is in an archive
@@ -171,6 +179,10 @@ Safety of the files themselves:
   catalogue always ends where its footer begins, and the old footer stays in the file, so an append
   that is killed leaves an archive that still opens (with a warning) as it was before; the next
   `append` or `gcompress repair` removes the unfinished tail.
+* `extract -O` writes each file as `.<name>.<pid>.tmp` and renames it when complete, so a file
+  with its final name is never partial, even if the run is killed. A killed run can leave the
+  hidden temporary files that were being written (at most one per thread); a failed write
+  removes its own.
 * Accessions are used as output file names and must not contain `/`, `\`, whitespace or control
   characters; `build` and `extract -O` reject any that do.
 * A pack holds fewer than 2^32 bases (its sequence is one stream with 32-bit positions), so

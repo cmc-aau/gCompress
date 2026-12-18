@@ -316,3 +316,113 @@ fn nested_dirs_dry_run_and_size_limits() {
     let build = gcompress(&["build", "-g", tsv, "-o", out_path.to_str().unwrap(), "--max-pack-bases", "5000000000"]);
     assert_eq!(build.status.code(), Some(2), "--max-pack-bases is capped");
 }
+
+/// B12: a genome that was removed and is added again is restored from its pack, not encoded
+/// a second time. `extract -O` leaves no temporary files, and none after a failed write.
+#[test]
+fn removed_genomes_are_restored_and_extract_renames() {
+    use gcompress::archive::Archive;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut expected = write_genomes(d, 0..8, "all.tsv");
+    let archive_path = d.join("a.gcz");
+    let archive = archive_path.to_str().unwrap();
+    let p = |name: &str| d.join(name).to_str().unwrap().to_string();
+    let err = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    ok(&["build", "-g", &p("all.tsv"), "-o", archive, "--min-pack-bases", "100000", "--max-pack-bases", "200000", "-q"]);
+    let listing = |archive: &str| -> BTreeMap<String, (String, String)> {
+        String::from_utf8(ok(&["list", archive, "--long"]))
+            .unwrap()
+            .lines()
+            .map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                (f[0].to_string(), (f[1].to_string(), f[f.len() - 1].to_string()))
+            })
+            .collect()
+    };
+    let before = listing(archive);
+    assert_eq!(before.len(), 8);
+    assert!(Archive::open(&archive_path).unwrap().removed_genomes().unwrap().is_empty());
+
+    // three removals over two appends; the second one also adds packs
+    std::fs::write(p("r1.txt"), "GCF_000000002.1\nGCF_000000005.1\n").unwrap();
+    ok(&["append", archive, "-g", &p("all.tsv"), "--remove", &p("r1.txt"), "-q"]);
+    expected.extend(write_genomes(d, 8..10, "more.tsv"));
+    std::fs::write(p("r2.txt"), "GCF_000000006.1\n").unwrap();
+    ok(&["append", archive, "-g", &p("more.tsv"), "--remove", &p("r2.txt"), "-q"]);
+    assert_eq!(listing(archive).len(), 7);
+    let mut removed = Archive::open(&archive_path).unwrap().removed_genomes().unwrap();
+    removed.sort_by(|a, b| a.entry.accession.cmp(&b.entry.accession));
+    let got: Vec<(&str, &str)> = removed.iter().map(|r| (r.entry.accession.as_str(), r.taxonomy.as_str())).collect();
+    assert_eq!(got, [("GCF_000000002.1", TAXA[2]), ("GCF_000000005.1", TAXA[2]), ("GCF_000000006.1", TAXA[0])]);
+
+    // add the three again: one unchanged, one with new content, one with a new taxonomy
+    let changed = {
+        let mut data = expected["GCF_000000005.1"].clone();
+        let at = data.len() / 2;
+        data[at] = if data[at] == b'A' { b'C' } else { b'A' };
+        data
+    };
+    std::fs::write(p("GCF_000000005.1.fna"), &changed).unwrap();
+    expected.insert("GCF_000000005.1".into(), changed);
+    let new_taxonomy = "d__Bacteria;p__P1;c__C1;o__O1;f__F1;g__G1;s__G1 renamed";
+    let table: String = [(2, TAXA[2]), (5, TAXA[2]), (6, new_taxonomy)].iter().map(|(i, t)| format!("GCF_{i:09}.1\t{}\t{t}\n", p(&format!("GCF_{i:09}.1.fna")))).collect();
+    std::fs::write(p("again.tsv"), table).unwrap();
+    let bytes_before = std::fs::read(archive).unwrap();
+    let args = ["append", archive, "-g", &p("again.tsv"), "--verify", "-q"];
+    let dry = gcompress(&[&args[..], &["--dry-run"]].concat());
+    assert!(dry.status.success(), "{}", err(&dry));
+    assert!(std::fs::read(archive).unwrap() == bytes_before, "a dry run changed the archive");
+    let out = String::from_utf8(dry.stdout.clone()).unwrap();
+    let mut rows: Vec<Vec<&str>> = out.lines().skip(1).map(|l| l.split('\t').collect()).collect();
+    rows.sort();
+    assert_eq!(rows.len(), 3, "{out}");
+    assert_eq!(rows[0][..2], ["add", "GCF_000000005.1"], "{out}");
+    assert_eq!(rows[1], ["restore", "GCF_000000002.1", TAXA[2], before["GCF_000000002.1"].0.as_str(), "-"], "{out}");
+    assert_eq!(rows[2], ["restore", "GCF_000000006.1", new_taxonomy, before["GCF_000000006.1"].0.as_str(), "-"], "{out}");
+    let n_packs = Archive::open(&archive_path).unwrap().catalog.packs.len();
+    let real = gcompress(&args);
+    assert!(real.status.success(), "{}", err(&real));
+    assert!(err(&real).contains("+1 genomes in 1 packs") && err(&real).contains("2 restored"), "{}", err(&real));
+    let after = listing(archive);
+    assert_eq!(after.len(), 10);
+    assert_eq!(after["GCF_000000002.1"], before["GCF_000000002.1"], "back in its pack");
+    assert_eq!(after["GCF_000000006.1"], (before["GCF_000000006.1"].0.clone(), new_taxonomy.to_string()));
+    assert_ne!(after["GCF_000000005.1"].0, before["GCF_000000005.1"].0, "changed content goes to a new pack");
+    let ar = Archive::open(&archive_path).unwrap();
+    assert_eq!(ar.catalog.packs.len(), n_packs + 1);
+    let still: Vec<String> = ar.removed_genomes().unwrap().into_iter().map(|r| r.entry.accession).collect();
+    assert_eq!(still, ["GCF_000000005.1"], "the old copy of the changed genome");
+    drop(ar);
+    ok(&["verify", archive]);
+
+    // remove and restore once more: only a catalogue is written
+    let len = std::fs::metadata(archive).unwrap().len();
+    ok(&["append", archive, "-g", &p("again.tsv"), "--remove", &p("r2.txt"), "-q"]);
+    let again = gcompress(&["append", archive, "-g", &p("again.tsv"), "-q"]);
+    assert!(err(&again).contains("+0 genomes in 0 packs") && err(&again).contains("1 restored"), "{}", err(&again));
+    assert_eq!(Archive::open(&archive_path).unwrap().catalog.packs.len(), n_packs + 1);
+    assert!(std::fs::metadata(archive).unwrap().len() < len + 4000, "two catalogues, no pack");
+    assert_eq!(listing(archive), after);
+
+    // extract: every file is complete and has its final name
+    let out_dir = d.join("out");
+    ok(&["extract", archive, "--all", "-O", out_dir.to_str().unwrap(), "--verify"]);
+    let names: Vec<String> = std::fs::read_dir(&out_dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert_eq!(names.len(), 10, "{names:?}");
+    for (acc, data) in &expected {
+        assert_eq!(&std::fs::read(out_dir.join(format!("{acc}.fna"))).unwrap(), data, "{acc}");
+    }
+    // a file that cannot be put in place: an error naming it, and no temporary file left
+    let blocked = d.join("blocked");
+    std::fs::create_dir_all(blocked.join("GCF_000000001.1.fna")).unwrap();
+    let fail = gcompress(&["extract", archive, "--genome", "GCF_000000001.1", "-O", blocked.to_str().unwrap()]);
+    assert_eq!(fail.status.code(), Some(1));
+    assert!(err(&fail).contains("writing") && err(&fail).contains("blocked/GCF_000000001.1.fna"), "{}", err(&fail));
+    let names: Vec<String> = std::fs::read_dir(&blocked).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert_eq!(names, ["GCF_000000001.1.fna"]);
+    // an existing file is replaced
+    std::fs::write(out_dir.join("GCF_000000001.1.fna"), "stale").unwrap();
+    ok(&["extract", archive, "--genome", "GCF_000000001.1", "-O", out_dir.to_str().unwrap()]);
+    assert_eq!(std::fs::read(out_dir.join("GCF_000000001.1.fna")).unwrap(), expected["GCF_000000001.1"]);
+}

@@ -758,3 +758,67 @@ pack id and reference pack; `remove` with taxonomy; `reclassify` with old and ne
 | Decode speed, `extract --all --null` on 14,392 genomes, 8 threads, three alternating runs | before 32.8–37.0 s, after 32.3–36.4 s: no measurable cost from the checks |
 | `append --dry-run` of the 12,233 to 14,392 genome update | 2,159 `add` lines, 2,157 of them with a reference pack (53 of 54 packs); archive untouched |
 
+## 17. Restoring removed genomes and atomic `extract` output (2026-12-19)
+
+No format change.
+
+### 17.1 A removed genome that is added again (REVIEW B12)
+
+`append --remove` and `--prune` drop a genome from the catalogue and leave its bytes in its pack. Adding the same
+genome later encoded it a second time, so a prune with the wrong table could only be undone by storing every
+pruned genome twice.
+
+The current catalogue no longer names a removed genome, so nothing in it says which accession sits in which unused
+place of a pack. The earlier catalogues do, and they are all still in the file: an append never overwrites, it
+writes its packs, a catalogue and a footer after the previous footer. `Archive::removed_genomes` walks back from the
+current catalogue: step over the packs that end there, and the 40 bytes before them are the footer of the state
+that append started from, which gives that state's catalogue; repeat until the superblock. Each earlier catalogue
+supplies the last entry (accession, pack, index, length, MD5) of genomes that are in no later one. Footers are
+validated by magic, bounds and catalogue checksum as on open, and the walk stops at the first one that fails, so the
+worst case is that a genome is encoded again as before. Nothing is read when the catalogue accounts for every genome
+of every pack, which is the case for an archive without removals.
+
+`append` then reads only the inputs whose accession matches a removed genome and compares length and MD5 with the
+stored entry (`Archive::restorable`). A match is restored: its old entry goes back into the catalogue with the
+taxonomy of the new table. Anything else is planned and encoded as new. Under the append lock the place is checked
+again (still unused, accession still absent). `--verify` decodes each restored genome from its pack and compares
+it with the entry first. `--dry-run` lists these genomes as `restore` with the pack they are in.
+
+Campylobacterales archive with reference packs (14,392 genomes, 766 MB), 1,000 random genomes pruned and the full
+table appended again:
+
+| | Before | Now |
+|---|---|---|
+| Genomes encoded | 1,000 in 53 new packs | none; 1,000 restored |
+| Time | 86 s | 5 s (dry run, same work); 15 s with `--verify` |
+| Archive growth | 16.8 MB, with the 1,000 old copies left unused | 0.44 MB (one catalogue) |
+| Listing compared with the one before the prune | genomes in new packs | identical |
+
+`verify` of the restored archive: OK, 14,392 genomes. `append --verify` peaked at 21.8 GB here, because the
+restored genomes were spread over nearly every pack and the packs are decoded in parallel.
+
+### 17.2 `extract -O` writes to a temporary name
+
+Each file is written as `.<name>.<pid>.tmp` in its final directory and renamed when complete. A file that has its
+final name is therefore complete; before, a killed run left truncated FASTA files that looked like any other. The
+temporary name is hidden and does not end in `.fna`, so globs over the output skip it, and it carries the process
+id, so two runs into one directory cannot rename each other's unfinished file. A failed write removes its
+temporary file and the error now names the output path.
+
+`extract --all -O` of 14,392 genomes (25.9 GB), 32 threads, killed with SIGKILL:
+
+| Killed after | Before: files, incomplete | Now: files, incomplete, temporary |
+|---|---|---|
+| 3 s | 2,722, 1 | 2,384, 0, 1 |
+| 5 s | 4,500, 2 | 6,598, 0, 3 |
+
+The same extraction run to completion, alternating binaries: 12.4 s and 13.2 s before, 12.0 s and 12.7 s now, with
+identical output (`diff -r`). The rename costs nothing measurable.
+
+### 17.3 Checks
+
+49 tests pass (35 unit, 14 integration) and clippy is clean. `removed_genomes_are_restored_and_extract_renames`
+in `tests/cli.rs` runs removals over two appends (one of which adds packs), then restores an unchanged genome, a
+reclassified one and re-encodes a changed one, through `--dry-run`, `--verify` and `verify`; it also checks that
+extraction leaves no temporary file, including after a write that fails.
+
