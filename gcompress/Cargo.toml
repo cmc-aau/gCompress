@@ -2,6 +2,7 @@
 name = "gcompress"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Compressed, taxonomy-aware archive format and CLI for GTDB genome assemblies"
 license = "MIT"
 publish = false
@@ -17,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
 rayon = "1"
 zstd = "0.13"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }

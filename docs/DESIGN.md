@@ -953,3 +953,258 @@ of §16.4, on a host that was carrying other load (load average about 60 without
 is not changed by this work, and the previous commit and this binary alternated on the Campylobacterales archive
 (verify, 16 threads) overlap: 19.4, 22.7 and 23.2 s against 20.7, 21.5 and 19.7 s.
 
+## 19. Catalogue layout, faster MD5, and the remaining features (2026-12-19)
+
+REVIEW items Q5, Q6, S4 and S5 were investigated, and the open features of its section 6 were added. The container
+is now version 2: the catalogue has a new layout (§19.1). Packs are unchanged, and version 1 archives are read as
+before.
+
+### 19.1 Catalogue access (REVIEW Q5)
+
+Where the time went when the R232 archive was opened for one genome (901,341 genomes; catalogue 31.0 MB stored,
+67.2 MB as a record stream), measured in a loop so that memory was warm:
+
+| Stage | Time |
+|---|---|
+| Read 31 MB and check its xxh3 | 13 ms |
+| zstd, one frame | 104 ms |
+| Parse the record stream | 118 ms |
+| Build the accession hash map | 87 ms |
+| Free the catalogue at exit | 18 ms |
+
+Three changes:
+
+1. **Lookup without a map.** `Catalog::lookup` resolves accessions in one pass over the genome table, keyed on the
+   accessions asked for: 0.6 ms for one accession. `extract --genome`, `--list`, `--region` and `list` use it.
+   No format change.
+2. **A sectioned catalogue (version 3).** A table of sections, then the sections, each its own zstd frame: a
+   head (tool version, time, parameters, metadata, counts), the pack table, the taxonomy strings in chunks of
+   16,384 and the genome table in chunks of 32,768. A genome chunk is laid out by column (accession lengths,
+   accessions, taxon, pack, index, FASTA bytes, bases, contigs, flags, MD5). The chunks are decompressed and parsed
+   in parallel, and each parsing thread writes its stretch of the genome table in place, because touching that
+   table (72 MB) for the first time on one thread took 36 ms of a 55 ms load. R232: 27.0 MB stored (13% less),
+   loaded in 19 ms on 96 threads, 30 ms on 8 and 176 ms on one (222 ms for zstd and parsing before).
+3. **The command-line tool does not free the catalogue** at exit; the process ends instead.
+
+A lazily read catalogue with a sorted accession table was the alternative in the review. It would let a point
+lookup skip the genome table, at the cost of every `catalog.genomes[...]` in the code going through an accessor,
+and it would not help `info`, `list` or `taxa`. The parallel layout helps all of them and leaves a load of a few
+tens of milliseconds, of which first-touch page faults (about 240 MB resident) are now the larger part.
+
+R232, median of seven runs. "New layout" is a sparse stand-in file with R232's catalogue in version 3 and only
+the packs the queries need; the R232 archive itself was not written to.
+
+| Command (16 threads) | Before | Now, version 1 archive | Now, new layout |
+|---|---|---|---|
+| `list --genome` (lookup only) | 0.35 s | 0.25 s | 0.12 s |
+| `list --contigs --genome` | 0.45 s | 0.33 s | 0.15 s |
+| `extract --genome` (*E. coli* K-12) | 0.68 s | 0.58 s | 0.44 s |
+| `extract --region` (1 kb of it) | 0.69 s | 0.57 s | 0.46 s |
+| `info` | 0.46 s | 0.46 s | 0.35 s |
+| `taxa -r g` | 0.59 s | 0.58 s | 0.40 s |
+
+On one thread the layout gains little (`extract --genome` 0.86, 0.75 and 0.71 s), since the work is the same and
+only its spread over threads changed. With all 96 threads of the host the lookup took 0.20 s against 0.12 s with
+16: starting and stopping that many threads costs more than they save on a query this small.
+
+The old layout is still read (`Catalog::from_stored` tells the two apart by their first bytes), and an `append`
+or `compact` writes the new one, with footer version 2 so that an older build reports an unsupported version.
+`Catalog::serialize`, the old writer, is kept for the tests of that path. The reader treats section sizes and
+counts as untrusted: a count is checked against the decompressed bytes that hold its entries before the table is
+allocated, a section may not decompress to more than 2 GiB, and the sections must add up to the counts in the head.
+
+### 19.2 Emitting genomes while a pack is decoded (REVIEW Q6): measured, not done
+
+What Q6 could save is the time between the end of a pack's decoding and the end of its output. Campylobacterales,
+32 threads:
+
+| Query | Decode only (`--null`) | With MD5 check | To files, gzip level 1 |
+|---|---|---|---|
+| *H. pylori_C*: one pack, 740 genomes | 6.08 s | 6.16 s | 6.29 s |
+| g__Helicobacter: 12 packs, 2,903 genomes | 6.16–6.20 s | 6.21–6.35 s | 6.46–6.47 s |
+| *C. jejuni*: four packs, 3,868 genomes | 2.71 s | 3.03 s | 3.24 s |
+
+The largest pack sets the time, and it is decoded by one thread; rendering, hashing and compressing already run
+on the idle threads afterwards (Q2) and add 1–3% on the first two queries. On the third, at 8 threads, the MD5
+check added 1.5 s to 2.8 s; with the faster MD5 of §19.3 it adds 0.1 s. Memory would not fall either: a later
+genome's matches point into the sequence of the earlier ones, so the whole decoded pack stays in memory until its
+last genome is done. Q6 was therefore left out. What would shorten these queries is decoding one pack on several
+threads, which the codec does not allow outside anchor mode.
+
+### 19.3 MD5, eight genomes at a time (REVIEW S5)
+
+The review proposed storing an xxh3 per genome, because MD5 ran at 540 MB/s on one core and took about half the
+CPU time of `verify` on packs of one species. That needs a format change and would help only archives built
+after it. MD5's dependency chain is per message, though, so eight messages can share one AVX2 register:
+`md5mb::md5_many` hashes a batch of buffers eight at a time, and a lane that finishes its buffer takes the next,
+longest first, so the lanes stay busy. The digests are the same MD5s; without AVX2 the buffers are hashed one by
+one. Nothing in the format changes, and the existing R232 archive benefits.
+
+| One core, 64 buffers of 1.5–6.3 MB | MB/s |
+|---|---|
+| `md-5` crate, one buffer at a time | 538 |
+| `md5_many` | 3,662 |
+
+`par_for_each` with `verify` renders up to 64 genomes or 64 MB of FASTA, then checks them together.
+Campylobacterales (25.9 GB of FASTA), 16 threads:
+
+| | CPU time | Wall |
+|---|---|---|
+| `extract --all --null` (no MD5) | 187 s | 15.5 s |
+| `verify` before | 232–234 s | 17.6–20.2 s |
+| `verify` now | 194 s | 16.7–17.2 s |
+
+MD5 went from 46 s of CPU time to 7 s. `extract --verify` of *C. jejuni* at 8 threads went from 3.83 s to 2.90 s
+(20.2 s to 10.3 s of CPU time). The full R232 verify is in §19.6.
+
+`verify --quick` (§19.5) is the other answer to "is the file intact": it checks stored checksums and decodes
+nothing.
+
+### 19.4 Faster literal decoding (REVIEW S4)
+
+Profile first, on one thread. In a pooled pack (pack 50 of the Campylobacterales archive) 59% of the symbols are
+literals and the literal loop takes 92% of the decoding cycles; match and run-length coding take 6% and copying
+2%. A literal cost 175 cycles, 404 instructions and 1.3 mispredicted branches. Cache misses are not the limit:
+the same loop with tiny tables was no faster. A pack of one species has 1.6% literals and decodes at about
+800 MB/s already.
+
+The decoder now has its own copy of the literal model. `LitModel::code` stays as the definition, generic over
+the coder and used by the encoder; `LitModel::decode_run` decodes a run of literals with the same arithmetic on
+the same state, so the probabilities are the same and the format does not change. Cycles per literal on pack 50,
+one run each:
+
+| Step | Cycles | Kept |
+|---|---|---|
+| Before | 175 | |
+| Decoder state in locals; no branch on a decoded bit; both candidates for the second decision mixed before the first is decoded (they read other nodes, weight sets and predictor levels than the first one updates); separate loop bodies with and without a diagonal prediction | 125 | yes |
+| The same without mixing ahead | 138 | no |
+| Probability updates without a branch, values read again after the decode | 119 | yes |
+| Small tables behind one pointer | 118 | no: within noise |
+| Second-bit update deferred into the next base | 129 | no |
+| SSE2 weight update | 118–121 | no: within noise |
+| `Decoder::bit` and `Bm::update` without a branch (match and length coding) | 119; a mixed pack (37) took 29% fewer cycles | yes |
+
+The decoded bit of a literal is close to random, which is why a branch on it mispredicts; `select_unpredictable`
+(Rust 1.88) tells the compiler so. With every model update removed the loop still costs 67 cycles a literal
+(90 with them), so two mixed binary decisions per base leave little more to take without changing the model.
+
+| One thread, old and new alternating, three runs each | Before | Now |
+|---|---|---|
+| Pooled pack 50 | 26.1 MB/s | 37.5 MB/s |
+| Mixed pack 37 | 111 MB/s | 147 MB/s |
+| Species pack 12 | no change within noise | |
+
+| Campylobacterales (25.9 GB), 16 threads | Before | Now |
+|---|---|---|
+| `extract --all --null`, two runs each | 21.2 and 21.5 s; 256 s of CPU time | 16.9 and 16.1 s; 202 and 203 s |
+| `verify` | 23.2 s; 258 s | 18.7 s; 216 s |
+
+A 48-thread job was running during the second table, so its wall times are higher than those of §19.3 and it
+should be read on its own: a whole-archive stream takes 21% less CPU time. On R232, where pooled packs take
+most of the CPU time, a full verify went from 41,512 to 30,462 CPU-seconds (§19.6).
+
+The loop works through raw pointers into the model's tables, with the bounds argued in one `SAFETY` comment
+(table sizes are fixed by the model parameters, which are validated, and every index is masked or bounded by
+construction; nothing is indexed by a value read from the file). `decode_run_matches_code` holds the two copies
+together: seven cases (no diagonal, forward and reverse-complement diagonals, diagonals that run out of the
+sequence or out of scope, and bytes that no encoder wrote) are decoded literal by literal with `code` and run by
+run with `decode_run`, and the symbols, the decoder's state and every model table must be equal afterwards. Two
+more tests check the branch-free updates against their definitions for every 16-bit value. Miri was not run.
+
+Packs written by the binaries before and after the change are byte-identical (a species pack of 250 genomes and
+a pooled pack of 60, built on one thread), and each binary verifies the other's archives.
+
+**The format-changing part was not tried.** A model that decodes one four-way symbol per base from a single
+context, keeping the diagonal flag, might cost 20–30 cycles a literal (3–4x on pooled packs). That is a guess,
+and its cost in size is unmeasured; literals are 83% of the bytes of a pooled pack, so any loss lands almost
+whole on the archive. It is worth a prototype only when another change to the codec is being made anyway.
+
+### 19.5 The remaining features of REVIEW section 6
+
+**`list --long`, `--columns`, header rows.** `--columns` takes any of `accession`, `pack`, `index`, `fasta_bytes`,
+`contigs`, `bases`, `md5`, `verbatim`, `taxonomy` and the seven ranks (`domain` to `species`, without their
+prefix). `--long` is a fixed choice of six. Both, and `list --contigs`, now print a header row, as `stats --packs`
+and `append --dry-run` already did; `--no-header` leaves it out. A plain `list` has no header, since its output
+is what `--list` reads.
+
+**Metadata.** `build --meta KEY=VALUE` and `append --meta KEY=VALUE` (an empty value removes the key) store
+free-form pairs in the catalogue head; `info` and `stats` print them. `append` no longer needs `-g` when only
+`--meta` or `--remove` is given, which is also the cheap way to give an old archive the new catalogue layout
+(one catalogue of dead space: 0.4 MB on Campylobacterales, 27 MB on R232).
+
+**`verify --quick`.** Reads every pack and compares its xxh3 with the catalogue (the catalogue's own checksum is
+checked on open). Campylobacterales: 0.09 s from the page cache. R232: 8,946 packs (133.4 GB) in 6.4 s at 48 threads, also from
+the page cache, against about 13 minutes for a full verify (`bench/review/r232_verify_quick.log`).
+
+**`subset` and `compact`.** `Archive::copy_to` writes a new archive holding a selection of genomes: packs are
+read, checked against their xxh3 and written as they are, renumbered, with reference packs carried along and
+taxonomy strings pruned. `subset` selects like `extract`; `compact` selects everything, which drops packs with
+no genome left and the catalogues of earlier appends. `subset --taxon g__Helicobacter` of Campylobacterales:
+2,903 genomes, 12 packs, 153 MB of 725 MB in 0.6 s, verified. `compact` of the archive that had been updated by
+`append`: 436 kB reclaimed in 2.9 s, same genomes, MD5s and taxonomy, verified. Packs are copied whole, so a
+subset that takes part of a pooled pack carries the rest of that pack unlisted; the command says how many
+genomes that is.
+
+**Memory budget.** Encoding a pack on one thread peaked at 0.99 GB for 0.42 Gbp and 3.80 GB for 1.64 Gbp of one
+species (2.3 bytes per base), and at 4.17 GB for a pack pooled from 600 species (1.20 Gbp; 3.5 bytes per base).
+Decoding takes the pack's FASTA size plus its compressed bytes. `par_budgeted` starts a pack (when building) or
+a group of packs that share a reference (when extracting) only while the estimates of those in progress fit the
+budget: `--max-memory`, else 80% of the smaller of `MemAvailable` and the control group's limit. A pack larger
+than the budget runs alone. The estimates are conservative for packs of one species and the budget is a plan,
+not a limit that is enforced. When rendering in parallel would take more than a quarter of the budget in per-thread
+buffers, the genomes of a pack are rendered one after another.
+
+Campylobacterales, 32 threads (the host has 520 GB free, so the default budget does not bind here):
+
+| | No limit | `--max-memory 12G` | `8G` | `4G` |
+|---|---|---|---|---|
+| `build`: time, peak memory | 110 s, 44.0 GB | 340 s, 9.7 GB | | |
+| `verify`: peak memory | 15.3–15.5 GB | 8.1–10.0 GB | 6.7 GB | 4.2–4.3 GB |
+| `verify`: time | 13.0 s | 14.6 s | 25–28 s | 31–41 s |
+
+The two builds give archives of the same size (three bytes apart, from the order the packs were written in), and
+both verify. The verify times were taken while other jobs ran and are rough. A budget below the largest pack
+cannot be met: at `1G`, verify peaked at 3.7 GB, one pack at a time.
+
+**Library.** `Archive::stream` returns an iterator of decoded genomes fed by the thread pool through a bounded
+channel; `Archive::genome` reads one; `Archive::ids_in_taxon`, `resolve_accessions`, `read_pack_index`,
+`fetch_regions` and `copy_to` cover the rest. The crate documentation has a compiled example. `python/` is a PyO3
+module over it (`Archive.get`, `.genomes`, `.entries`, `.contigs`, `.fetch`), built with maturin; decoding
+releases the interpreter lock. Streaming g__Helicobacter (2,903 genomes, 4.79 GB) through Python took 7.0 s
+against 6.2 s for the command-line tool. `python/tests/test_gcompress.py` compares the module with the tool on
+any archive; it passed on a 250-genome archive and on the Campylobacterales archive with reference packs, with
+the module installed by `pip` in a fresh environment (Python 3.12).
+
+**Shell completions.** `gcompress completions bash|zsh|fish|elvish|powershell`, from `clap_complete`.
+
+### 19.6 Checks
+
+| Check | Result |
+|---|---|
+| `cargo test --release` | 64 tests pass (44 unit, 19 integration, 1 documentation example); clippy is clean |
+| Mutation fuzz, now also over the sections of a catalogue and over a stored catalogue | no panic in 4,000 iterations in debug mode or 30,000 in release mode. The first debug run failed on an overflow in the test's own mutation code, which was fixed |
+| Codec unit tests with overflow checks on (debug mode) | 17 pass |
+| Old catalogue layout | a test rewrites a new archive in the version 1 layout, then lists, verifies, appends to, subsets and compacts it; the R232 and Campylobacterales archives are version 1 and were used throughout |
+| Packs written before and after §19.4 | byte-identical (§19.4) |
+| Campylobacterales archives, with and without reference packs | verify OK (14,392 genomes each) |
+| Python module, built from the final sources | its test passes on a 60-genome archive and on the Campylobacterales archive with reference packs |
+
+Full R232 verify (901,341 genomes, 3,284 GB), 48 threads:
+
+| Binary | Time | CPU time | Peak memory | Log in `bench/review/` |
+|---|---|---|---|---|
+| Before this section | 1,030 s | 43,132 s | 32.3 GB | `r232_verify_after_fixes.log` |
+| MD5 eight at a time; packs taken in archive order | 1,091 s | 42,129 s | 84.3 GB | `r232_verify_md5mb_in_order.log` |
+| The same, with the pool scheduling the packs | 959 s | 41,512 s | 28.5 GB | `r232_verify_md5mb.log` |
+| With the decoder of §19.4: the final binary | 758 s | 30,462 s | 32.1 GB | `r232_verify_s4.log` |
+
+The second row is a fault that the first full run showed and the Campylobacterales runs had not: with a
+budget set, which it is by default, `par_budgeted` started packs in archive order. R232's pooled packs sit
+together, so all 48 threads held one at the same time, and peak memory was 84 GB where earlier runs had
+27–45 GB. The budget (80% of 520 GB here) did not bind, so nothing was held back. `par_budgeted` now leaves
+the scheduling to the thread pool whenever the largest packs, one per thread, fit in the budget together, and
+takes packs in order only when it has to hold some back.
+
+Other jobs of this work (tests, the fuzz runs) shared the host during the last three runs. Against the binary
+before this section, a full verify takes 26% less time and 29% less CPU time: 4.3 GB of FASTA per second.
+

@@ -68,11 +68,11 @@ impl BitIo for Encoder {
 }
 
 pub struct Decoder<'a> {
-    x1: u32,
-    x2: u32,
-    x: u32,
-    data: &'a [u8],
-    pos: usize,
+    pub(super) x1: u32,
+    pub(super) x2: u32,
+    pub(super) x: u32,
+    pub(super) data: &'a [u8],
+    pub(super) pos: usize,
 }
 
 impl<'a> Decoder<'a> {
@@ -99,12 +99,11 @@ impl BitIo for Decoder<'_> {
     #[inline(always)]
     fn bit(&mut self, _bit: u32, p12: u32) -> u32 {
         let xmid = self.x1 + ((self.x2 - self.x1) >> 12) * p12;
-        let bit = (self.x <= xmid) as u32;
-        if bit != 0 {
-            self.x2 = xmid;
-        } else {
-            self.x1 = xmid + 1;
-        }
+        let bit = self.x <= xmid;
+        // no branch on the decoded bit: it is the one thing here that cannot be predicted
+        self.x2 = std::hint::select_unpredictable(bit, xmid, self.x2);
+        self.x1 = std::hint::select_unpredictable(bit, self.x1, xmid.wrapping_add(1));
+        let bit = bit as u32;
         while (self.x1 ^ self.x2) & 0xff00_0000 == 0 {
             self.x1 <<= 8;
             self.x2 = (self.x2 << 8) | 255;
@@ -131,11 +130,10 @@ impl Bm {
     }
     #[inline(always)]
     pub fn update(&mut self, bit: u32, rate: u32) {
-        if bit != 0 {
-            self.0 += (65535 - self.0) >> rate;
-        } else {
-            self.0 -= self.0 >> rate;
-        }
+        // towards 65535 for a 1 and towards 0 for a 0, without a branch on the bit:
+        // (65535 - p) >> rate == (65535 >> rate) - (p >> rate)
+        debug_assert!(bit <= 1);
+        self.0 = self.0 - (self.0 >> rate) + bit as u16 * (65535 >> rate);
     }
     #[inline(always)]
     pub fn code<C: BitIo>(&mut self, c: &mut C, bit: u32) -> u32 {
@@ -191,8 +189,8 @@ impl NumCoder {
 /// Logistic domain helpers (lpaq-style): stretch(p) = ln(p/(1-p)) scaled by 256,
 /// squash its inverse; p in 12-bit units.
 pub struct Logistic {
-    stretch: Vec<i16>,
-    squash: Vec<u16>,
+    pub(super) stretch: Vec<i16>,
+    pub(super) squash: Vec<u16>,
 }
 
 impl Logistic {
@@ -258,6 +256,20 @@ mod tests {
         let mut d = Decoder::new(&out);
         for (&b, &p) in bits.iter().zip(&probs) {
             assert_eq!(d.bit(0, p), b);
+        }
+    }
+
+    #[test]
+    fn bm_update_matches_its_definition() {
+        for rate in 1..=8u32 {
+            for v in 0..=u16::MAX {
+                for bit in [0u32, 1] {
+                    let want = if bit != 0 { v + ((65535 - v) >> rate) } else { v - (v >> rate) };
+                    let mut b = Bm(v);
+                    b.update(bit, rate);
+                    assert_eq!(b.0, want, "v={v} bit={bit} rate={rate}");
+                }
+            }
         }
     }
 

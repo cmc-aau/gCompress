@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-18 09:14, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-18 13:17, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -30,9 +30,9 @@ reviewed.
 |---|---|---|
 | 2. Bugs (19) | 19: B1–B19. All four data-loss cases are among them. | none |
 | 3. Compression | none | all of it |
-| 4. Queries (7) | 5: Q1, Q2, Q3, Q4, Q7 | 2: Q5, Q6 |
-| 5. Streaming (5) | S3; S2 in part | S4, S5 (S1 is advice on usage, not a change) |
-| 6. Features (24) | 16: `info`, `list --contigs`, contig and range extraction, readable timestamp, framing for `--stdout` (`--tar` and `--tag-headers`), nested output directories, `--gzip` with `--stdout`, non-zero exit for an empty taxon, `#` comments in `--list`, `append --dry-run`, temp-and-rename for `extract`, `build --verify`, safe overwrite (`.tmp` and rename), `--force`, input pre-flight, `repair` | 8, listed in section 6 |
+| 4. Queries (7) | 6: Q1–Q5, Q7 | Q6 was measured and dropped |
+| 5. Streaming (5) | S3, S4 (without a format change), S5; S2 in part | the format-changing part of S4, which is an estimate only (S1 is advice on usage, not a change) |
+| 6. Features (24) | all 24 | none |
 
 How far the addressed items were taken:
 
@@ -50,7 +50,12 @@ How far the addressed items were taken:
   and the zstd codec; details and the fuzz runs are in [DESIGN.md](DESIGN.md) §16.
 - **B12 and temp-and-rename for `extract`** followed ([DESIGN.md](DESIGN.md) §17). Every bug in
   section 2 is now fixed.
-- **Q4, Q7, `list --contigs` and `extract --region`** came last ([DESIGN.md](DESIGN.md) §18).
+- **Q4, Q7, `list --contigs` and `extract --region`** followed ([DESIGN.md](DESIGN.md) §18).
+- **Q5, Q6, S4, S5 and the rest of section 6** came last ([DESIGN.md](DESIGN.md) §19): the
+  catalogue layout, MD5 eight genomes at a time, `--columns`, `--meta`, `verify --quick`,
+  `subset`, `compact`, the memory budget, the library overview, the Python module and shell
+  completions. 64 tests pass, clippy is
+  clean, and the full R232 verify passes with the final binary.
 
 ## 1. Summary
 
@@ -214,8 +219,8 @@ After Q1–Q3 (same archive, same host):
 | Q2 | Render, MD5, gzip and write genomes of a pack in parallel (`render_members` is serial today) | Pack 592 verify at 16 threads 7.9 s to 4.3 s, and to 2.7 s with Q1; *Helicobacter* gzip extract (2,903 genomes) 13.3 s to 8.4 s. Plain-file extract is unchanged because it is decode-bound. Must not be applied to `--stdout` as is: see S3. | confirmed in prototype | **done**, for queries that touch fewer packs than there are threads. With more packs it is switched off: on all of R232 it raised peak memory from 27 GB to 45 GB for no gain in time. |
 | Q3 | Partial decode allocates and zeroes the whole pack's symbol buffer; size it to the last needed position instead | Removes 2.1 GB resident and about 0.3 s of system time per single-genome query in a large pack. | reading; the 2.1 GB and 0.3 s are measured | **done**. First genome of pack 592: 2.11 GB to 0.23 GB resident, 0.80 s to 0.59 s. A genome at the end of a pack still needs the whole buffer. |
 | Q4 | Always stop decoding at the last wanted genome, not only when fewer than half the pack is wanted | A species at the front of a pooled pack stops early. | reading | **done**. A query that wants half or more of the sequence up to its last genome decodes that stretch in one piece and expands it in place. First 60% of pack 592: 2.45 s to 1.49 s and 2.10 GB to 1.32 GB; a species leading a pooled pack: 2.07 s to 1.46 s. [DESIGN.md](DESIGN.md) §18.1. |
-| Q5 | Catalogue index for point lookups: sorted accession table and lazy sections | Removes most of the 0.34 s, which is 40% of the fastest single-genome query. Needs a catalogue format addition. | unmeasured | open |
-| Q6 | Emit each genome as soon as its symbols are decoded | Lower latency and peak memory for taxon queries; overlaps Q2. | unmeasured | open |
+| Q5 | Catalogue index for point lookups: sorted accession table and lazy sections | Removes most of the 0.34 s, which is 40% of the fastest single-genome query. Needs a catalogue format addition. | unmeasured | **done**, differently: the catalogue is stored in sections that are decompressed and parsed in parallel (catalogue version 3, container version 2), and accessions are looked up in one pass with no hash map. On R232 at 16 threads a lookup went from 0.35 s to 0.25 s on the existing archive and 0.12 s with the new layout; `extract --genome` from 0.68 s to 0.58 s and 0.44 s; `info` from 0.46 s to 0.35 s. Old archives are read as before and take the new layout on their next `append` or `compact`. A lazily read catalogue was not needed. [DESIGN.md](DESIGN.md) §19.1. |
+| Q6 | Emit each genome as soon as its symbols are decoded | Lower latency and peak memory for taxon queries; overlaps Q2. | unmeasured | **not done**: measured and found not worth it. Output work after a pack is decoded adds 1–3% to a taxon query (6.08 s decode, 6.16 s with MD5, 6.29 s with gzip for a 740-genome pack), and memory would not fall, because later genomes copy from earlier ones. [DESIGN.md](DESIGN.md) §19.2. |
 | Q7 | Put the species representative first in each pack | The commonest single-genome query stops earliest. Compression effect expected near zero. | unmeasured | **done** as `build --representatives FILE` (also `append`): the representatives go to the front of every pack, one-species and pooled alike. Test archive 0.07% larger, all of it in the pooled packs. Representatives of species with their own packs: 0.13–5.48 s to 0.09–0.13 s each; in pooled packs 8% faster on average; extracting all representatives takes a quarter less CPU time and half the memory. The R232 archive needs a rebuild to benefit. [DESIGN.md](DESIGN.md) §18.2. |
 
 The last genome of a pooled pack (3 s) is bound by the literal model, which is sequential.
@@ -233,13 +238,16 @@ With the fixed binary: 1,030 s, 43,132 CPU-seconds, 32.3 GB peak
 The 5.5 GB rise in peak memory is unexplained: it may be scheduling variation or an effect of
 the changes, and that has not been established.
 
+After S4 and S5: 758 s (4.3 GB/s), 30,462 CPU-seconds, 32.1 GB peak
+(`bench/review/r232_verify_s4.log`; [DESIGN.md](DESIGN.md) §19.6).
+
 | # | Change | Effect | Evidence | Now |
 |---|---|---|---|---|
 | S1 | Use more threads | CPU use was 4,459% of 4,800%; the host has 96 cores. | measured scaling | not a code change |
 | S2 | Q1 and Q2 above | Species packs (57% of the data) decode about 1.5x faster; `verify` gains more because MD5 is half its time on those packs. Whole-archive gain is modest, since pooled packs dominate. | confirmed per pack | **partly**. Q1 applies to every pack. Q2 is off when streaming everything (see Q2). Measured whole-archive gain: 1,046 s to 1,030 s, 5% less CPU time. |
 | S3 | A dedicated writer thread with a bounded queue for `--stdout` | Into a pipe, all of Campylobacterales took 18–22 s against 12.9 s to `/dev/null`. With Q2 applied naively it rose to 25 s, because rendering threads queue on the output lock. A 1 MiB pipe buffer was inconclusive (18.9 s and 24.1 s). | bottleneck confirmed; fix unmeasured | **done**. Campylobacterales into a pipe: 18.2–22.2 s (six runs) to 14.9–16.4 s (two runs). Five later runs of the same binary spread over 15.8–23.8 s, so the gain is smaller and less certain than the first two runs suggested; the median of all seven is 16.2 s. `--tar` uses the same writer and costs nothing measurable ([DESIGN.md](DESIGN.md) §15.3). |
-| S4 | Faster literal decoding | The model does two binary decisions per base, each with three table lookups and a five-input mix. Tables fit in L2 and huge pages are already on, so it is compute-bound. A cheaper path for confidently predicted literals needs a format change and may cost 1–3% in size. | unmeasured | open |
-| S5 | A faster content hash than MD5 for `verify` | MD5 runs at about 540 MB/s per thread. A stored xxh3 per genome would make verify decode-bound. Costs 8 bytes per genome. | reading | open |
+| S4 | Faster literal decoding | The model does two binary decisions per base, each with three table lookups and a five-input mix. Tables fit in L2 and huge pages are already on, so it is compute-bound. A cheaper path for confidently predicted literals needs a format change and may cost 1–3% in size. | unmeasured | **done** for the part that needs no format change: the decoder has its own literal loop with the same arithmetic (state in locals, no branch on decoded bits, the second decision mixed ahead). Pooled packs decode 1.4x faster on one thread (26.1 to 37.5 MB/s), and a whole-archive stream of Campylobacterales takes 21% less CPU time (256 s to 203 s). Packs are byte-identical and old archives gain. Full R232 verify: 1,030 s and 43,132 CPU-seconds before, 758 s and 30,462 now (4.3 GB/s at 48 threads). The cheaper model that needs a format change was not tried: an estimate of 3–4x on pooled packs at an unmeasured cost in size. [DESIGN.md](DESIGN.md) §19.4. |
+| S5 | A faster content hash than MD5 for `verify` | MD5 runs at about 540 MB/s per thread. A stored xxh3 per genome would make verify decode-bound. Costs 8 bytes per genome. | reading | **done** without a format change: MD5 is computed eight genomes at a time with AVX2 (3.66 GB/s against 0.54 GB/s on one core, same digests), so it also speeds up archives that already exist. `verify` of Campylobacterales: MD5 from 46 s to 7 s of CPU time (232 s to 194 s in all). `verify --quick` checks stored checksums only. [DESIGN.md](DESIGN.md) §19.3. |
 
 ## 6. Quality-of-life features
 
@@ -252,9 +260,9 @@ cost nothing in compression or decode speed.
 |---|---|
 | `info`: one screen with genomes, species, taxa per rank, packs, input and archive size, ratio, build date, tool version and parameters, reference packs, and dead space from removed genomes. `stats`, `taxa` and `list` hold the pieces, but none gives the overview and none reports dead space. | **done**: `gcompress info <archive>`. It reads the catalogue only (0.06 s on a 14,392-genome archive, 0.44 s on R232) and also reports genomes per domain, the three largest species, one-species against pooled packs, space held by earlier catalogues, and a stale tail from an interrupted append. |
 | `list --contigs`: contig names and lengths from the header and length streams alone. | **done**: accession, name, length and description per contig, from the start of each pack. All 128,195,961 contigs of R232 in 14.9 s. [DESIGN.md](DESIGN.md) §18.3. |
-| `list --long` with a header row, MD5 and a `--columns` choice. | open |
+| `list --long` with a header row, MD5 and a `--columns` choice. | **done**: `--columns` chooses among 16 columns (with `md5` and one column per rank); `--long`, `--columns` and `--contigs` print a header row, `--no-header` leaves it out. |
 | A human-readable `created` timestamp. | **done**: new archives store ISO 8601 UTC, and `info` converts the old form. |
-| Free-form metadata such as `build --meta release=R232`. | open |
+| Free-form metadata such as `build --meta release=R232`. | **done**: `build --meta KEY=VALUE` and `append --meta KEY=VALUE` (also without `-g`); shown by `info` and `stats`. |
 
 **Extracting**
 
@@ -278,17 +286,17 @@ cost nothing in compression or decode speed.
 | A pre-flight check that every input exists. | **done** (B7) |
 | `append --dry-run` to report what would be added, removed and reclassified. | **done**: lists every `add` (with its new pack and reference pack), `remove` and `reclassify` on stdout and writes nothing. On the 12,233 to 14,392 genome update it lists 2,159 additions. |
 | `repair` for an interrupted append (or the backward footer scan in B2). | **done**, both |
-| `compact` to drop dead packs and old catalogues. | open |
-| `verify --quick`: pack and catalogue checksums only, with no decode. | open |
-| `subset`: write a new archive from a selection, copying whole packs without re-encoding. | open |
-| A memory-aware thread cap. The R232 build peaked at 106 GB at 48 threads. | open |
+| `compact` to drop dead packs and old catalogues. | **done**: `compact ARCHIVE -o NEW` copies the packs still in use and writes one catalogue. Nothing is re-encoded. |
+| `verify --quick`: pack and catalogue checksums only, with no decode. | **done**: 0.09 s for the 725 MB Campylobacterales archive from the page cache; 6.4 s for the 133 GB R232 archive at 48 threads, also from the page cache, against about 13 minutes for a full verify. |
+| `subset`: write a new archive from a selection, copying whole packs without re-encoding. | **done**: `subset ARCHIVE --taxon/--genome/--list -o NEW`. g__Helicobacter (2,903 genomes, 153 MB) out of Campylobacterales in 0.6 s. Packs are copied whole, with the pack they reference, so a subset may carry unlisted genomes; the command reports how many. |
+| A memory-aware thread cap. The R232 build peaked at 106 GB at 48 threads. | **done** as a memory budget: a pack starts only while the estimated memory of the packs in progress fits in `--max-memory` (default 80% of available memory). Campylobacterales at 32 threads: `build` peaked at 44.0 GB with no limit and 9.7 GB with `--max-memory 12G` (110 s and 340 s); `verify` at 15.3 GB and 4.3 GB with `4G`. It is a plan from measured averages, not an enforced limit. [DESIGN.md](DESIGN.md) §19.5. |
 
 **Integration**
 
 | Feature | Now |
 |---|---|
-| A small library API (Rust, then Python) that iterates genomes, so tools can stream without temporary files. AGC ships C, C++ and Python bindings. | open. The crate's `Archive::open` and `par_for_each` can be called from Rust, but there is no documented, stable API and no Python binding. |
-| Shell completions. | open |
+| A small library API (Rust, then Python) that iterates genomes, so tools can stream without temporary files. AGC ships C, C++ and Python bindings. | **done**: `Archive::stream` (an iterator over decoded genomes), `Archive::genome`, and a documented overview with a compiled example; `python/` is a PyO3 module (`Archive.get`, `.genomes`, `.contigs`, `.fetch`) installed with `pip`. No C binding. The API is not declared stable. |
+| Shell completions. | **done**: `gcompress completions bash|zsh|fish|elvish|powershell`. |
 
 ## 7. Suggested order of work
 
@@ -298,15 +306,16 @@ cost nothing in compression or decode speed.
 | 2. Q1, Q2 with the writer thread from S3, and Q3: small, measured, no format change. | **done** |
 | 3. `info`, `--stdout` framing, nested output directories, B5 and B8–B10. | **done** |
 | 4. Footer checksum and hardened readers (B14–B19). | **done**. The footer still has no checksum of its own; it is validated against the catalogue instead (B14). |
-| 5. Header transform and the catalogue index, together, as one format revision. | open |
+| 5. Header transform and the catalogue index, together, as one format revision. | **partly**: the catalogue was revised on its own (Q5, container version 2). The header transform is open; it changes packs, not the catalogue. |
 | 6. Research: several alignment experts and a more sensitive seed index, measured on the pooled packs with fewer than two genomes per species. | open |
 
 What is left, smallest first:
 
-1. The format revision in step 5 (header transform, Q5), which could also carry S5.
-2. Q6 and the rest of section 6.
-3. The compression research in step 6, and S4.
-4. A rebuild of the R232 archive with `--representatives`, for Q7 to take effect there.
+1. Rewriting the R232 archive's catalogue in the new layout (`append --meta`, 27 MB) or
+   rebuilding it with `--representatives`, for Q5 and Q7 to take full effect there.
+2. The header transform of step 5.
+3. The compression research in step 6. The cheaper literal model of S4 (a guess of 3–4x on pooled packs, at an
+   unmeasured cost in size) belongs with it.
 
 ## 8. Reproducing
 

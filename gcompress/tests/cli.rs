@@ -1,4 +1,4 @@
-//! End-to-end tests of the command line: `info`, `extract --tar` and `extract --tag-headers`.
+//! End-to-end tests of the command line.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -156,7 +156,7 @@ fn info_tar_and_tagged_headers() {
     let info = String::from_utf8(ok(&["info", archive])).unwrap();
     assert!(line(&info, "Genomes").contains("14 (Archaea 4, Bacteria 10)"), "{info}");
     assert!(line(&info, "Append").starts_with("Append         20"), "{info}");
-    assert!(line(&info, "Unused").contains("only a rebuild reclaims it"), "{info}");
+    assert!(line(&info, "Unused").contains("`gcompress compact` reclaims"), "{info}");
     assert!(line(&info, "removed").contains("1 genome:"), "{info}");
     assert!(line(&info, "catalogues").contains("from 1 append"), "{info}");
     assert_eq!(untar(&ok(&["extract", archive, "--all", "--tar"])).len(), 14);
@@ -297,7 +297,7 @@ fn nested_dirs_dry_run_and_size_limits() {
     let real = gcompress(&args);
     assert!(real.status.success(), "{}", err(&real));
     assert!(err(&real).contains("+3 genomes") && err(&real).contains("1 removed, 1 reclassified"), "{}", err(&real));
-    let listed = String::from_utf8(ok(&["list", archive, "--long"])).unwrap();
+    let listed = String::from_utf8(ok(&["list", archive, "--long", "--no-header"])).unwrap();
     assert_eq!(listed.lines().count(), 7 + 3 - 1);
     assert!(listed.lines().any(|l| l.starts_with("GCF_000000001.1\t") && l.ends_with(new_taxonomy)), "{listed}");
     // the packs the dry run named are the packs the genomes went to
@@ -331,7 +331,7 @@ fn removed_genomes_are_restored_and_extract_renames() {
     let err = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
     ok(&["build", "-g", &p("all.tsv"), "-o", archive, "--min-pack-bases", "100000", "--max-pack-bases", "200000", "-q"]);
     let listing = |archive: &str| -> BTreeMap<String, (String, String)> {
-        String::from_utf8(ok(&["list", archive, "--long"]))
+        String::from_utf8(ok(&["list", archive, "--long", "--no-header"]))
             .unwrap()
             .lines()
             .map(|l| {
@@ -484,7 +484,7 @@ fn contigs_and_regions() {
         let n_fasta = if variant == "gseq" { 9 } else { 6 };
 
         // contigs
-        let listed = gcompress(&["list", archive, "--contigs"]);
+        let listed = gcompress(&["list", archive, "--contigs", "--no-header"]);
         assert!(listed.status.success() && err(&listed).contains("1 genome(s) are stored verbatim"), "{variant}: {}", err(&listed));
         let text = String::from_utf8(listed.stdout).unwrap();
         let rows: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect()).collect();
@@ -501,7 +501,7 @@ fn contigs_and_regions() {
         assert_eq!(mine[0][1..], ["c:1", "1000", "first one"]);
         assert_eq!(mine[1][1..], ["second", "333", "described after a tab"]);
         assert_eq!(mine[2][1..], ["empty", "0", ""]);
-        let one = String::from_utf8(ok(&["list", archive, "--contigs", "--genome", "GCF_000000003.1"])).unwrap();
+        let one = String::from_utf8(ok(&["list", archive, "--contigs", "--no-header", "--genome", "GCF_000000003.1"])).unwrap();
         assert_eq!(one.lines().count(), 2);
         assert_eq!(gcompress(&["list", archive, "--contigs", "--long"]).status.code(), Some(2));
 
@@ -594,7 +594,7 @@ fn representatives_lead_their_packs() {
     // one representative per species (genome i has species i % 3), none of them the first by accession
     std::fs::write(p("reps.txt"), "# accession\tspecies\nGCF_000000006.1\talpha\nRS_GCF_000000004.1\tbeta\nGCF_000000005.1\tdelta\nGCF_000000099.1\tnot in the table\n").unwrap();
     let order = |archive: &str| -> Vec<(String, String)> {
-        String::from_utf8(ok(&["list", archive, "--long"])).unwrap().lines().map(|l| l.split('\t').collect::<Vec<_>>()).map(|f| (f[1].to_string(), f[0][10..13].to_string())).collect()
+        String::from_utf8(ok(&["list", archive, "--long", "--no-header"])).unwrap().lines().map(|l| l.split('\t').collect::<Vec<_>>()).map(|f| (f[1].to_string(), f[0][10..13].to_string())).collect()
     };
     let by_pack = |archive: &str| -> Vec<String> {
         let mut packs: BTreeMap<u32, Vec<String>> = BTreeMap::new();
@@ -630,4 +630,185 @@ fn representatives_lead_their_packs() {
     for (acc, data) in &expected {
         assert_eq!(&std::fs::read(out.join(format!("{acc}.fna"))).unwrap(), data, "{acc}");
     }
+}
+
+/// `--meta`, `list --columns` and its header row, `verify --quick`, `completions` and
+/// `--max-memory`.
+#[test]
+fn metadata_columns_quick_verify_and_memory_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |name: &str| d.join(name).to_str().unwrap().to_string();
+    let expected = write_genomes(d, 0..12, "genomes.tsv");
+    let archive = p("a.gcz");
+    let text = |args: &[&str]| String::from_utf8(ok(args)).unwrap();
+
+    // metadata: set at build, shown by info and stats, changed and removed by append
+    ok(&["build", "-g", &p("genomes.tsv"), "-o", &archive, "--min-pack-bases", "100000", "--max-pack-bases", "200000", "--meta", "release=R1", "--meta", "note = two words = kept", "-q"]);
+    let info = text(&["info", &archive]);
+    assert!(info.contains("Metadata       release = R1\nMetadata       note = two words = kept\n"), "{info}");
+    assert!(info.contains("(container v2, catalogue v3)"), "{info}");
+    assert!(text(&["stats", &archive]).contains("meta.release\tR1\nmeta.note\ttwo words = kept\n"));
+    let len0 = std::fs::metadata(&archive).unwrap().len();
+    ok(&["append", &archive, "--meta", "release=R2", "--meta", "note=", "--meta", "source=test", "-q"]);
+    let info = text(&["info", &archive]);
+    assert!(info.contains("Metadata       release = R2\nMetadata       source = test\n") && !info.contains("note ="), "{info}");
+    let len1 = std::fs::metadata(&archive).unwrap().len();
+    assert!(len1 > len0, "a metadata change writes a new catalogue");
+    // the same values again change nothing, and an append needs something to do
+    let again = gcompress(&["append", &archive, "--meta", "release=R2"]);
+    assert!(again.status.success() && String::from_utf8_lossy(&again.stderr).contains("is unchanged"));
+    assert_eq!(std::fs::metadata(&archive).unwrap().len(), len1);
+    assert_eq!(gcompress(&["append", &archive]).status.code(), Some(2));
+    assert_eq!(gcompress(&["append", &archive, "--meta", "release=R2", "--prune"]).status.code(), Some(1));
+    for bad in ["novalue", "=x", "two words=x"] {
+        assert_eq!(gcompress(&["append", &archive, "--meta", bad]).status.code(), Some(2), "{bad}");
+    }
+
+    // list: header rows, chosen columns, MD5 of the file as it was added
+    let long = text(&["list", &archive, "--long"]);
+    assert_eq!(long.lines().next(), Some("accession\tpack\tfasta_bytes\tcontigs\tbases\ttaxonomy"));
+    assert_eq!(long.lines().count(), 13);
+    assert_eq!(text(&["list", &archive, "--long", "--no-header"]), long.split_once('\n').unwrap().1);
+    assert_eq!(text(&["list", &archive]).lines().count(), 12, "a plain list has no header");
+    let cols = text(&["list", &archive, "--columns", "accession,md5,fasta_bytes,genus,species,domain,verbatim,index,contigs,bases", "--genome", "GCF_000000005.1"]);
+    let data = &expected["GCF_000000005.1"];
+    let md5: String = gcompress::pack::md5_of(data).iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(cols, format!("accession\tmd5\tfasta_bytes\tgenus\tspecies\tdomain\tverbatim\tindex\tcontigs\tbases\nGCF_000000005.1\t{md5}\t{}\tG9\tG9 delta\tArchaea\tno\t1\t2\t40000\n", data.len()));
+    assert_eq!(text(&["list", &archive, "--columns", "species", "--no-header", "--taxon", "g__G9"]), "G9 delta\n".repeat(4));
+    assert_eq!(text(&["list", &archive, "--contigs", "--genome", "GCF_000000005.1"]).lines().next(), Some("accession\tcontig\tlength\tdescription"));
+    let bad = gcompress(&["list", &archive, "--columns", "accession,size"]);
+    assert!(bad.status.code() == Some(2) && String::from_utf8_lossy(&bad.stderr).contains("known: accession, pack"));
+    assert_eq!(gcompress(&["list", &archive, "--columns", "md5", "--long"]).status.code(), Some(2));
+
+    // completions name the commands
+    for shell in ["bash", "zsh", "fish"] {
+        let script = text(&["completions", shell]);
+        assert!(script.contains("gcompress") && script.contains("subset") && script.contains("max-memory"), "{shell}");
+    }
+
+    // a memory budget too small for two packs still does everything, one pack at a time
+    assert_eq!(text(&["-t", "4", "--max-memory", "1", "extract", &archive, "--all", "-c", "--tar"]).len(), text(&["-t", "4", "--max-memory", "0", "extract", &archive, "--all", "-c", "--tar"]).len());
+    let small = p("budget.gcz");
+    ok(&["-t", "4", "--max-memory", "300M", "build", "-g", &p("genomes.tsv"), "-o", &small, "--min-pack-bases", "100000", "--max-pack-bases", "200000", "--verify", "-q"]);
+    ok(&["-t", "4", "--max-memory", "1K", "verify", &small]);
+    let out = d.join("out");
+    ok(&["--max-memory", "2.5G", "extract", &small, "--all", "-O", out.to_str().unwrap(), "--verify"]);
+    for (acc, data) in &expected {
+        assert_eq!(&std::fs::read(out.join(format!("{acc}.fna"))).unwrap(), data, "{acc}");
+    }
+    assert_eq!(gcompress(&["--max-memory", "lots", "verify", &small]).status.code(), Some(2));
+
+    // verify --quick reads every pack and finds a flipped byte without decoding
+    let quick = gcompress(&["verify", &archive, "--quick"]);
+    assert!(quick.status.success() && String::from_utf8_lossy(&quick.stderr).contains("OK (quick): 3 packs"), "{}", String::from_utf8_lossy(&quick.stderr));
+    let mut bytes = std::fs::read(&archive).unwrap();
+    bytes[len0 as usize / 2] ^= 0x40;
+    std::fs::write(&archive, &bytes).unwrap();
+    let quick = gcompress(&["verify", &archive, "--quick"]);
+    assert!(!quick.status.success() && String::from_utf8_lossy(&quick.stderr).contains("checksum mismatch in pack"), "{}", String::from_utf8_lossy(&quick.stderr));
+}
+
+/// `subset` and `compact` copy packs into a new archive; an archive in the layout of earlier
+/// builds is still read and takes the new layout on its next append.
+#[test]
+fn subset_compact_and_old_layout() {
+    use gcompress::archive::{Archive, FOOTER_LEN, FOOT_MAGIC};
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |name: &str| d.join(name).to_str().unwrap().to_string();
+    let mut expected = write_genomes(d, 0..12, "genomes.tsv");
+    let archive = p("a.gcz");
+    let text = |args: &[&str]| String::from_utf8(ok(args)).unwrap();
+    let extracted = |archive: &str, name: &str| -> BTreeMap<String, Vec<u8>> {
+        let out = d.join(name);
+        ok(&["extract", archive, "--all", "-O", out.to_str().unwrap(), "--verify"]);
+        std::fs::read_dir(&out).unwrap().map(|e| e.unwrap()).map(|e| (e.file_name().to_str().unwrap().trim_end_matches(".fna").to_string(), std::fs::read(e.path()).unwrap())).collect()
+    };
+    ok(&["build", "-g", &p("genomes.tsv"), "-o", &archive, "--min-pack-bases", "100000", "--max-pack-bases", "200000", "--meta", "release=R1", "-q"]);
+
+    // rewrite the catalogue the way builds before the sectioned layout stored it
+    let old = p("old.gcz");
+    {
+        let ar = Archive::open(Path::new(&archive)).unwrap();
+        let cat_start = ar.file_len - FOOTER_LEN - ar.catalog_bytes;
+        let mut bytes = std::fs::read(&archive).unwrap();
+        bytes.truncate(cat_start as usize);
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let cat = zstd::bulk::compress(&ar.catalog.serialize(), 19).unwrap();
+        bytes.extend_from_slice(&cat);
+        bytes.extend_from_slice(FOOT_MAGIC);
+        bytes.extend_from_slice(&cat_start.to_le_bytes());
+        bytes.extend_from_slice(&(cat.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&xxhash_rust::xxh3::xxh3_64(&cat).to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&old, bytes).unwrap();
+    }
+    let info = text(&["info", &old]);
+    assert!(info.contains("(container v1, catalogue v1)") && !info.contains("Metadata"), "{info}");
+    assert_eq!(text(&["list", &old, "--long"]), text(&["list", &archive, "--long"]));
+    assert_eq!(extracted(&old, "old_out"), expected);
+    // an append to it (same species, so the new packs reference old ones) writes the new layout
+    expected.extend(write_genomes(d, 12..18, "more.tsv"));
+    std::fs::write(p("remove.txt"), "GCF_000000000.1\nGCF_000000003.1\nGCF_000000006.1\nGCF_000000009.1\nGCF_000000001.1\n").unwrap();
+    let err = String::from_utf8(gcompress(&["append", &old, "-g", &p("more.tsv"), "--remove", &p("remove.txt"), "--verify"]).stderr).unwrap();
+    assert!(!err.contains("(0 with a reference pack"), "{err}");
+    for gone in ["GCF_000000000.1", "GCF_000000003.1", "GCF_000000006.1", "GCF_000000009.1", "GCF_000000001.1"] {
+        expected.remove(gone);
+    }
+    let info = text(&["info", &old]);
+    assert!(info.contains("(container v2, catalogue v3)"), "{info}");
+    assert_eq!(extracted(&old, "appended_out"), expected);
+
+    // subset: the genomes of the append only; the packs they reference come along
+    let sub = p("sub.gcz");
+    std::fs::write(p("want.txt"), "GCF_000000012.1\nGCF_000000016.1\nGCF_000000017.1\n").unwrap();
+    let err = String::from_utf8(gcompress(&["subset", &old, "--list", &p("want.txt"), "-o", &sub]).stderr).unwrap();
+    assert!(err.contains("[subset] 3 genomes in"), "{err}");
+    assert!(err.contains("not selected and are not listed"), "{err}");
+    let mut listed: Vec<String> = text(&["list", &sub]).lines().map(String::from).collect();
+    listed.sort();
+    assert_eq!(listed, ["GCF_000000012.1", "GCF_000000016.1", "GCF_000000017.1"]);
+    let got = extracted(&sub, "sub_out");
+    assert_eq!(got.len(), 3);
+    assert!(got.iter().all(|(acc, data)| &expected[acc] == data));
+    ok(&["verify", &sub]);
+    ok(&["verify", &sub, "--quick"]);
+    let info = text(&["info", &sub]);
+    assert!(info.contains("\nSubset         20") && info.contains(": 3 of 13 genomes"), "{info}");
+    assert!(std::fs::metadata(&sub).unwrap().len() < std::fs::metadata(&old).unwrap().len());
+    // a taxon, and everything
+    ok(&["subset", &old, "--taxon", "s__G9 delta", "-o", &sub, "--force"]);
+    assert_eq!(text(&["list", &sub, "--columns", "species", "--no-header"]), "G9 delta\n".repeat(6));
+    ok(&["verify", &sub]);
+    // refusals: an existing output, the archive itself, nothing selected, an unknown accession
+    assert_eq!(gcompress(&["subset", &old, "--all", "-o", &sub]).status.code(), Some(1));
+    assert_eq!(gcompress(&["subset", &old, "--all", "-o", &old, "--force"]).status.code(), Some(1));
+    assert_eq!(gcompress(&["subset", &old, "-o", &p("none.gcz")]).status.code(), Some(1));
+    assert_eq!(gcompress(&["subset", &old, "--genome", "GCF_999999999.1", "-o", &p("none.gcz")]).status.code(), Some(1));
+    assert!(!Path::new(&p("none.gcz")).exists() && !Path::new(&p("none.gcz.tmp")).exists());
+    assert_eq!(extracted(&old, "still_out"), expected, "the source is untouched");
+
+    // compact: the earlier catalogue and the pack left with no genomes go; the rest is the same
+    let info = text(&["info", &old]);
+    assert!(line(&info, "Unused").contains("`gcompress compact` reclaims"), "{info}");
+    let compacted = p("compact.gcz");
+    let err = String::from_utf8(gcompress(&["compact", &old, "-o", &compacted]).stderr).unwrap();
+    assert!(err.contains("[compact] 13 genomes in"), "{err}");
+    assert!(std::fs::metadata(&compacted).unwrap().len() < std::fs::metadata(&old).unwrap().len());
+    assert_eq!(extracted(&compacted, "compact_out"), expected);
+    assert_eq!(text(&["list", &compacted, "--columns", "accession,md5,taxonomy,fasta_bytes,contigs,bases"]), text(&["list", &old, "--columns", "accession,md5,taxonomy,fasta_bytes,contigs,bases"]));
+    let info = text(&["info", &compacted]);
+    assert!(info.contains("\nCompact        20") && !info.contains("catalogues "), "{info}");
+    ok(&["verify", &compacted]);
+    // a compacted archive can be appended to, and compacting an archive with nothing to drop changes nothing in size
+    expected.extend(write_genomes(d, 18..21, "third.tsv"));
+    ok(&["append", &compacted, "-g", &p("third.tsv"), "--verify", "-q"]);
+    assert_eq!(extracted(&compacted, "compact_appended_out"), expected);
+    let twice = p("twice.gcz");
+    ok(&["compact", &p("sub.gcz"), "-o", &twice]);
+    // (but for the note of the step in the catalogue)
+    assert!(std::fs::metadata(&twice).unwrap().len().abs_diff(std::fs::metadata(&sub).unwrap().len()) < 64);
+    assert_eq!(text(&["list", &twice, "--long"]), text(&["list", &sub, "--long"]));
 }

@@ -379,6 +379,59 @@ fn mutation_fuzz() {
             let _ = Catalog::deserialize(&m);
         });
     }
+
+    // the sectioned catalogue: damage inside the sections (bytes, entry counts, kinds, order,
+    // missing and repeated sections), stored with valid framing, and damage to the stored bytes
+    let big = Catalog {
+        meta: vec![("release".into(), "R1".into())],
+        taxa: (0..40).map(|i| format!("d__B;p__P{};s__X {i}", i % 3)).collect(),
+        genomes: (0..120).map(|i| GenomeEntry { accession: format!("GCF_{i:09}.1"), taxon: i % 40, pack: i / 100, index: i % 100, raw_size: 1 << 22, seq_len: 4_000_000, n_records: i, md5: [i as u8; 16], raw_mode: i % 9 == 0 }).collect(),
+        ..catalog.clone()
+    };
+    assert_eq!(Catalog::from_stored(&big.to_stored().unwrap()).unwrap().genomes.len(), 120);
+    let sections = big.sections();
+    let stored = big.to_stored().unwrap();
+    for it in 0..iters * 5 {
+        let mut s = sections.clone();
+        for _ in 0..1 + r.below(3) {
+            let k = r.below(s.len());
+            match r.below(10) {
+                0 => s[k].1 = [0, 1, s[k].1.wrapping_add(1), s[k].1.saturating_sub(1), u64::MAX, 1 << 40][r.below(6)],
+                1 => s[k].0 = r.below(7) as u8,
+                2 => {
+                    s.remove(k);
+                    if s.is_empty() {
+                        s.push(sections[0].clone());
+                    }
+                }
+                3 => {
+                    let dup = s[k].clone();
+                    s.insert(r.below(s.len() + 1), dup);
+                }
+                4 => {
+                    let n = r.below(s[k].2.len() + 1);
+                    s[k].2.truncate(n);
+                }
+                _ if !s[k].2.is_empty() => {
+                    let i = r.below(s[k].2.len());
+                    s[k].2[i] ^= 1 + r.below(255) as u8;
+                }
+                _ => {}
+            }
+        }
+        let m = gcompress::catalog::pack_sections(&s).unwrap();
+        run(&mut sites, "catalogue sections", &format!("it={it}"), || {
+            let _ = Catalog::from_stored(&m);
+        });
+        let mut m = stored.clone();
+        for _ in 0..1 + r.below(3) {
+            let i = r.below(m.len().min(if it % 2 == 0 { 64 } else { usize::MAX }));
+            m[i] ^= 1 + r.below(255) as u8;
+        }
+        run(&mut sites, "stored catalogue", &format!("it={it}"), || {
+            let _ = Catalog::from_stored(&m);
+        });
+    }
     report(&sites);
 }
 

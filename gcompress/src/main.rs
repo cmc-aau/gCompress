@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use gcompress::archive::{build_archive, Archive, BuildOptions};
 use gcompress::catalog::taxon_matches;
 use gcompress::pack::{CodecOptions, SeqCodec, STREAM_NAMES};
@@ -17,6 +17,11 @@ struct Cli {
     /// Worker threads (default: all cores)
     #[arg(short = 't', long, global = true)]
     threads: Option<usize>,
+    /// Memory to plan for, e.g. 64G or 800M: fewer packs are encoded or decoded at once when
+    /// their estimated memory would exceed it. 0 sets no limit [default: 80% of the memory
+    /// available at start]
+    #[arg(long, global = true, value_name = "SIZE", value_parser = parse_size)]
+    max_memory: Option<u64>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -37,6 +42,12 @@ enum Cmd {
     Stats(StatsArgs),
     /// Decode every genome and check MD5s against the catalogue
     Verify(VerifyArgs),
+    /// Write a new archive with a selection of genomes, copying their packs as they are
+    Subset(SubsetArgs),
+    /// Write a new archive without the space that appends left unused
+    Compact(CompactArgs),
+    /// Print a completion script for a shell
+    Completions(CompletionsArgs),
     /// Add genomes to an archive in place, e.g. to update it to a new GTDB release
     Append(AppendArgs),
     /// Remove the unfinished tail an interrupted `append` left behind
@@ -54,12 +65,45 @@ struct RepairArgs {
 }
 
 #[derive(Args)]
+struct SubsetArgs {
+    archive: PathBuf,
+    #[command(flatten)]
+    sel: Selection,
+    /// Output archive
+    #[arg(short, long)]
+    output: PathBuf,
+    /// Replace the output archive if it already exists
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Args)]
+struct CompactArgs {
+    archive: PathBuf,
+    /// Output archive
+    #[arg(short, long)]
+    output: PathBuf,
+    /// Replace the output archive if it already exists
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Args)]
+struct CompletionsArgs {
+    shell: clap_complete::Shell,
+}
+
+#[derive(Args)]
 struct AppendArgs {
     archive: PathBuf,
     /// TSV: accession, FASTA path, GTDB taxonomy[, genome size bp]. Genomes not yet in the
-    /// archive are added; genomes already in it take this taxonomy.
-    #[arg(short, long)]
-    genomes: PathBuf,
+    /// archive are added; genomes already in it take this taxonomy. May be left out when only
+    /// --remove or --meta is given.
+    #[arg(short, long, required_unless_present_any = ["remove", "meta"])]
+    genomes: Option<PathBuf>,
+    /// Set a metadata value, KEY=VALUE (repeatable); `KEY=` removes the key
+    #[arg(long, value_name = "KEY=VALUE", value_parser = parse_meta)]
+    meta: Vec<(String, String)>,
     /// Also drop archive genomes that are not in --genomes (catalogue only; space is kept)
     #[arg(long)]
     prune: bool,
@@ -206,6 +250,10 @@ struct BuildArgs {
     /// Maximum zstd window log for sequence data (zstd codec)
     #[arg(long, default_value_t = 30)]
     window_log: u32,
+    /// Record a metadata value in the archive, KEY=VALUE (repeatable), e.g. release=R232;
+    /// `info` shows it
+    #[arg(long, value_name = "KEY=VALUE", value_parser = parse_meta)]
+    meta: Vec<(String, String)>,
     /// Only print the packing plan
     #[arg(long)]
     dry_run: bool,
@@ -281,13 +329,122 @@ struct ListArgs {
     archive: PathBuf,
     #[command(flatten)]
     sel: Selection,
-    /// Also print pack, size, records and taxonomy
+    /// Print a table: accession, pack, fasta_bytes, contigs, bases and taxonomy
     #[arg(short, long)]
     long: bool,
-    /// Print one line per contig: accession, sequence name, length and the rest of its header
-    /// line. Reads the start of each pack; no sequence is decoded
-    #[arg(long, conflicts_with = "long")]
+    /// Print a table with these columns, comma-separated: accession, pack, index, fasta_bytes,
+    /// contigs, bases, md5, verbatim, taxonomy, domain, phylum, class, order, family, genus,
+    /// species
+    #[arg(long, value_delimiter = ',', value_name = "COLUMNS", value_parser = parse_column, conflicts_with = "long")]
+    columns: Vec<Column>,
+    /// Print one line per contig: accession, contig, length and description (the rest of its
+    /// header line). Reads the start of each pack; no sequence is decoded
+    #[arg(long, conflicts_with_all = ["long", "columns"])]
     contigs: bool,
+    /// Leave out the header row of --long, --columns and --contigs
+    #[arg(long)]
+    no_header: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Column {
+    Accession,
+    Pack,
+    Index,
+    FastaBytes,
+    Contigs,
+    Bases,
+    Md5,
+    Verbatim,
+    Taxonomy,
+    /// One rank of the taxonomy, by its prefix letter.
+    Rank(char),
+}
+
+const COLUMNS: [(&str, Column); 16] = [
+    ("accession", Column::Accession),
+    ("pack", Column::Pack),
+    ("index", Column::Index),
+    ("fasta_bytes", Column::FastaBytes),
+    ("contigs", Column::Contigs),
+    ("bases", Column::Bases),
+    ("md5", Column::Md5),
+    ("verbatim", Column::Verbatim),
+    ("taxonomy", Column::Taxonomy),
+    ("domain", Column::Rank('d')),
+    ("phylum", Column::Rank('p')),
+    ("class", Column::Rank('c')),
+    ("order", Column::Rank('o')),
+    ("family", Column::Rank('f')),
+    ("genus", Column::Rank('g')),
+    ("species", Column::Rank('s')),
+];
+
+fn parse_column(s: &str) -> std::result::Result<Column, String> {
+    let known = || COLUMNS.iter().map(|c| c.0).collect::<Vec<_>>().join(", ");
+    COLUMNS.iter().find(|c| c.0 == s.trim()).map(|c| c.1).ok_or_else(|| format!("unknown column (known: {})", known()))
+}
+
+/// `KEY=VALUE` for `--meta`. Keys and values end up in one line of text each, so neither may
+/// hold a line break or a tab, and a key holds no space or '='.
+fn parse_meta(s: &str) -> std::result::Result<(String, String), String> {
+    let Some((k, v)) = s.split_once('=') else { return Err("expected KEY=VALUE".into()) };
+    let (k, v) = (k.trim(), v.trim());
+    if k.is_empty() || k.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("the key must not be empty or contain spaces".into());
+    }
+    if v.chars().any(|c| c.is_control()) {
+        return Err("the value must not contain tabs or line breaks".into());
+    }
+    Ok((k.to_string(), v.to_string()))
+}
+
+/// A size in bytes: a number with an optional K, M, G or T suffix (powers of 1024).
+fn parse_size(s: &str) -> std::result::Result<u64, String> {
+    let t = s.trim().trim_end_matches(['B', 'b']).trim_end_matches(['i', 'I']);
+    let (digits, shift) = match t.chars().last().map(|c| c.to_ascii_uppercase()) {
+        Some('K') => (&t[..t.len() - 1], 10),
+        Some('M') => (&t[..t.len() - 1], 20),
+        Some('G') => (&t[..t.len() - 1], 30),
+        Some('T') => (&t[..t.len() - 1], 40),
+        _ => (t, 0),
+    };
+    let n: f64 = digits.trim().parse().map_err(|_| "expected a size such as 64G, 800M or 0".to_string())?;
+    if !n.is_finite() || n < 0.0 {
+        return Err("expected a size such as 64G, 800M or 0".into());
+    }
+    Ok((n * (1u64 << shift) as f64) as u64)
+}
+
+/// The memory budget in use: `--max-memory`, or 80% of what is available (the smaller of the
+/// kernel's MemAvailable and the limit of this process's control group). `None`: no limit.
+static MAX_MEMORY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+
+fn max_memory() -> Option<u64> {
+    *MAX_MEMORY.get().unwrap_or(&None)
+}
+
+fn available_memory() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+    let avail = meminfo.as_deref().and_then(|m| m.lines().find_map(|l| l.strip_prefix("MemAvailable:"))).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok()).map(|kb| kb * 1024);
+    // a container or batch job may be allowed less than the machine has free
+    let cgroup = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v < 1 << 60);
+    match (avail, cgroup) {
+        (Some(a), Some(c)) => Some(a.min(c)),
+        (a, c) => a.or(c),
+    }
+}
+
+/// Open an archive for a command. It is never dropped: freeing the catalogue of a large
+/// archive entry by entry takes tens of milliseconds, which the exit of the process does at once.
+fn open_archive(path: &std::path::Path) -> Result<std::mem::ManuallyDrop<Archive>> {
+    let mut ar = Archive::open(path)?;
+    ar.max_memory = max_memory();
+    Ok(std::mem::ManuallyDrop::new(ar))
 }
 
 #[derive(Args)]
@@ -314,6 +471,10 @@ struct InfoArgs {
 #[derive(Args)]
 struct VerifyArgs {
     archive: PathBuf,
+    /// Only check the checksums of the packs and the catalogue: reads the whole archive but
+    /// decodes nothing, so it finds damaged bytes, not a genome that decodes wrongly
+    #[arg(long)]
+    quick: bool,
 }
 
 /// Upper limit of `--max-pack-bases`. A pack's sequence is one gseq stream of fewer than 2^32
@@ -348,6 +509,12 @@ fn run() -> Result<()> {
     if let Some(t) = cli.threads {
         rayon::ThreadPoolBuilder::new().num_threads(t).build_global()?;
     }
+    let budget = match cli.max_memory {
+        Some(0) => None,
+        Some(b) => Some(b),
+        None => available_memory().map(|a| a / 5 * 4),
+    };
+    let _ = MAX_MEMORY.set(budget);
     match cli.cmd {
         Cmd::Build(a) => cmd_build(a),
         Cmd::Extract(a) => cmd_extract(a),
@@ -356,6 +523,12 @@ fn run() -> Result<()> {
         Cmd::Info(a) => cmd_info(a),
         Cmd::Stats(a) => cmd_stats(a),
         Cmd::Verify(a) => cmd_verify(a),
+        Cmd::Subset(a) => cmd_subset(a),
+        Cmd::Compact(a) => cmd_compact(a),
+        Cmd::Completions(a) => {
+            clap_complete::generate(a.shell, &mut Cli::command(), "gcompress", &mut std::io::stdout().lock());
+            Ok(())
+        }
         Cmd::Append(a) => cmd_append(a),
         Cmd::Repair(a) => cmd_repair(a),
         Cmd::Order(a) => cmd_order(a),
@@ -410,7 +583,7 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
         a.order.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "taxonomy+accession".into()),
         if a.representatives.is_some() { " representatives=first" } else { "" }
     );
-    let s = build_archive(&genomes, &packs, &a.output, &BuildOptions { codec, params, verbose: !a.quiet, verify: a.verify })?;
+    let s = build_archive(&genomes, &packs, &a.output, &BuildOptions { codec, params, verbose: !a.quiet, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory() })?;
     let el = t0.elapsed().as_secs_f64();
     eprintln!(
         "[build] done: {} genomes, {} packs, {:.3} GB -> {:.3} GB ({:.1}x) in {:.1} s; {} genomes stored verbatim",
@@ -518,7 +691,7 @@ fn extract_regions(ar: &Archive, a: &ExtractArgs) -> Result<()> {
 
 fn cmd_extract(a: ExtractArgs) -> Result<()> {
     let t0 = Instant::now();
-    let ar = Archive::open(&a.archive)?;
+    let ar = open_archive(&a.archive)?;
     if !a.region.is_empty() || a.regions.is_some() {
         if let Some(sep) = &a.tag_headers {
             if sep.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -710,32 +883,60 @@ fn list_contigs(ar: &Archive, ids: &[u32], out: &mut impl Write) -> Result<()> {
 }
 
 fn cmd_list(a: ListArgs) -> Result<()> {
-    let ar = Archive::open(&a.archive)?;
+    let ar = open_archive(&a.archive)?;
     let (ids, n_missing) = select(&ar, &a.sel, true)?;
     if n_missing > 0 {
         bail!("{n_missing} requested taxa or accessions not found in the archive");
     }
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     if a.contigs {
+        if !a.no_header {
+            writeln!(out, "accession\tcontig\tlength\tdescription")?;
+        }
         return list_contigs(&ar, &ids, &mut out);
+    }
+    let columns: Vec<Column> = match (a.long, a.columns.is_empty()) {
+        (true, _) => vec![Column::Accession, Column::Pack, Column::FastaBytes, Column::Contigs, Column::Bases, Column::Taxonomy],
+        (false, false) => a.columns.clone(),
+        (false, true) => {
+            for id in ids {
+                writeln!(out, "{}", ar.catalog.genomes[id as usize].accession)?;
+            }
+            return Ok(());
+        }
+    };
+    if !a.no_header {
+        let names: Vec<&str> = columns.iter().map(|c| COLUMNS.iter().find(|k| k.1 == *c).map_or("", |k| k.0)).collect();
+        writeln!(out, "{}", names.join("\t"))?;
     }
     for id in ids {
         let g = &ar.catalog.genomes[id as usize];
-        if a.long {
-            writeln!(
-                out,
-                "{}\t{}\t{}\t{}\t{}\t{}",
-                g.accession, g.pack, g.raw_size, g.n_records, g.seq_len, ar.catalog.taxa[g.taxon as usize]
-            )?;
-        } else {
-            writeln!(out, "{}", g.accession)?;
+        let taxonomy = &ar.catalog.taxa[g.taxon as usize];
+        for (i, c) in columns.iter().enumerate() {
+            if i > 0 {
+                out.write_all(b"\t")?;
+            }
+            match c {
+                Column::Accession => write!(out, "{}", g.accession)?,
+                Column::Pack => write!(out, "{}", g.pack)?,
+                Column::Index => write!(out, "{}", g.index)?,
+                Column::FastaBytes => write!(out, "{}", g.raw_size)?,
+                Column::Contigs => write!(out, "{}", g.n_records)?,
+                Column::Bases => write!(out, "{}", g.seq_len)?,
+                Column::Md5 => g.md5.iter().try_for_each(|b| write!(out, "{b:02x}"))?,
+                Column::Verbatim => write!(out, "{}", if g.raw_mode { "yes" } else { "no" })?,
+                Column::Taxonomy => write!(out, "{taxonomy}")?,
+                // the name without its "g__" prefix; empty when the taxonomy lacks the rank
+                Column::Rank(r) => write!(out, "{}", taxonomy.split(';').find_map(|t| t.trim().strip_prefix(&format!("{r}__"))).unwrap_or(""))?,
+            }
         }
+        out.write_all(b"\n")?;
     }
     Ok(())
 }
 
 fn cmd_taxa(a: TaxaArgs) -> Result<()> {
-    let ar = Archive::open(&a.archive)?;
+    let ar = open_archive(&a.archive)?;
     let prefix = format!("{}__", a.rank.trim_end_matches('_'));
     let mut counts: BTreeMap<&str, (usize, std::collections::BTreeSet<u32>)> = BTreeMap::new();
     for g in &ar.catalog.genomes {
@@ -807,6 +1008,20 @@ fn plural(n: u64, one: &str, many: &str) -> String {
 }
 
 /// One screen about an archive, from the catalogue alone (no pack is read).
+/// The steps recorded in a catalogue's parameters: the build, then each append, subset and
+/// compact ("build params | append <time>: ... | subset <time>: ...").
+fn param_steps(params: &str) -> Vec<(&'static str, &str)> {
+    const STEPS: [(&str, &str); 3] = [(" | append ", "Append"), (" | subset ", "Subset"), (" | compact ", "Compact")];
+    let mut out = Vec::new();
+    let (mut label, mut rest) = ("Build", params);
+    while let Some((at, skip, next)) = STEPS.iter().filter_map(|(sep, l)| rest.find(sep).map(|at| (at, sep.len(), *l))).min() {
+        out.push((label, &rest[..at]));
+        (label, rest) = (next, &rest[at + skip..]);
+    }
+    out.push((label, rest));
+    out
+}
+
 fn cmd_info(a: InfoArgs) -> Result<()> {
     use gcompress::archive::{FOOTER_LEN, SUPERBLOCK_LEN};
     use std::collections::HashSet;
@@ -915,12 +1130,13 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
     writeln!(o, "{:W$}{created}, by {} (container v{}, catalogue v{})", "Created", c.tool_version, ar.format_version, c.version)?;
     // the codec's tuning constants are in `stats`; here they would bury the options that matter
     let params = elide_braces(&timestamp::humanize(&c.params));
-    let mut steps = params.split(" | append ");
-    writeln!(o, "{:W$}{}", "Build", steps.next().unwrap_or(""))?;
     let mut appends = 0u64;
-    for step in steps {
-        writeln!(o, "{:W$}{step}", "Append")?;
-        appends += 1;
+    for (label, text) in param_steps(&params) {
+        writeln!(o, "{:W$}{text}", label)?;
+        appends += (label == "Append") as u64;
+    }
+    for (k, v) in &c.meta {
+        writeln!(o, "{:W$}{k} = {v}", "Metadata")?;
     }
     writeln!(o)?;
 
@@ -978,11 +1194,16 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
         0 => writeln!(o, "{:W$}none", "Unused")?,
         _ => writeln!(
             o,
-            "{:W$}{}{} ({:.2}% of the archive); only a rebuild reclaims it",
+            "{:W$}{}{} ({:.2}% of the archive); {}",
             "Unused",
             if partial_bytes > 0 { "about " } else { "" },
             scaled(unused, "B"),
-            100.0 * unused as f64 / ar.file_len as f64
+            100.0 * unused as f64 / ar.file_len as f64,
+            match (empty_bytes + old_catalogs, partial_bytes) {
+                (0, _) => "only a rebuild reclaims it".to_string(),
+                (c, 0) => format!("`gcompress compact` reclaims it ({})", scaled(c, "B")),
+                (c, _) => format!("`gcompress compact` reclaims {}, a rebuild the rest", scaled(c, "B")),
+            }
         )?,
     }
     if removed > 0 {
@@ -1016,7 +1237,7 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
 }
 
 fn cmd_stats(a: StatsArgs) -> Result<()> {
-    let ar = Archive::open(&a.archive)?;
+    let ar = open_archive(&a.archive)?;
     let c = &ar.catalog;
     if a.packs {
         let mut out = std::io::BufWriter::new(std::io::stdout().lock());
@@ -1041,6 +1262,9 @@ fn cmd_stats(a: StatsArgs) -> Result<()> {
     println!("archive\t{}", a.archive.display());
     println!("tool\t{}", c.tool_version);
     println!("params\t{}", c.params);
+    for (k, v) in &c.meta {
+        println!("meta.{k}\t{v}");
+    }
     println!("genomes\t{}", c.genomes.len());
     println!("genomes_verbatim\t{}", c.genomes.iter().filter(|g| g.raw_mode).count());
     println!("taxa\t{}", c.taxa.len());
@@ -1059,7 +1283,19 @@ fn cmd_stats(a: StatsArgs) -> Result<()> {
 
 fn cmd_verify(a: VerifyArgs) -> Result<()> {
     let t0 = Instant::now();
-    let ar = Archive::open(&a.archive)?;
+    let ar = open_archive(&a.archive)?;
+    if a.quick {
+        let (packs, bytes) = ar.check_packs()?;
+        let el = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "[verify] OK (quick): {} packs ({:.3} GB) and the catalogue match their checksums; no genome was decoded. {:.2} s ({:.0} MB/s)",
+            packs,
+            bytes as f64 / 1e9,
+            el,
+            bytes as f64 / 1e6 / el
+        );
+        return Ok(());
+    }
     let ids: Vec<u32> = (0..ar.catalog.genomes.len() as u32).collect();
     let bytes = AtomicU64::new(0);
     ar.par_for_each(&ids, true, |_, d| {
@@ -1069,6 +1305,70 @@ fn cmd_verify(a: VerifyArgs) -> Result<()> {
     let el = t0.elapsed().as_secs_f64();
     let b = bytes.load(Ordering::Relaxed);
     eprintln!("[verify] OK: {} genomes, {:.3} GB in {:.2} s ({:.0} MB/s)", ids.len(), b as f64 / 1e9, el, b as f64 / 1e6 / el);
+    Ok(())
+}
+
+/// Refuse to write `output` over an existing file without --force, or over the archive read.
+fn check_output(archive: &std::path::Path, output: &std::path::Path, force: bool) -> Result<()> {
+    if output.exists() {
+        if std::fs::canonicalize(output)? == std::fs::canonicalize(archive)? {
+            bail!("the output must be a different file from the archive it is made from");
+        }
+        if !force {
+            bail!("{} already exists; use --force to replace it", output.display());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_subset(a: SubsetArgs) -> Result<()> {
+    let t0 = Instant::now();
+    let ar = open_archive(&a.archive)?;
+    let (ids, n_missing) = select(&ar, &a.sel, false)?;
+    if n_missing > 0 {
+        bail!("{n_missing} requested taxa or accessions not found in the archive");
+    }
+    if ids.is_empty() {
+        bail!("no genomes selected");
+    }
+    check_output(&a.archive, &a.output, a.force)?;
+    let note = format!("subset {}: {} of {} genomes", timestamp::now_iso(), ids.len(), ar.catalog.genomes.len());
+    let s = ar.copy_to(&ids, &a.output, &note)?;
+    eprintln!(
+        "[subset] {} genomes in {} packs, {:.3} GB (of {:.3} GB) in {:.1} s{}",
+        s.genomes,
+        s.packs,
+        s.archive_bytes as f64 / 1e9,
+        s.source_bytes as f64 / 1e9,
+        t0.elapsed().as_secs_f64(),
+        match s.unlisted_genomes {
+            0 => String::new(),
+            n => format!("; packs are copied whole, so the file also holds {} that were not selected and are not listed", plural(n, "genome", "genomes")),
+        }
+    );
+    Ok(())
+}
+
+fn cmd_compact(a: CompactArgs) -> Result<()> {
+    let t0 = Instant::now();
+    let ar = open_archive(&a.archive)?;
+    check_output(&a.archive, &a.output, a.force)?;
+    let ids: Vec<u32> = (0..ar.catalog.genomes.len() as u32).collect();
+    if ids.is_empty() {
+        bail!("the archive lists no genomes");
+    }
+    let note = format!("compact {}", timestamp::now_iso());
+    let s = ar.copy_to(&ids, &a.output, &note)?;
+    eprintln!(
+        "[compact] {} genomes in {} packs ({} dropped): {:.3} GB -> {:.3} GB, {} reclaimed, in {:.1} s",
+        s.genomes,
+        s.packs,
+        plural(s.packs_dropped as u64, "pack", "packs"),
+        s.source_bytes as f64 / 1e9,
+        s.archive_bytes as f64 / 1e9,
+        scaled(s.source_bytes.saturating_sub(s.archive_bytes), "B"),
+        t0.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
@@ -1291,11 +1591,14 @@ fn cmd_repair(a: RepairArgs) -> Result<()> {
 }
 
 fn cmd_append(a: AppendArgs) -> Result<()> {
-    use gcompress::archive::{append_archive, preview_append, AppendOptions, Archive};
+    use gcompress::archive::{append_archive, preview_append, AppendOptions};
     use std::collections::{HashMap, HashSet};
     let t0 = Instant::now();
-    let all = read_genomes_tsv(&a.genomes)?;
-    let ar = Archive::open(&a.archive)?;
+    if a.prune && a.genomes.is_none() {
+        bail!("--prune needs --genomes: it removes the genomes that are not in that table");
+    }
+    let all = a.genomes.as_ref().map(|p| read_genomes_tsv(p)).transpose()?.unwrap_or_default();
+    let ar = open_archive(&a.archive)?;
     let retaxonomy: HashMap<String, String> =
         all.iter().map(|g| (gcompress::catalog::normalize_accession(&g.accession).to_string(), g.taxonomy.clone())).collect();
     let mut remove: Vec<String> = Vec::new();
@@ -1333,7 +1636,8 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         }
     }
     let first_new_pack = ar.catalog.packs.len();
-    drop(ar);
+    // the append opens the archive itself; this copy of the catalogue is no longer needed
+    drop(std::mem::ManuallyDrop::into_inner(ar));
     let est: u64 = fresh.iter().map(|g| g.est_bases).sum();
     eprintln!(
         "[append] {} new genomes (~{:.2} Gbp) in {} packs ({} with a reference pack); {} to restore from packs already in the archive; {} already present; {} to remove",
@@ -1380,6 +1684,9 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         for (acc, old, new) in &s.reclassified {
             writeln!(out, "reclassify\t{acc}\t{old}\t{new}\t-")?;
         }
+        for (k, v) in &a.meta {
+            writeln!(out, "metadata\t{k}\t-\t{}\t-", if v.is_empty() { "(removed)" } else { v })?;
+        }
         out.flush()?;
         eprintln!(
             "[append] dry run: would add {} genomes in {} packs ({} with a reference pack), restore {}, remove {} and reclassify {}; {} was not changed",
@@ -1393,10 +1700,10 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         );
         return Ok(());
     }
-    let s = append_archive(&a.archive, &fresh, &packs, &refs, &BuildOptions { codec, params, verbose: !a.quiet, verify: a.verify }, &aopts)?;
+    let s = append_archive(&a.archive, &fresh, &packs, &refs, &BuildOptions { codec, params, verbose: !a.quiet, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory() }, &aopts)?;
     warn_not_found(&s);
     if s.unchanged {
-        eprintln!("[append] nothing to add, restore, remove or reclassify: {} is unchanged", a.archive.display());
+        eprintln!("[append] nothing to add, restore, remove, reclassify or set: {} is unchanged", a.archive.display());
         return Ok(());
     }
     eprintln!(
