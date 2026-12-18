@@ -1,0 +1,10 @@
+min=100000000 max=2000000000 [build] done: 14392 genomes, 113 packs, 25.863 GB -> 0.735 GB (35.2x) in 146.7 s; 0 genomes stored verbatim
+  bytes=734645891
+min=400000000 max=2000000000 [build] done: 14392 genomes, 41 packs, 25.863 GB -> 0.720 GB (35.9x) in 147.6 s; 0 genomes stored verbatim
+  bytes=719530408
+min=1000000000 max=2000000000 [build] done: 14392 genomes, 23 packs, 25.863 GB -> 0.712 GB (36.3x) in 382.6 s; 0 genomes stored verbatim
+  bytes=712403486
+min=200000000 max=1000000000 [build] done: 14392 genomes, 74 packs, 25.863 GB -> 0.728 GB (35.5x) in 126.2 s; 0 genomes stored verbatim
+  bytes=728466441
+min=200000000 max=4000000000 [build] done: 14392 genomes, 64 packs, 25.863 GB -> 0.721 GB (35.9x) in 228.3 s; 0 genomes stored verbatim
+  bytes=721356912

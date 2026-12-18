@@ -1,0 +1,21 @@
+input .fna.gz bytes: 5861479481
+[build] 5000 genomes (~19.93 Gbp) in 58 packs (min 200000000 / max 2000000000 bases)
+[build] done: 5000 genomes, 58 packs, 20.129 GB -> 1.787 GB (11.3x) in 177.3 s; 0 genomes stored verbatim
+[build]   stream dir :           26999 ->         10370 bytes
+[build]   stream hdr :        90544624 ->       4448497 bytes
+[build]   stream len :         1664824 ->       1485975 bytes
+[build]   stream seq :     19790364031 ->    1781088819 bytes
+[build]   stream raw :               0 ->             0 bytes
+[extract] 5000 genomes, 20.129 GB in 1.64 s (12311 MB/s)
+[extract] 5000 genomes, 20.129 GB in 13.23 s (1522 MB/s)
+[extract] 5000 genomes, 20.129 GB in 29.17 s (690 MB/s)
+what                            seconds          bytes_out      MB_per_s
+zcat_ncbi_gz_cold_P64           140.086813776    20129395775    143
+zcat_ncbi_gz_warm_P64           2.181028327      20129395775    9229
+cat_ncbi_gz_warm_P64            .213518476       5861479481     27451
+zcat_ncbi_gz_to_files_P64       28.531212803     20129395775    705
+gcompress_build_P64             178.052606620    20129395775    113
+gcompress_decode_null_P64       1.677667993      20129395775    11998
+gcompress_decode_stdout_P64     13.275887943     20129395775    1516
+gcompress_extract_to_files_P64  29.211576774     20129395775    689
+sizes                           raw=20129395775  gz=5861479481  gcz=1787228173

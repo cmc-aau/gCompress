@@ -1,0 +1,36 @@
+# Rust build output
+/gcompress/target/
+/gcompress/target-dev/
+
+# Third-party tools are fetched and built locally; only the build notes are tracked
+/third_party/*
+!/third_party/README.md
+
+# GTDB downloads and genome tables (about 900 MB; see README.md)
+/data/
+
+# Downloaded papers
+/docs/refs/
+
+# Benchmarks: results, logs and small genome lists are tracked;
+# inputs, archives, binaries and extracted output are not
+*.gcz
+*.gcz.tmp
+*.bin
+/bench/raw/
+/bench/out/
+/bench/gcz/
+/bench/m1/*/
+/bench/order/*/
+/bench/m5_species_counts.tsv
+/bench/r2/*
+!/bench/r2/log.txt
+!/bench/r2/r2_results.tsv
+!/bench/r2/raw_bytes.txt
+/bench/m5/*
+!/bench/m5/*.log
+!/bench/m5/*.sh
+!/bench/m5/packsize_tune.txt
+!/bench/m5/r232_packs.tsv
+
+__pycache__/

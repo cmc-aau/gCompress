@@ -1,0 +1,13 @@
+set	tool	bytes	comp_s	decomp_s	comp_maxrss_kb	decomp_maxrss_kb	ok
+ealbertii	raw	1474306433					
+ealbertii	gzip_ncbi	433716055					
+ealbertii	agc	110028381	78.39	5.92	2950864	607508	seq_ok
+ealbertii	mbgc_m1	11772080	2.88	2.99	2497912	1109484	exact
+ealbertii	mbgc_m3	9705140	6.93	3.04	1886096	1274116	exact
+ealbertii	hecate_zstd_19	177850457	46.40	4.23	4648108	1106756	exact
+ealbertii	hecate_bwt	231188266	173.53	36.62	2478180	472152	exact
+ealbertii	hecate_markov	33942787	298.37	281.70	4377536	2232008	exact
+ealbertii	xz9_single_thread	53846308	1607.62	5.58	691072	67284	exact
+ealbertii	zstd19_long31	96216855	249.21	2.71	2182692	1441872	exact
+ealbertii	zcat_parallel_16			1.95			
+ealbertii	zcat_serial			8.64			

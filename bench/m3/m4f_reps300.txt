@@ -1,0 +1,6 @@
+[bench] 300 files, 921672225 residues, 5911002 header bytes, read in 3.9 s
+  single genome 150/300: 23.031 s
+  single genome 299/300: 46.994 s
+codec=gseq bytes=203137693 hdr_bytes=302932 bpb=1.7632 enc_s=383.39 (2.4 MB/s) dec_s=48.01 (19.2 MB/s) per_genome_KB=677.1
+  exc_bytes=16659 coder_bytes=203121000 literals=869279415 (94.34%) matches=2352376 rep=1953262 near=44509 jumps=869022 rc=1144352 matched=52119318 avg_match=22
+  cost: lit_run=3257KB literal=193739KB kind=633KB rep_len=988KB near=126KB far_dist=3806KB len=215KB jump_flag=317KB

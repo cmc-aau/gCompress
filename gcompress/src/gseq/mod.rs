@@ -1,0 +1,1071 @@
+//! `gseq`: the gCompress sequence codec.
+//!
+//! Residues are split into a 2-bit ACGT symbol stream plus *exceptions* (runs of any other
+//! byte, e.g. N or IUPAC codes, removed from the symbol stream) and *case runs* (lowercase
+//! acgt). The symbol stream is parsed into literals and matches (forward, reverse-complement,
+//! or "rep" matches that continue the previous alignment diagonal, e.g. across a SNP) and
+//! entropy-coded with a binary arithmetic coder. Literals use a context-mixing model.
+//!
+//! Payload layout:
+//! ```text
+//! "GSQ3" | n_residues | n_symbols | min_far | min_rep | min_near | lit lo,hi,hi_bits (u8)
+//!        | anchor_end | n_blocks | per block: (n_symbols, coded_len) | exc_len | exc (zstd)
+//!        | coded bytes of each block
+//! ```
+
+pub mod coder;
+pub mod lit;
+pub mod matcher;
+
+use crate::varint::{Reader, Writer};
+use anyhow::{bail, Context, Result};
+use coder::{Bm, Decoder, Encoder, NumCoder};
+use lit::LitModel;
+pub use lit::LitParams;
+pub use matcher::{MatchParams, ParseStats};
+use coder::BitIo;
+use matcher::{Blocks, Diag, Kind, Match, RepCache, Scope, Token, N_REP};
+
+const MAGIC: &[u8; 4] = b"GSQ3";
+/// Same as GSQ3 plus a reference prefix (symbols of another stream that matches may use).
+const MAGIC_REF: &[u8; 4] = b"GSQ4";
+
+const SYM_OF: [u8; 256] = {
+    let mut t = [255u8; 256];
+    t[b'A' as usize] = 0;
+    t[b'C' as usize] = 1;
+    t[b'G' as usize] = 2;
+    t[b'T' as usize] = 3;
+    t[b'a' as usize] = 0;
+    t[b'c' as usize] = 1;
+    t[b'g' as usize] = 2;
+    t[b't' as usize] = 3;
+    t
+};
+
+#[derive(Default, Debug, Clone)]
+pub struct EncodeStats {
+    pub parse: ParseStats,
+    pub n_residues: u64,
+    pub n_symbols: u64,
+    pub exc_bytes: u64,
+    pub coder_bytes: u64,
+    /// Bits by category (only with `MatchParams::track_cost`).
+    pub cost: [f64; 8],
+}
+
+pub const COST_NAMES: [&str; 8] = ["lit_run", "literal", "kind", "rep_len", "near", "far_dist", "len", "jump_flag"];
+
+/// Split residues into symbols, exception runs and lowercase runs, in place: on return `buf`
+/// holds the 2-bit symbols. Returns the serialised exception and case lists.
+fn split_in_place(buf: &mut Vec<u8>) -> Vec<u8> {
+    let n = buf.len();
+    let mut exc_runs = Writer::new();
+    let mut case_runs = Writer::new();
+    let (mut n_exc, mut n_case) = (0u64, 0u64);
+    let (mut last_exc_end, mut last_case_end) = (0usize, 0usize);
+    let mut w = 0usize; // write index (<= read index)
+    let mut i = 0usize;
+    while i < n {
+        let b = buf[i];
+        let s = SYM_OF[b as usize];
+        if s == 255 {
+            let mut j = i + 1;
+            while j < n && buf[j] == b {
+                j += 1;
+            }
+            exc_runs.uvar((i - last_exc_end) as u64);
+            exc_runs.uvar((j - i - 1) as u64);
+            exc_runs.u8(b);
+            n_exc += 1;
+            last_exc_end = j;
+            i = j;
+            continue;
+        }
+        if b >= b'a' {
+            let mut j = i + 1;
+            while j < n && buf[j] >= b'a' && SYM_OF[buf[j] as usize] != 255 {
+                j += 1;
+            }
+            case_runs.uvar((i - last_case_end) as u64);
+            case_runs.uvar((j - i - 1) as u64);
+            n_case += 1;
+            last_case_end = j;
+            for k in i..j {
+                buf[w] = SYM_OF[buf[k] as usize];
+                w += 1;
+            }
+            i = j;
+            continue;
+        }
+        buf[w] = s;
+        w += 1;
+        i += 1;
+    }
+    buf.truncate(w);
+    buf.shrink_to_fit();
+    let mut exc = Writer::new();
+    exc.uvar(n_exc);
+    exc.fixed(&exc_runs.buf);
+    exc.uvar(n_case);
+    exc.fixed(&case_runs.buf);
+    exc.buf
+}
+
+/// Map 2-bit symbols to `ACGT` in place. Arithmetic rather than a table lookup so the loop
+/// vectorises (about 5x faster): 65 + 2*b0 + 6*b1 + 11*(b0 & b1) gives 65, 67, 71, 84.
+#[inline]
+fn to_ascii(buf: &mut [u8]) {
+    for x in buf {
+        let (b0, b1) = (*x & 1, (*x >> 1) & 1);
+        *x = 65 + 2 * b0 + 6 * b1 + 11 * (b0 & b1);
+    }
+}
+
+/// Expand `buf` (first `n_sym` bytes: symbols; length `n_res`) into residues in place.
+fn join_in_place(buf: &mut [u8], n_sym: usize, exc: &[u8]) -> Result<()> {
+    let n_res = buf.len();
+    let mut r = Reader::new(exc);
+    // exception runs as (residue start, length, byte)
+    let n_exc = r.uvar()? as usize;
+    let mut runs: Vec<(usize, usize, u8)> = Vec::with_capacity(n_exc.min(1 << 20));
+    let mut rpos = 0usize;
+    let mut in_exc = 0usize;
+    for _ in 0..n_exc {
+        let gap = r.uvar()? as usize;
+        let len = r.uvar()? as usize + 1;
+        let b = r.u8()?;
+        rpos = rpos.checked_add(gap).ok_or_else(|| anyhow::anyhow!("bad exception list"))?;
+        if rpos + len > n_res {
+            bail!("exception list exceeds residue stream");
+        }
+        runs.push((rpos, len, b));
+        rpos += len;
+        in_exc += len;
+    }
+    if n_sym + in_exc != n_res {
+        bail!("residue count mismatch ({} + {} vs {})", n_sym, in_exc, n_res);
+    }
+    // walk backwards: symbols move right by the exception bases before them
+    let mut src = n_sym; // end of unexpanded symbols
+    let mut dst = n_res; // end of expanded residues
+    for &(start, len, b) in runs.iter().rev() {
+        let tail = dst - (start + len);
+        buf.copy_within(src - tail..src, start + len);
+        to_ascii(&mut buf[start + len..start + len + tail]);
+        src -= tail;
+        buf[start..start + len].fill(b);
+        dst = start;
+    }
+    debug_assert_eq!(src, dst);
+    to_ascii(&mut buf[..dst]);
+    let n_case = r.uvar()?;
+    let mut pos = 0usize;
+    for _ in 0..n_case {
+        pos += r.uvar()? as usize;
+        let len = r.uvar()? as usize + 1;
+        if pos + len > n_res {
+            bail!("case run out of range");
+        }
+        for x in &mut buf[pos..pos + len] {
+            *x |= 0x20;
+        }
+        pos += len;
+    }
+    Ok(())
+}
+
+/// Models shared by encoder and decoder; the order of coding calls defines the format.
+struct Models {
+    lits: [NumCoder; 3],
+    is_jump: [Bm; 3],
+    /// match kind tree: [is_rep], then [rep index bits] or [is_near]
+    is_rep: [Bm; 2],
+    rep_idx: [[Bm; N_REP]; 2],
+    is_near: [Bm; 2],
+    near_sign: Bm,
+    near: NumCoder,
+    rc: [Bm; 2],
+    dist: NumCoder,
+    len_rep: [NumCoder; 2],
+    len_near: NumCoder,
+    len_far: NumCoder,
+    lit: LitModel,
+}
+
+impl Models {
+    fn new(lp: LitParams) -> Self {
+        Models {
+            lits: [NumCoder::default(), NumCoder::default(), NumCoder::default()],
+            is_jump: [Bm::default(); 3],
+            is_rep: [Bm::default(); 2],
+            rep_idx: [[Bm::default(); N_REP]; 2],
+            is_near: [Bm::default(); 2],
+            near_sign: Bm::default(),
+            near: NumCoder::default(),
+            rc: [Bm::default(); 2],
+            dist: NumCoder::default(),
+            len_rep: [NumCoder::default(), NumCoder::default()],
+            len_near: NumCoder::default(),
+            len_far: NumCoder::default(),
+            lit: LitModel::new(lp),
+        }
+    }
+}
+
+/// Base aligned with `pos` on the most recent match diagonal (4 if none).
+#[inline(always)]
+fn predict(s: &[u8], cache: &RepCache, pos: usize) -> u8 {
+    if cache.n == 0 {
+        return 4;
+    }
+    let d = cache.diag[0];
+    match cache.ref_at(0, pos as u64) {
+        Some(r) => {
+            let b = s[r as usize];
+            if d.rc {
+                3 - b
+            } else {
+                b
+            }
+        }
+        None => 4,
+    }
+}
+
+/// Context history at `pos`, using only symbols of the current block (from `bs`).
+#[inline]
+fn hist_at(s: &[u8], bs: usize, pos: usize) -> u64 {
+    let start = pos.saturating_sub(32).max(bs);
+    let mut h = 0u64;
+    for &b in &s[start..pos] {
+        h = (h << 2) | b as u64;
+    }
+    h
+}
+
+
+/// Minimum lengths, stored in the stream header.
+#[derive(Clone, Copy)]
+struct Mins {
+    far: u64,
+    rep: u64,
+    near: u64,
+}
+
+/// Code the kind/geometry/length of one match. The encoder passes the true values; the
+/// decoder passes dummies and receives the decoded match. `cache` must be identical on both
+/// sides; it is not updated here.
+#[allow(clippy::too_many_arguments)]
+fn code_match<C: BitIo>(c: &mut C, m: &mut Models, cache: &RepCache, pos: u64, prev_match: bool, lctx: usize, mins: Mins, enc: Option<(Match, Kind)>) -> Result<(Match, Kind)> {
+    let pm = prev_match as usize;
+    let (em, ek) = enc.unwrap_or((Match { rc: false, ref_start: 0, len: 1 }, Kind::Far));
+    let set_cat = |c: &mut C, k: usize| c.set_cat(k);
+    set_cat(c, 7);
+    let jump = m.is_jump[lctx].code(c, (em.len == 0) as u32) == 1;
+    // which candidates are valid rep diagonals at this position
+    let has_rep = cache.n > 0;
+    let kind;
+    if has_rep {
+        set_cat(c, 2);
+        let is_rep = m.is_rep[pm].code(c, matches!(ek, Kind::Rep(_)) as u32);
+        if is_rep == 1 {
+            // unary rep index
+            let ej = if let Kind::Rep(j) = ek { j as usize } else { 0 };
+            let mut j = 0usize;
+            while j + 1 < cache.n {
+                if m.rep_idx[pm][j].code(c, (ej > j) as u32) == 0 {
+                    break;
+                }
+                j += 1;
+            }
+            kind = Kind::Rep(j as u8);
+        } else {
+            let en = matches!(ek, Kind::Near(_)) as u32;
+            kind = if m.is_near[pm].code(c, en) == 1 {
+                let ed = if let Kind::Near(d) = ek { d } else { 1 };
+                set_cat(c, 4);
+                let neg = m.near_sign.code(c, (ed < 0) as u32);
+                let mag = m.near.code(c, ed.unsigned_abs().wrapping_sub(1)) + 1;
+                Kind::Near(if neg == 1 { -(mag as i64) } else { mag as i64 })
+            } else {
+                Kind::Far
+            };
+        }
+    } else {
+        kind = Kind::Far;
+        debug_assert!(enc.is_none() || ek == Kind::Far);
+    }
+    let out = match kind {
+        Kind::Rep(j) => {
+            set_cat(c, 3);
+            let dg = cache.diag[j as usize];
+            let r = cache.ref_at(j as usize, pos).ok_or_else(|| anyhow::anyhow!("corrupt gseq stream: rep before start"))?;
+            let len = if jump { 0 } else { m.len_rep[(j > 0) as usize].code(c, em.len.wrapping_sub(mins.rep)) + mins.rep };
+            Match { rc: dg.rc, ref_start: r, len }
+        }
+        Kind::Near(delta) => {
+            set_cat(c, 6);
+            let dg = cache.diag[0];
+            let nd = Diag { rc: dg.rc, d: dg.d + delta };
+            let r = nd.ref_in(pos, &cache.scope).ok_or_else(|| anyhow::anyhow!("corrupt gseq stream: near before start"))?;
+            let len = if jump { 0 } else { m.len_near.code(c, em.len.wrapping_sub(mins.near)) + mins.near };
+            Match { rc: dg.rc, ref_start: r, len }
+        }
+        Kind::Far => {
+            set_cat(c, 5);
+            let rc = m.rc[0].code(c, em.rc as u32) == 1;
+            let d = m.dist.code(c, pos.wrapping_sub(em.ref_start).wrapping_sub(1)) + 1;
+            if d > pos {
+                bail!("corrupt gseq stream: distance beyond start");
+            }
+            set_cat(c, 6);
+            let len = if jump { 0 } else { m.len_far.code(c, em.len.wrapping_sub(mins.far)) + mins.far };
+            Match { rc, ref_start: pos - d, len }
+        }
+    };
+    debug_assert!(enc.is_none() || (out == em && kind == ek), "enc {em:?} {ek:?} -> {out:?} {kind:?}");
+    Ok((out, kind))
+}
+
+fn encode_symbols(s: &[u8], tokens: &[Token], p: &MatchParams, blocks: &Blocks) -> (Vec<Vec<u8>>, [f64; 8]) {
+    let mins = Mins { far: p.min_match as u64, rep: p.min_rep as u64, near: p.min_near as u64 };
+    let n = s.len();
+    let mut out = Vec::with_capacity(blocks.starts.len());
+    let mut cost = [0f64; 8];
+    let mut ti = 0usize;
+    for b in 0..blocks.starts.len() {
+        let bs = blocks.starts[b];
+        let be = blocks.starts.get(b + 1).copied().unwrap_or(n);
+        let mut c = Encoder::new();
+        c.track = p.track_cost;
+        let mut m = Models::new(p.lit);
+        let mut pos = bs;
+        let mut hist = 0u64;
+        let mut cache = RepCache::default();
+        cache.reset(blocks.scope(b));
+        let mut lctx = 0usize;
+        loop {
+            let t = &tokens[ti];
+            ti += 1;
+            if pos == be {
+                // empty tail token of this block
+                debug_assert!(t.m.is_none() && t.lits == 0);
+                break;
+            }
+            c.cat = 0;
+            m.lits[lctx].code(&mut c, t.lits);
+            c.cat = 1;
+            for _ in 0..t.lits {
+                let sym = s[pos];
+                let pr = if m.lit.wants_pred() { predict(s, &cache, pos) } else { 4 };
+                m.lit.code(&mut c, hist, pr, sym);
+                hist = (hist << 2) | sym as u64;
+                pos += 1;
+            }
+            if pos == be {
+                debug_assert!(t.m.is_none());
+                break;
+            }
+            let (mt, kind) = t.m.expect("token stream ends early");
+            code_match(&mut c, &mut m, &cache, pos as u64, t.lits == 0, lctx, mins, Some((mt, kind))).expect("encoder match");
+            cache.push(Diag::of(&mt, pos as u64));
+            if mt.len == 0 {
+                m.lit.after_jump();
+                lctx = 2;
+                continue;
+            }
+            m.lit.after_match();
+            lctx = matches!(kind, Kind::Rep(_)) as usize;
+            pos += mt.len as usize;
+            hist = hist_at(s, bs, pos);
+        }
+        for (a, x) in cost.iter_mut().zip(c.cost.iter()) {
+            *a += x;
+        }
+        out.push(c.finish());
+    }
+    debug_assert_eq!(ti, tokens.len());
+    (out, cost)
+}
+
+/// Decode block `[bs, be)` of the symbol buffer `s` (earlier referenced blocks already filled),
+/// stopping once position `stop` (<= be) is reached.
+#[allow(clippy::too_many_arguments)]
+fn decode_symbols(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize, scope: Scope, mins: Mins, lp: LitParams) -> Result<()> {
+    let n = be;
+    let mut c = Decoder::new(data);
+    let mut m = Models::new(lp);
+    let mut pos = bs;
+    let mut hist = 0u64;
+    let mut cache = RepCache::default();
+    cache.reset(scope);
+    let mut lctx = 0usize;
+    while pos < stop {
+        let lits = m.lits[lctx].code(&mut c, 0);
+        if lits > (n - pos) as u64 {
+            bail!("corrupt gseq stream: literal run beyond end");
+        }
+        for _ in 0..lits {
+            let pr = if m.lit.wants_pred() { predict(s, &cache, pos) } else { 4 };
+            let sym = m.lit.code(&mut c, hist, pr, 0);
+            s[pos] = sym;
+            hist = (hist << 2) | sym as u64;
+            pos += 1;
+        }
+        if pos == n {
+            break;
+        }
+        if c.overrun() {
+            bail!("corrupt gseq stream: truncated");
+        }
+        let (mt, kind) = code_match(&mut c, &mut m, &cache, pos as u64, lits == 0, lctx, mins, None)?;
+        let len = mt.len as usize;
+        if len == 0 {
+            cache.push(Diag::of(&mt, pos as u64));
+            m.lit.after_jump();
+            lctx = 2;
+            continue;
+        }
+        if pos + len > n {
+            bail!("corrupt gseq stream: bad match length");
+        }
+        let r = mt.ref_start as usize;
+        if mt.rc {
+            if len > r + 1 {
+                bail!("corrupt gseq stream: rc match before start");
+            }
+            let (src, dst) = s.split_at_mut(pos);
+            for (j, d) in dst[..len].iter_mut().enumerate() {
+                *d = 3 - src[r - j];
+            }
+        } else if r + len <= pos {
+            s.copy_within(r..r + len, pos);
+        } else {
+            for j in 0..len {
+                s[pos + j] = s[r + j];
+            }
+        }
+        cache.push(Diag::of(&mt, pos as u64));
+        m.lit.after_match();
+        lctx = matches!(kind, Kind::Rep(_)) as usize;
+        pos += len;
+        hist = hist_at(s, bs, pos);
+    }
+    if stop == be && c.overrun() {
+        bail!("corrupt gseq stream: truncated");
+    }
+    Ok(())
+}
+
+/// Encode residues (any bytes except '\n'; ACGT/acgt are modelled, the rest are exceptions)
+/// as a single block.
+pub fn encode(res: &[u8], p: &MatchParams) -> Result<(Vec<u8>, EncodeStats)> {
+    encode_owned(res.to_vec(), p, &[], 0)
+}
+
+/// Symbol position of residue position `r`, given exception runs `(start, len)` sorted by start.
+fn sym_of(runs: &[(usize, usize)], cum: &[usize], r: usize) -> usize {
+    let idx = runs.partition_point(|x| x.0 < r);
+    let mut before = cum[idx];
+    if idx > 0 {
+        let (st, len) = runs[idx - 1];
+        if r < st + len {
+            before = cum[idx - 1] + (r - st);
+        }
+    }
+    r - before
+}
+
+/// Parse the exception list into runs `(start, len, byte)`, cumulative exception bases before
+/// each run, and case runs `(start, len)`.
+#[allow(clippy::type_complexity)]
+fn parse_exc(exc: &[u8], n_res: usize) -> Result<(Vec<(usize, usize, u8)>, Vec<usize>, Vec<(usize, usize)>)> {
+    let mut r = Reader::new(exc);
+    let n_exc = r.uvar()? as usize;
+    let mut runs = Vec::with_capacity(n_exc.min(1 << 20));
+    let mut cum = Vec::with_capacity(n_exc.min(1 << 20) + 1);
+    cum.push(0usize);
+    let mut rpos = 0usize;
+    for _ in 0..n_exc {
+        let gap = r.uvar()? as usize;
+        let len = r.uvar()? as usize + 1;
+        let b = r.u8()?;
+        rpos = rpos.checked_add(gap).ok_or_else(|| anyhow::anyhow!("bad exception list"))?;
+        if rpos + len > n_res {
+            bail!("exception list exceeds residue stream");
+        }
+        runs.push((rpos, len, b));
+        cum.push(cum.last().unwrap() + len);
+        rpos += len;
+    }
+    let n_case = r.uvar()? as usize;
+    let mut case = Vec::with_capacity(n_case.min(1 << 20));
+    let mut pos = 0usize;
+    for _ in 0..n_case {
+        pos += r.uvar()? as usize;
+        let len = r.uvar()? as usize + 1;
+        if pos + len > n_res {
+            bail!("case run out of range");
+        }
+        case.push((pos, len));
+        pos += len;
+    }
+    Ok((runs, cum, case))
+}
+
+/// As [`encode`], reusing the residue buffer for the symbol stream (halves peak memory).
+///
+/// `genome_res` lists the residue count of each genome in order (may be empty). With
+/// `anchors > 0` and more than `anchors` genomes, the first `anchors` genomes form block 0 and
+/// every later genome is its own block that may reference only the anchors and itself, so a
+/// single genome can be decoded without the rest of the pack.
+pub fn encode_owned(buf: Vec<u8>, p: &MatchParams, genome_res: &[u64], anchors: usize) -> Result<(Vec<u8>, EncodeStats)> {
+    encode_owned_ref(buf, p, genome_res, anchors, Vec::new())
+}
+
+/// 2-bit symbols (0..=3) of residues, for use as a reference: non-ACGT runs are removed.
+pub fn symbols_of(mut residues: Vec<u8>) -> Vec<u8> {
+    split_in_place(&mut residues);
+    residues
+}
+
+/// Like [`encode_owned`], but matches may also use `reference` (2-bit symbols, see
+/// [`symbols_of`] and [`GseqStream::decode_symbols`]); decoding then needs the same reference.
+/// Anchor mode is ignored when a reference is given.
+pub fn encode_owned_ref(mut buf: Vec<u8>, p: &MatchParams, genome_res: &[u64], anchors: usize, reference: Vec<u8>) -> Result<(Vec<u8>, EncodeStats)> {
+    p.lit.validate()?;
+    let n_res = buf.len();
+    if n_res >= u32::MAX as usize {
+        bail!("gseq: stream too large ({} residues)", n_res);
+    }
+    if !genome_res.is_empty() && genome_res.iter().sum::<u64>() != n_res as u64 {
+        bail!("gseq: genome residue counts do not add up");
+    }
+    let exc = split_in_place(&mut buf);
+    let prefix = reference.len();
+    if prefix + buf.len() >= u32::MAX as usize {
+        bail!("gseq: stream plus reference too large");
+    }
+    let ref_hash = if prefix > 0 { xxhash_rust::xxh3::xxh3_64(&reference) } else { 0 };
+    let syms = if prefix > 0 {
+        let mut v = reference;
+        v.reserve_exact(buf.len());
+        v.extend_from_slice(&buf);
+        drop(buf);
+        v
+    } else {
+        buf
+    };
+    let blocks = if prefix > 0 {
+        Blocks::after_prefix(prefix)
+    } else if anchors > 0 && genome_res.len() > anchors {
+        let (runs, cum, _) = parse_exc(&exc, n_res)?;
+        let runs2: Vec<(usize, usize)> = runs.iter().map(|&(a, l, _)| (a, l)).collect();
+        let mut starts = vec![0usize];
+        let mut r = 0usize;
+        for (gi, &gl) in genome_res.iter().enumerate() {
+            if gi >= anchors {
+                starts.push(sym_of(&runs2, &cum, r));
+            }
+            r += gl as usize;
+        }
+        let anchor_end = starts[1];
+        Blocks { starts, anchor_end }
+    } else {
+        Blocks::single()
+    };
+    let exc_z = zstd::bulk::compress(&exc, 19)?;
+    drop(exc);
+    let (tokens, pst) = matcher::parse(&syms, p, &blocks);
+    let (coded, cost) = encode_symbols(&syms, &tokens, p, &blocks);
+    drop(tokens);
+    let mut w = Writer::new();
+    w.fixed(if prefix > 0 { MAGIC_REF } else { MAGIC });
+    w.uvar(n_res as u64);
+    w.uvar((syms.len() - prefix) as u64);
+    if prefix > 0 {
+        w.uvar(prefix as u64);
+        w.u64le(ref_hash);
+    }
+    w.uvar(p.min_match as u64);
+    w.uvar(p.min_rep as u64);
+    w.uvar(p.min_near as u64);
+    w.u8(p.lit.lo as u8);
+    w.u8(p.lit.hi as u8);
+    w.u8(p.lit.hi_bits as u8);
+    w.uvar(blocks.anchor_end as u64);
+    w.uvar(blocks.starts.len() as u64);
+    for (b, cb) in coded.iter().enumerate() {
+        let be = blocks.starts.get(b + 1).copied().unwrap_or(syms.len());
+        w.uvar((be - blocks.starts[b]) as u64);
+        w.uvar(cb.len() as u64);
+    }
+    w.uvar(exc_z.len() as u64);
+    w.fixed(&exc_z);
+    let coder_bytes: usize = coded.iter().map(|c| c.len()).sum();
+    for cb in &coded {
+        w.fixed(cb);
+    }
+    let st = EncodeStats {
+        parse: pst,
+        n_residues: n_res as u64,
+        n_symbols: (syms.len() - prefix) as u64,
+        exc_bytes: exc_z.len() as u64,
+        coder_bytes: coder_bytes as u64,
+        cost,
+    };
+    Ok((w.buf, st))
+}
+
+/// A parsed gseq payload: decode everything, or only some residue ranges.
+pub struct GseqStream<'a> {
+    n_res: usize,
+    /// own symbols (after the reference prefix)
+    n_sym: usize,
+    /// reference prefix length and hash (0 = none)
+    prefix: usize,
+    ref_hash: u64,
+    mins: Mins,
+    lp: LitParams,
+    blocks: Blocks,
+    /// (offset, length) of each block's coded bytes within `data`
+    spans: Vec<(usize, usize)>,
+    data: &'a [u8],
+    exc: Vec<u8>,
+}
+
+impl<'a> GseqStream<'a> {
+    pub fn open(data: &'a [u8], n_residues_expected: usize) -> Result<Self> {
+        let mut r = Reader::new(data);
+        let magic = r.fixed(4)?;
+        let has_ref = if magic == MAGIC {
+            false
+        } else if magic == MAGIC_REF {
+            true
+        } else {
+            bail!("bad gseq magic");
+        };
+        let n_res = r.uvar()? as usize;
+        if n_res != n_residues_expected {
+            bail!("gseq residue count mismatch");
+        }
+        let n_sym = r.uvar()? as usize;
+        if n_sym > n_res {
+            bail!("gseq symbol count exceeds residues");
+        }
+        let (prefix, ref_hash) = if has_ref { (r.uvar()? as usize, r.u64le()?) } else { (0, 0) };
+        if prefix as u64 + n_sym as u64 >= u32::MAX as u64 {
+            bail!("gseq reference too large");
+        }
+        let mins = Mins { far: r.uvar()?, rep: r.uvar()?, near: r.uvar()? };
+        let lp = LitParams { lo: r.u8()? as u32, hi: r.u8()? as u32, hi_bits: r.u8()? as u32 };
+        lp.validate()?;
+        let anchor_end = r.uvar()? as usize;
+        let nb = r.uvar()? as usize;
+        // every block has at least two bytes in the table below (a block may hold no symbols:
+        // anchor mode makes one per genome, and a genome can lack ACGT entirely)
+        if nb == 0 || nb > data.len() / 2 {
+            bail!("bad gseq block count");
+        }
+        let mut starts = Vec::with_capacity(nb);
+        let mut lens = Vec::with_capacity(nb);
+        let mut sp = prefix;
+        for _ in 0..nb {
+            starts.push(sp);
+            sp += r.uvar()? as usize;
+            lens.push(r.uvar()? as usize);
+        }
+        if sp != prefix + n_sym || anchor_end > n_sym || (anchor_end > 0 && (prefix > 0 || starts.get(1) != Some(&anchor_end))) {
+            bail!("bad gseq block table");
+        }
+        let exc_len = r.uvar()? as usize;
+        let exc_z = r.fixed(exc_len)?;
+        let exc = zstd::bulk::decompress(exc_z, 24 * n_res + 1024)?;
+        let mut off = r.pos();
+        let mut spans = Vec::with_capacity(nb);
+        for l in lens {
+            if off + l > data.len() {
+                bail!("truncated gseq stream");
+            }
+            spans.push((off, l));
+            off += l;
+        }
+        Ok(GseqStream { n_res, n_sym, prefix, ref_hash, mins, lp, blocks: Blocks { starts, anchor_end }, spans, data, exc })
+    }
+
+    /// Length of the reference (in symbols) this stream needs; 0 if none.
+    pub fn ref_len(&self) -> usize {
+        self.prefix
+    }
+
+    /// A symbol buffer holding the reference followed by room for this stream's symbols.
+    fn sym_buf(&self, reference: &[u8], extra: usize) -> Result<Vec<u8>> {
+        if reference.len() != self.prefix {
+            bail!("gseq: reference of {} symbols given, stream needs {}", reference.len(), self.prefix);
+        }
+        if self.prefix > 0 && xxhash_rust::xxh3::xxh3_64(reference) != self.ref_hash {
+            bail!("gseq: wrong reference (hash mismatch)");
+        }
+        // zeroed by the allocator, so pages a partial decode never reaches are never touched
+        let mut buf = vec![0u8; self.prefix + self.n_sym.max(extra)];
+        buf[..self.prefix].copy_from_slice(reference);
+        Ok(buf)
+    }
+
+    /// Decode this stream's 2-bit symbols (non-ACGT runs removed), e.g. to serve as a reference.
+    pub fn decode_symbols(&self, reference: &[u8]) -> Result<Vec<u8>> {
+        let mut buf = self.sym_buf(reference, 0)?;
+        let total = self.prefix + self.n_sym;
+        for b in 0..self.n_blocks() {
+            self.decode_block(b, &mut buf[..total], usize::MAX)?;
+        }
+        buf.drain(..self.prefix);
+        Ok(buf)
+    }
+
+    pub fn n_blocks(&self) -> usize {
+        self.blocks.starts.len()
+    }
+
+    fn block_end(&self, b: usize) -> usize {
+        self.blocks.starts.get(b + 1).copied().unwrap_or(self.prefix + self.n_sym)
+    }
+
+    fn decode_block(&self, b: usize, buf: &mut [u8], stop: usize) -> Result<()> {
+        let (o, l) = self.spans[b];
+        let be = self.block_end(b);
+        decode_symbols(&self.data[o..o + l], buf, self.blocks.starts[b], be, stop.min(be), self.blocks.scope(b), self.mins, self.lp)
+    }
+
+    /// Decode all residues.
+    pub fn decode_all(&self) -> Result<Vec<u8>> {
+        self.decode_all_ref(&[])
+    }
+
+    /// Decode all residues of a stream built with a reference.
+    pub fn decode_all_ref(&self, reference: &[u8]) -> Result<Vec<u8>> {
+        let mut buf = self.sym_buf(reference, self.n_res)?;
+        let total = self.prefix + self.n_sym;
+        for b in 0..self.n_blocks() {
+            self.decode_block(b, &mut buf[..total], usize::MAX)?;
+        }
+        if self.prefix > 0 {
+            buf.copy_within(self.prefix..total, 0);
+        }
+        buf.truncate(self.n_res);
+        join_in_place(&mut buf, self.n_sym, &self.exc)?;
+        Ok(buf)
+    }
+
+    /// Decode only the residue ranges `[a, b)`, decoding the blocks they need (plus the anchors
+    /// in anchor mode, or every earlier block otherwise). Returns the residues of each range.
+    pub fn decode_ranges(&self, ranges: &[(usize, usize)]) -> Result<Vec<Vec<u8>>> {
+        self.decode_ranges_ref(&[], ranges)
+    }
+
+    /// [`Self::decode_ranges`] for a stream built with a reference.
+    pub fn decode_ranges_ref(&self, reference: &[u8], ranges: &[(usize, usize)]) -> Result<Vec<Vec<u8>>> {
+        let pf = self.prefix;
+        let (runs, cum, case) = parse_exc(&self.exc, self.n_res)?;
+        if self.n_sym + cum.last().copied().unwrap_or(0) != self.n_res {
+            bail!("residue count mismatch in gseq stream");
+        }
+        let runs2: Vec<(usize, usize)> = runs.iter().map(|&(a, l, _)| (a, l)).collect();
+        let nb = self.n_blocks();
+        let mut need = vec![false; nb];
+        // symbol position up to which each block must be decoded
+        let mut stop = vec![0usize; nb];
+        for &(a, b) in ranges {
+            if a > b || b > self.n_res {
+                bail!("residue range out of bounds");
+            }
+            if a == b {
+                continue;
+            }
+            let (sa, sb) = (pf + sym_of(&runs2, &cum, a), pf + sym_of(&runs2, &cum, b));
+            if sa == sb {
+                continue;
+            }
+            let first = self.blocks.starts.partition_point(|&x| x <= sa) - 1;
+            let last = self.blocks.starts.partition_point(|&x| x < sb) - 1;
+            for bb in first..=last {
+                need[bb] = true;
+                stop[bb] = stop[bb].max(sb.min(self.block_end(bb)));
+            }
+        }
+        if let Some(last) = need.iter().rposition(|&x| x) {
+            // referenced blocks must be decoded completely
+            let full: Vec<usize> = if self.blocks.anchor_end > 0 { if last > 0 { vec![0] } else { vec![] } } else { (0..last).collect() };
+            for bb in full {
+                need[bb] = true;
+                stop[bb] = self.block_end(bb);
+            }
+        }
+        let mut syms = self.sym_buf(reference, 0)?;
+        for b in (0..nb).filter(|&b| need[b]) {
+            self.decode_block(b, &mut syms, stop[b])?;
+        }
+        let mut out = Vec::with_capacity(ranges.len());
+        for &(a, b) in ranges {
+            let mut v = Vec::with_capacity(b - a);
+            let mut ri = runs.partition_point(|x| x.0 + x.1 <= a);
+            let mut cur = a;
+            while cur < b {
+                if ri < runs.len() && runs[ri].0 <= cur {
+                    let (st, len, byte) = runs[ri];
+                    let e = (st + len).min(b);
+                    v.resize(v.len() + (e - cur), byte);
+                    cur = e;
+                    ri += 1;
+                    continue;
+                }
+                let e = if ri < runs.len() { runs[ri].0.min(b) } else { b };
+                let s0 = pf + sym_of(&runs2, &cum, cur);
+                let n0 = v.len();
+                v.extend_from_slice(syms.get(s0..s0 + (e - cur)).context("gseq: exception list inconsistent with symbols")?);
+                to_ascii(&mut v[n0..]);
+                cur = e;
+            }
+            let ci = case.partition_point(|x| x.0 + x.1 <= a);
+            for &(st, len) in &case[ci..] {
+                if st >= b {
+                    break;
+                }
+                let (x0, x1) = (st.max(a), (st + len).min(b));
+                for x in &mut v[x0 - a..x1 - a] {
+                    *x |= 0x20;
+                }
+            }
+            out.push(v);
+        }
+        Ok(out)
+    }
+}
+
+pub fn decode(data: &[u8], n_residues_expected: usize) -> Result<Vec<u8>> {
+    GseqStream::open(data, n_residues_expected)?.decode_all()
+}
+
+pub fn decode_ref(data: &[u8], n_residues_expected: usize, reference: &[u8]) -> Result<Vec<u8>> {
+    GseqStream::open(data, n_residues_expected)?.decode_all_ref(reference)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn to_ascii_matches_table() {
+        let mut v: Vec<u8> = (0..1000u32).map(|i| (i % 4) as u8).collect();
+        let want: Vec<u8> = v.iter().map(|&x| b"ACGT"[x as usize]).collect();
+        to_ascii(&mut v);
+        assert_eq!(v, want);
+    }
+
+    use super::*;
+
+    fn rng(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    fn random_dna(n: usize, seed: &mut u64) -> Vec<u8> {
+        (0..n).map(|_| b"ACGT"[(rng(seed) % 4) as usize]).collect()
+    }
+
+    fn revcomp(s: &[u8]) -> Vec<u8> {
+        s.iter()
+            .rev()
+            .map(|&b| match b {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                b'T' => b'A',
+                x => x,
+            })
+            .collect()
+    }
+
+    fn roundtrip(res: &[u8]) -> EncodeStats {
+        let (enc, st) = encode(res, &MatchParams::default()).unwrap();
+        let dec = decode(&enc, res.len()).unwrap();
+        assert!(dec == res, "gseq roundtrip mismatch (len {})", res.len());
+        st
+    }
+
+    #[test]
+    fn small_and_edge_cases() {
+        roundtrip(b"");
+        roundtrip(b"A");
+        roundtrip(b"NNNN");
+        roundtrip(b"acgtNNNNacgtRYKMacgt");
+        roundtrip(b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT");
+        roundtrip(&vec![b'A'; 10_000]);
+        roundtrip(b"*-.XACGT\x01\xff");
+    }
+
+    #[test]
+    fn redundant_collection() {
+        let mut seed = 42u64;
+        let base = random_dna(200_000, &mut seed);
+        let mut all = base.clone();
+        for g in 0..6 {
+            let mut v = base.clone();
+            for _ in 0..300 {
+                let p = (rng(&mut seed) % v.len() as u64) as usize;
+                v[p] = b"ACGT"[(rng(&mut seed) % 4) as usize];
+            }
+            // an insertion, a deletion, an N run, lowercase, and an inverted segment
+            v.splice(1000..1000, random_dna(37, &mut seed));
+            v.drain(5000..5050);
+            v.splice(9000..9100, std::iter::repeat_n(b'N', 100));
+            for b in &mut v[20_000..20_500] {
+                *b = b.to_ascii_lowercase();
+            }
+            let inv = revcomp(&v[50_000..80_000]);
+            v.splice(50_000..80_000, inv);
+            if g % 2 == 1 {
+                v = revcomp(&v);
+            }
+            all.extend_from_slice(&v);
+        }
+        let st = roundtrip(&all);
+        let enc_bytes = st.coder_bytes + st.exc_bytes;
+        // 7 genomes x 200 kb: first costs ~50 KB at ~2 bits/base, the rest should be cheap
+        assert!(enc_bytes < 80_000, "poor compression: {enc_bytes} bytes, {st:?}");
+        assert!(st.parse.rc_matches > 0 && st.parse.rep_matches > 0);
+    }
+
+    fn mutate(v: &[u8], rate_per_1000: u64, seed: &mut u64) -> Vec<u8> {
+        v.iter()
+            .map(|&b| if rng(seed) % 1000 < rate_per_1000 { b"ACGT"[(rng(seed) % 4) as usize] } else { b })
+            .collect()
+    }
+
+    #[test]
+    fn divergent_homologue_uses_jumps() {
+        let mut seed = 99u64;
+        let base = random_dna(300_000, &mut seed);
+        // ~85% identity (each base replaced with p=0.2, a quarter of those unchanged)
+        // plus a 1-3 base indel every ~400 bases, so the diagonal keeps shifting
+        let sub = mutate(&base, 200, &mut seed);
+        let mut div = Vec::with_capacity(sub.len());
+        let mut i = 0usize;
+        while i < sub.len() {
+            let run = 300 + (rng(&mut seed) % 200) as usize;
+            div.extend_from_slice(&sub[i..(i + run).min(sub.len())]);
+            i += run;
+            let k = 1 + (rng(&mut seed) % 3) as usize;
+            if rng(&mut seed).is_multiple_of(2) {
+                div.extend(random_dna(k, &mut seed));
+            } else {
+                i += k;
+            }
+        }
+        let mut all = base.clone();
+        all.extend_from_slice(&div);
+        let st = roundtrip(&all);
+        assert!(st.parse.jumps + st.parse.near_matches > 100, "{st:?}");
+        // the second copy must cost far less than 2 bits/base (first copy ~2 bits/base)
+        let second = (st.coder_bytes + st.exc_bytes) as f64 - 0.25 * 300_000.0;
+        assert!(second < 0.15 * div.len() as f64, "second copy {second} bytes; {st:?}");
+    }
+
+    #[test]
+    fn anchor_blocks_decode_independently() {
+        let mut seed = 5u64;
+        let base = random_dna(60_000, &mut seed);
+        let mut genomes: Vec<Vec<u8>> = Vec::new();
+        for g in 0..7 {
+            let mut v = mutate(&base, 5 + g, &mut seed);
+            v.splice(100..100, random_dna(50 + g as usize, &mut seed));
+            if g % 2 == 0 {
+                v.splice(2000..2000, std::iter::repeat_n(b'N', 30 + g as usize));
+                for b in &mut v[4000..4100] {
+                    *b = b.to_ascii_lowercase();
+                }
+            }
+            if g == 3 {
+                v = revcomp(&v);
+            }
+            genomes.push(v);
+        }
+        genomes.insert(4, Vec::new()); // an empty genome (e.g. a raw-mode file)
+        let all: Vec<u8> = genomes.concat();
+        let lens: Vec<u64> = genomes.iter().map(|g| g.len() as u64).collect();
+        for anchors in [0usize, 1, 2, 3] {
+            let (enc, _) = encode_owned(all.clone(), &MatchParams::default(), &lens, anchors).unwrap();
+            let gs = GseqStream::open(&enc, all.len()).unwrap();
+            if anchors > 0 {
+                assert_eq!(gs.n_blocks(), 1 + genomes.len() - anchors);
+            }
+            assert!(gs.decode_all().unwrap() == all, "anchors={anchors}");
+            let mut off = 0usize;
+            for g in &genomes {
+                let r = gs.decode_ranges(&[(off, off + g.len())]).unwrap();
+                assert!(r[0] == *g, "anchors={anchors} genome at {off}");
+                off += g.len();
+            }
+            // a partial range across a boundary
+            let r = gs.decode_ranges(&[(1990, 2100), (all.len() - 70_000, all.len() - 50_000)]).unwrap();
+            assert!(r[0] == all[1990..2100] && r[1] == all[all.len() - 70_000..all.len() - 50_000]);
+        }
+    }
+
+    #[test]
+    fn reference_prefix_roundtrip() {
+        let mut seed = 77u64;
+        let mut base = random_dna(200_000, &mut seed);
+        base[1000..1100].fill(b'N');
+        // reference: residues of an "old pack"; new stream: two mutated copies plus novel sequence
+        let reference = symbols_of(base.clone());
+        let mut new = Vec::new();
+        for c in 0..2 {
+            let mut g = base.clone();
+            for _ in 0..400 {
+                let i = (rng(&mut seed) % g.len() as u64) as usize;
+                g[i] = b"ACGT"[(rng(&mut seed) % 4) as usize];
+            }
+            if c == 1 {
+                g = revcomp(&g);
+                g[5000..5010].copy_from_slice(b"acgtnRYacg");
+            }
+            new.extend_from_slice(&g);
+        }
+        new.extend(random_dna(20_000, &mut seed));
+        let p = MatchParams::default();
+        let (plain, _) = encode(&new, &p).unwrap();
+        let (with_ref, _) = encode_owned_ref(new.clone(), &p, &[], 0, reference.clone()).unwrap();
+        assert!(with_ref.len() * 3 < plain.len(), "reference must help: {} vs {}", with_ref.len(), plain.len());
+        let gs = GseqStream::open(&with_ref, new.len()).unwrap();
+        assert_eq!(gs.ref_len(), reference.len());
+        assert_eq!(gs.decode_all_ref(&reference).unwrap(), new);
+        assert_eq!(gs.decode_symbols(&reference).unwrap(), symbols_of(new.clone()));
+        let ranges = [(0usize, 10usize), (199_990, 200_500), (204_990, 205_020), (new.len() - 7, new.len())];
+        for (r, v) in ranges.iter().zip(gs.decode_ranges_ref(&reference, &ranges).unwrap()) {
+            assert_eq!(&v[..], &new[r.0..r.1]);
+        }
+        assert!(gs.decode_all().is_err(), "missing reference");
+        let mut wrong = reference.clone();
+        wrong[7] ^= 1;
+        assert!(gs.decode_all_ref(&wrong).is_err(), "wrong reference");
+        // streams without a reference keep the GSQ3 format
+        assert_eq!(&plain[..4], b"GSQ3");
+        assert_eq!(&with_ref[..4], b"GSQ4");
+    }
+
+    #[test]
+    fn corrupt_input_is_rejected_or_differs() {
+        let mut seed = 7u64;
+        let base = random_dna(50_000, &mut seed);
+        let mut all = base.clone();
+        all.extend_from_slice(&base);
+        let (mut enc, _) = encode(&all, &MatchParams::default()).unwrap();
+        let n = enc.len();
+        enc[n - 10] ^= 0x55;
+        if let Ok(d) = decode(&enc, all.len()) {
+            assert_ne!(d, all);
+        }
+    }
+}

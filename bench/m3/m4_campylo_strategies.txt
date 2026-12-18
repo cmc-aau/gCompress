@@ -1,0 +1,6 @@
+== order
+packs=2 seq_bytes=434287131 hdr_bytes=1403795 total=435690926 enc_cpu_s=1298 dec_cpu_s=128
+== family
+packs=26 seq_bytes=431623220 hdr_bytes=1406546 total=433029766 enc_cpu_s=987 dec_cpu_s=128
+== genus_pooled
+packs=12 seq_bytes=431626423 hdr_bytes=1407494 total=433033917 enc_cpu_s=908 dec_cpu_s=128

@@ -1,0 +1,18 @@
+set	bases	mbgc_m3_bytes	gseq_seq_bytes	gseq_hdr_bytes	notes
+ealbertii_298	1453161616	9700000	8905202	~100000	codec-bench defaults; mbgc incl headers
+reps300	939000000	215000000	211685729	NA	lit 8/16/16 (default 8/12/18 equal)
+reps300_first20	53080349	12668601	12489765	NA	lit 8/12/20
+campylobacterales_tree_pooled	3020000000	478665801	467271872	1427330	15 packs, m3_packs.sh
+cytophagales_tree_pooled	9160000000	1772500000	1740254315	2363146	45 packs, m3_packs.sh
+combo_archive	3732751550	NA	474137005	(in archive)	gcompress build; zstd placeholder 615313121
+r2_sample5000_archive	19790364031	NA	1275936910	(in archive)	gcompress build; zstd placeholder 1787228173
+# M4 (spaced seeds, jumps, transition-aware predictor with off-switch)
+ealbertii_298_m4	1453161616	9700000	8763062	102350	codec-bench
+reps300_m4	921672225	215000000	203137693	302932	codec-bench; MiniPhy 225 MB
+campylobacterales_tree_pooled_m4	3020000000	478665801	426895884	1427330	15 packs
+cytophagales_tree_pooled_m4	9160000000	1772500000	1553778708	2363146	45 packs
+combo_archive_m4	3732751550	NA	447496224	(in archive)	gcompress build
+r2_sample5000_archive_m4	19790364031	NA	1210366974	(in archive)	gcompress build
+# M5 full GTDB R232 (tree + MinHash order, 48 threads)
+r232_full_archive	3284063399534	NA	133428376064	(in archive)	gcompress build; verify 3.14 GB/s
+campylobacterales_all_14392_tree_order	25863000000	NA	724894030	(in archive)	gcompress build (accession order: 753096827)

@@ -1,0 +1,111 @@
+# gcompress
+
+A Rust CLI and library for compressing large collections of genome assemblies (GTDB) into a single,
+taxonomy-aware archive. The container, catalogue, taxonomy-driven packing, byte-exact FASTA round trip,
+parallel extraction and all query paths work. Sequence data is compressed by default with **gseq**: a
+reference matcher with spaced seeds (forward, reverse-complement, rep/near/far matches over everything earlier in the
+pack), *jumps* that align the literal predictor to divergent homologues, arithmetic-coded tokens and a context-mixing
+literal coder. It is 9–12% smaller than MBGC `-m 3` on pooled species representatives and on a single species, and
+decodes at ~20 MB/s/thread on all-literal packs and ~370 MB/s/thread on redundant species packs. `--seq-codec zstd`
+keeps the fast zstd-long codec (≈ 45% larger). `extract` of a few genomes decodes only as far as needed. `build --anchors N`
+makes each genome decodable from the pack's first N genomes plus itself, which is faster for single genomes but much larger
+in species packs. The full GTDB R232 (901,341 genomes, 3.28 TB) compresses to 133.4 GB (24.6×) and
+decodes at 3.1 GB/s on 48 threads. See `../docs/DESIGN.md` §4.4, §11–§13.
+
+## Build
+
+```bash
+cargo build --release      # binary: target/release/gcompress
+cargo test --release
+```
+
+## Usage
+
+```bash
+# genomes.tsv: accession <TAB> path/to/genome.fna[.gz] <TAB> GTDB taxonomy [<TAB> genome size bp]
+# recommended: order species by the GTDB tree and genomes of big species by MinHash similarity
+gcompress order -g genomes.tsv -o order.txt --tree bac120_r232.tree.gz --tree ar53_r232.tree.gz \
+    --min-species-bases 2000000000
+gcompress -t 48 build -g genomes.tsv --order order.txt -o gtdb.gcz --verify   # --verify: decode each pack after encoding it
+gcompress build -g genomes.tsv -o gtdb.gcz --dry-run          # print the packing plan only
+
+# update to a new release in place: add new genomes, take the new taxonomy, drop withdrawn genomes.
+# New packs reference the old pack of their nearest relatives (order.txt from `order` on the new
+# release); the result is within ~0.2% of a fresh build.
+gcompress -t 48 append gtdb.gcz -g r233_genomes.tsv --order order.txt --prune --verify
+gcompress repair gtdb.gcz                                      # only after a killed append: drop its unfinished tail
+
+gcompress -t 64 extract gtdb.gcz --all -O out/                 # one <accession>.fna per genome
+gcompress extract gtdb.gcz --all --gzip 6 -O out/              # ... as .fna.gz
+gcompress extract gtdb.gcz --taxon g__Escherichia -c > esch.fna
+gcompress extract gtdb.gcz --taxon g__Escherichia -c --gzip 6 > esch.fna.gz   # one gzip member per genome
+gcompress extract gtdb.gcz --genome GCF_000005845.2 -c
+gcompress extract gtdb.gcz --list accessions.txt -O out/ --verify
+gcompress extract gtdb.gcz --all --null                        # decode throughput test
+
+gcompress list  gtdb.gcz --taxon "s__Escherichia coli" --long
+gcompress taxa  gtdb.gcz -r g                                  # genomes and packs per genus
+gcompress stats gtdb.gcz
+gcompress verify gtdb.gcz                                      # decode everything, check MD5s
+```
+
+Taxon queries match one rank exactly (`g__Escherichia`, `s__Escherichia coli`) or a `;`-separated
+prefix of the full taxonomy string. Accessions may carry GTDB's `RS_`/`GB_` prefixes.
+A requested accession that is missing gives exit code 1.
+
+## Format (v1)
+
+```
+superblock 16 B  "GCZARCH1" | u32 version | u32 reserved
+packs            decodable on their own, or after one reference pack; offsets in the catalogue
+catalogue        zstd(genome table, taxonomy strings, pack table [+ reference pack per pack: v2])
+footer 40 B      "GCZFOOT1" | catalogue offset | length | xxh3 | u32 version | u32 reserved
+```
+
+A **pack** holds the genomes of one species, or of several small, taxonomically adjacent species
+(pooled until `--min-pack-bases`; large species are split at `--max-pack-bases`). Each pack stores
+five separately compressed streams:
+
+| stream | contents |
+|---|---|
+| `dir` | per genome: mode, record count, line width, width exceptions, final-newline flag |
+| `hdr` | header lines |
+| `len` | record lengths |
+| `seq` | residues with newlines removed (case and IUPAC kept); codec `gseq` (id 2) or zstd (id 1) |
+| `raw` | files that are not regular FASTA, stored verbatim |
+
+`gseq` payload: `"GSQ3"`, residue/symbol counts, minimum match lengths, literal-model sizes, anchor end,
+block table (symbols and coded bytes per block), zstd(exception runs + lowercase runs), then one arithmetic-coded
+token stream per block. Decoding needs no index. `"GSQ4"` adds the length and xxh3 of a reference prefix:
+the symbols of another pack that matches may point into, used by packs added with `append`.
+`append` writes new packs, a new catalogue and footer after the old end of file; a catalogue that
+lists reference packs is version 2, otherwise version 1.
+The dev command `gcompress codec-bench <list>` codes a list of FASTA files as one pack and prints
+size, speed and a bit budget.
+
+Every genome is checked with `render(parse(x)) == x` before it is stored structurally, and its MD5
+is kept in the catalogue. Packs and the catalogue carry xxh3 checksums.
+
+Safety of the files themselves:
+
+* `build` writes to `<output>.tmp` and renames it when complete, refuses to replace an existing
+  archive without `--force`, and checks that every input file exists before it starts. A failed
+  build leaves no partial archive and never damages an earlier one.
+* `build --verify` and `append --verify` decode every pack right after encoding it and compare
+  each genome's size and MD5 with its input.
+* `append` locks the archive, so a second concurrent append fails instead of interleaving. A
+  catalogue always ends where its footer begins, and the old footer stays in the file, so an append
+  that is killed leaves an archive that still opens (with a warning) as it was before; the next
+  `append` or `gcompress repair` removes the unfinished tail.
+* Accessions are used as output file names and must not contain `/`, `\`, whitespace or control
+  characters; `build` and `extract -O` reject any that do.
+
+## Library
+
+```rust
+let ar = gcompress::archive::Archive::open(path)?;
+let ids = ar.catalog.genomes_in_taxon("g__Escherichia");
+// the callback runs on many threads, in no particular order; `fasta_bytes` is a `&mut Vec<u8>`
+// that may be taken (`std::mem::take`) to pass it on without a copy
+ar.par_for_each(&ids, /*verify=*/false, |genome, fasta_bytes| { /* ... */ Ok(()) })?;
+```

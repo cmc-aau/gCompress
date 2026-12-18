@@ -1,0 +1,39 @@
+[order] 901341 genomes, 199923 species; sketching 279609 genomes in species with >= 3
+[order] sketched 20000/279609 (85.9 Gbp, 587 MB/s, 146 s)
+[order] sketched 40000/279609 (171.9 Gbp, 602 MB/s, 286 s)
+[order] sketched 60000/279609 (261.0 Gbp, 608 MB/s, 429 s)
+[order] sketched 80000/279609 (348.9 Gbp, 608 MB/s, 574 s)
+[order] sketched 100000/279609 (437.1 Gbp, 619 MB/s, 706 s)
+[order] sketched 120000/279609 (523.6 Gbp, 623 MB/s, 841 s)
+[order] sketched 140000/279609 (609.0 Gbp, 624 MB/s, 976 s)
+[order] sketched 160000/279609 (697.0 Gbp, 614 MB/s, 1135 s)
+[order] sketched 180000/279609 (789.5 Gbp, 618 MB/s, 1278 s)
+[order] sketched 200000/279609 (883.2 Gbp, 624 MB/s, 1416 s)
+[order] sketched 220000/279609 (973.7 Gbp, 629 MB/s, 1549 s)
+[order] sketched 240000/279609 (1061.8 Gbp, 634 MB/s, 1675 s)
+[order] sketched 260000/279609 (1156.8 Gbp, 638 MB/s, 1814 s)
+[order] 199923 tree leaves; 199923/199923 species placed by tree
+[order] wrote bench/m5/r232_order.txt (901341 genomes); sketching 1947 s, ordering 12 s
+	Command being timed: "bench/m5/gcompress.bin order -g data/gtdb_r232/gtdb_r232_genomes_sized.tsv -o bench/m5/r232_order.txt --tree data/gtdb_r232/bac120_r232.tree.gz --tree data/gtdb_r232/ar53_r232.tree.gz --min-species-bases 2000000000"
+	User time (seconds): 9171.24
+	System time (seconds): 321.95
+	Percent of CPU this job got: 484%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 32:39.65
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 4204580
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 18358334
+	Voluntary context switches: 2747675
+	Involuntary context switches: 159804
+	Swaps: 0
+	File system inputs: 690379800
+	File system outputs: 28296
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
