@@ -647,7 +647,7 @@ fn metadata_columns_quick_verify_and_memory_budget() {
     ok(&["build", "-g", &p("genomes.tsv"), "-o", &archive, "--min-pack-bases", "100000", "--max-pack-bases", "200000", "--meta", "release=R1", "--meta", "note = two words = kept", "-q"]);
     let info = text(&["info", &archive]);
     assert!(info.contains("Metadata       release = R1\nMetadata       note = two words = kept\n"), "{info}");
-    assert!(info.contains("(container v2, catalogue v3)"), "{info}");
+    assert!(info.contains("(container v3, catalogue v3)"), "{info}");
     assert!(text(&["stats", &archive]).contains("meta.release\tR1\nmeta.note\ttwo words = kept\n"));
     let len0 = std::fs::metadata(&archive).unwrap().len();
     ok(&["append", &archive, "--meta", "release=R2", "--meta", "note=", "--meta", "source=test", "-q"]);
@@ -712,8 +712,8 @@ fn metadata_columns_quick_verify_and_memory_budget() {
 /// `subset` and `compact` copy packs into a new archive; an archive in the layout of earlier
 /// builds is still read and takes the new layout on its next append.
 #[test]
-fn subset_compact_and_old_layout() {
-    use gcompress::archive::{Archive, FOOTER_LEN, FOOT_MAGIC};
+fn subset_compact_and_old_versions() {
+    use gcompress::archive::FOOTER_LEN;
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let p = |name: &str| d.join(name).to_str().unwrap().to_string();
@@ -727,29 +727,21 @@ fn subset_compact_and_old_layout() {
     };
     ok(&["build", "-g", &p("genomes.tsv"), "-o", &archive, "--min-pack-bases", "100000", "--max-pack-bases", "200000", "--meta", "release=R1", "-q"]);
 
-    // rewrite the catalogue the way builds before the sectioned layout stored it
+    // archives of the formats before this sequence codec (container v1 and v2) are refused
     let old = p("old.gcz");
     {
-        let ar = Archive::open(Path::new(&archive)).unwrap();
-        let cat_start = ar.file_len - FOOTER_LEN - ar.catalog_bytes;
         let mut bytes = std::fs::read(&archive).unwrap();
-        bytes.truncate(cat_start as usize);
-        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
-        let cat = zstd::bulk::compress(&ar.catalog.serialize(), 19).unwrap();
-        bytes.extend_from_slice(&cat);
-        bytes.extend_from_slice(FOOT_MAGIC);
-        bytes.extend_from_slice(&cat_start.to_le_bytes());
-        bytes.extend_from_slice(&(cat.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&xxhash_rust::xxh3::xxh3_64(&cat).to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        std::fs::write(&old, bytes).unwrap();
+        let ver = bytes.len() - FOOTER_LEN as usize + 32;
+        for v in [1u32, 2] {
+            bytes[8..12].copy_from_slice(&v.to_le_bytes());
+            bytes[ver..ver + 4].copy_from_slice(&v.to_le_bytes());
+            std::fs::write(&old, &bytes).unwrap();
+            let err = String::from_utf8(gcompress(&["info", &old]).stderr).unwrap();
+            assert!(err.contains(&format!("archive format version {v} is from an older gCompress")), "{err}");
+        }
     }
-    let info = text(&["info", &old]);
-    assert!(info.contains("(container v1, catalogue v1)") && !info.contains("Metadata"), "{info}");
-    assert_eq!(text(&["list", &old, "--long"]), text(&["list", &archive, "--long"]));
-    assert_eq!(extracted(&old, "old_out"), expected);
-    // an append to it (same species, so the new packs reference old ones) writes the new layout
+    std::fs::copy(&archive, &old).unwrap();
+    // an append to it (same species, so the new packs reference old ones)
     expected.extend(write_genomes(d, 12..18, "more.tsv"));
     std::fs::write(p("remove.txt"), "GCF_000000000.1\nGCF_000000003.1\nGCF_000000006.1\nGCF_000000009.1\nGCF_000000001.1\n").unwrap();
     let err = String::from_utf8(gcompress(&["append", &old, "-g", &p("more.tsv"), "--remove", &p("remove.txt"), "--verify"]).stderr).unwrap();
@@ -758,7 +750,7 @@ fn subset_compact_and_old_layout() {
         expected.remove(gone);
     }
     let info = text(&["info", &old]);
-    assert!(info.contains("(container v2, catalogue v3)"), "{info}");
+    assert!(info.contains("(container v3, catalogue v3)"), "{info}");
     assert_eq!(extracted(&old, "appended_out"), expected);
 
     // subset: the genomes of the append only; the packs they reference come along

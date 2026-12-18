@@ -1,0 +1,31 @@
+diff -ruN a/src/gseq/lit.rs b/src/gseq/lit.rs
+--- a/src/gseq/lit.rs
++++ b/src/gseq/lit.rs
+@@ -63,7 +63,7 @@
+     w: [[i32; N_IN]; N_WSET],
+     lg: Logistic,
+     /// Diagonal predictor: P(predicted bit is right) by recent hit history and tree level.
+-    dp: [[u16; 3]; 256],
++    dp: [[u16; 3]; 4096],
+     /// Recent prediction outcomes (1 = hit), newest in bit 0.
+     hits: u32,
+     lo_mask: u64,
+@@ -88,7 +88,7 @@
+             o4: vec![[1 << 15; 4]; 1 << (2 * ORDER_O4)],
+             w: [[22000, 22000, 22000, 0, 0]; N_WSET],
+             lg: Logistic::new(),
+-            dp: [[1 << 15; 3]; 256],
++            dp: [[1 << 15; 3]; 4096],
+             hits: 0,
+             lo_mask: mask(p.lo - 1),
+             hi_mask: mask(p.hi - 1),
+@@ -145,7 +145,8 @@
+         let b_lo = ((hist >> 2) & self.lo_mask) as usize;
+         let b_hi = self.hi_bucket((hist >> 2) & self.hi_mask);
+         let i_o4 = (hist & mask(ORDER_O4)) as usize;
+-        let hctx = (self.hits & 0xFF) as usize;
++        // EXPERIMENT (encode only): the predictor's context is the last 12 outcomes
++        let hctx = (self.hits & 0xFFF) as usize;
+         let conf = if pred < 4 { 1 + (self.hits & 0xFF).count_ones() as usize } else { 0 };
+         let e1 = if pred < 4 { (pred >> 1) as i32 } else { -1 };
+         let b1 = self.code_bit(c, b_lo, b_hi, sub, i_o4, 0, e1, hctx, conf, 0, ((sym >> 1) & 1) as u32);

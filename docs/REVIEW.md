@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-18 16:40, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-18 16:41, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -31,7 +31,7 @@ reviewed.
 | 2. Bugs (19) | 19: B1–B19. All four data-loss cases are among them. | none |
 | 3. Compression | none | all of it |
 | 4. Queries (7) | 6: Q1–Q5, Q7 | Q6 was measured and dropped |
-| 5. Streaming (5) | S3, S4 (without a format change), S5; S2 in part | the format-changing part of S4, which is an estimate only (S1 is advice on usage, not a change) |
+| 5. Streaming (5) | S3, S4 (with the format change: 1.5–1.6x on pooled packs), S5; S2 in part | a rebuild of R232 with the new literal model (S1 is advice on usage, not a change) |
 | 6. Features (24) | all 24 | none |
 
 How far the addressed items were taken:
@@ -250,7 +250,7 @@ After S4 and S5: 758 s (4.3 GB/s), 30,462 CPU-seconds, 32.1 GB peak
 | S1 | Use more threads | CPU use was 4,459% of 4,800%; the host has 96 cores. | measured scaling | not a code change |
 | S2 | Q1 and Q2 above | Species packs (57% of the data) decode about 1.5x faster; `verify` gains more because MD5 is half its time on those packs. Whole-archive gain is modest, since pooled packs dominate. | confirmed per pack | **partly**. Q1 applies to every pack. Q2 is off when streaming everything (see Q2). Measured whole-archive gain: 1,046 s to 1,030 s, 5% less CPU time. |
 | S3 | A dedicated writer thread with a bounded queue for `--stdout` | Into a pipe, all of Campylobacterales took 18–22 s against 12.9 s to `/dev/null`. With Q2 applied naively it rose to 25 s, because rendering threads queue on the output lock. A 1 MiB pipe buffer was inconclusive (18.9 s and 24.1 s). | bottleneck confirmed; fix unmeasured | **done**. Campylobacterales into a pipe: 18.2–22.2 s (six runs) to 14.9–16.4 s (two runs). Five later runs of the same binary spread over 15.8–23.8 s, so the gain is smaller and less certain than the first two runs suggested; the median of all seven is 16.2 s. `--tar` uses the same writer and costs nothing measurable ([DESIGN.md](DESIGN.md) §15.3). |
-| S4 | Faster literal decoding | The model does two binary decisions per base, each with three table lookups and a five-input mix. Tables fit in L2 and huge pages are already on, so it is compute-bound. A cheaper path for confidently predicted literals needs a format change and may cost 1–3% in size. | unmeasured | **done** for the part that needs no format change: the decoder has its own literal loop with the same arithmetic (state in locals, no branch on decoded bits, the second decision mixed ahead). Pooled packs decode 1.4x faster on one thread (26.1 to 37.5 MB/s), and a whole-archive stream of Campylobacterales takes 21% less CPU time (256 s to 203 s). Packs are byte-identical and old archives gain. Full R232 verify: 1,030 s and 43,132 CPU-seconds before, 758 s and 30,462 now (4.3 GB/s at 48 threads). The cheaper model that needs a format change was not tried: an estimate of 3–4x on pooled packs at an unmeasured cost in size. [DESIGN.md](DESIGN.md) §19.4. |
+| S4 | Faster literal decoding | The model does two binary decisions per base, each with three table lookups and a five-input mix. Tables fit in L2 and huge pages are already on, so it is compute-bound. A cheaper path for confidently predicted literals needs a format change and may cost 1–3% in size. | unmeasured | **done** for the part that needs no format change: the decoder has its own literal loop with the same arithmetic (state in locals, no branch on decoded bits, the second decision mixed ahead). Pooled packs decode 1.4x faster on one thread (26.1 to 37.5 MB/s), and a whole-archive stream of Campylobacterales takes 21% less CPU time (256 s to 203 s). Full R232 verify: 1,030 s and 43,132 CPU-seconds before, 758 s and 30,462 after (4.3 GB/s at 48 threads). **Then done with the format change too**: a single order-6 table with the diagonal prediction as a hit flag (in the context of the last 12 outcomes), and a range coder for the whole stream (gseq `GSQ5`, container version 3; older archives must be rebuilt). Pooled packs are the same size or smaller (−0.06% on Campylobacterales, −0.57% on an R232 sample), species packs 0.7% larger, and pooled packs decode 1.5–1.6x faster on one thread (R232 sample 69 to 109 MB/s); all of Campylobacterales takes about 28% less CPU time to decode. R232 is not yet rebuilt with it. [DESIGN.md](DESIGN.md) §19.4. |
 | S5 | A faster content hash than MD5 for `verify` | MD5 runs at about 540 MB/s per thread. A stored xxh3 per genome would make verify decode-bound. Costs 8 bytes per genome. | reading | **done** without a format change: MD5 is computed eight genomes at a time with AVX2 (3.66 GB/s against 0.54 GB/s on one core, same digests), so it also speeds up archives that already exist. `verify` of Campylobacterales: MD5 from 46 s to 7 s of CPU time (232 s to 194 s in all). `verify --quick` checks stored checksums only. [DESIGN.md](DESIGN.md) §19.3. |
 
 ## 6. Quality-of-life features
@@ -318,8 +318,8 @@ What is left, smallest first:
 1. Rebuilding the R232 archive with `--representatives`, for Q7 to take effect there. (Its
    catalogue is now in the new layout: one-genome lookups take 0.12 s; [DESIGN.md](DESIGN.md) §19.7.)
 2. The header transform of step 5.
-3. The compression research in step 6. The cheaper literal model of S4 (a guess of 3–4x on pooled packs, at an
-   unmeasured cost in size) belongs with it.
+3. The compression research in step 6. R232 needs a rebuild for the new literal model of S4 (its archive is
+   container version 2, which this version no longer reads).
 
 ## 8. Reproducing
 

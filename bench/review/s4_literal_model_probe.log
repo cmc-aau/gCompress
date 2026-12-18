@@ -1,0 +1,165 @@
+Ideal code lengths of the current literal model and of single-table alternatives, from the probe in
+s4_literal_model_probe.patch (GSEQ_PROBE=1, extract --null --verify). 'stream +%' is the change in the
+pack's gseq stream; 'lit +%' in literal bits. Variant names: oK = direct order-K table, hKxB = hashed,
+fN = fixed rate 1/(N+1.5), adN = adaptive rate up to N; flag contexts: H = last 8 outcomes,
+HP = and the table's probability of the predicted base (16 buckets), 12P/16P = last 12/16 outcomes and that
+probability, PB = HP and the predicted base. Without a flag suffix in runs 2-3 the flag is HP.
+
+== Campylobacterales, 49 pooled packs of campylo_tree.gcz: run 1 (orders 8-16, rates)
+49 packs, 9.63 Gbp, 562.1 MB of streams; ideal bits / actual = 0.9998
+literals: 2052 M (21.3% of bases); with a diagonal prediction 58.4%, of which hits 67.2%
+current literal cost: 1.494 bits/literal, 68.2% of the stream (with prediction 1.239, without 1.852)
+stream bits by category: lit count 7.2%, literals 68.2%, rep/near flags 3.0%, rep len 8.2%, near 0.1%, far rc/dist 10.5%, lengths 2.3%, jump flag 0.4%
+
+variant                bits/lit  lit +%  pred +% nopred +% stream +%  per pack stream +% (min..max)
+o11_f14_noflag            1.959  +31.1%   +58.5%     +5.4%    +21.2%  +4.2%..+28.6%
+o11_f14_flagH             1.579   +5.7%    +5.9%     +5.4%     +3.9%  +1.6%..+7.9%
+o8_f14                    1.566   +4.8%    +5.2%     +4.4%     +3.3%  +1.7%..+4.3%
+o8_f30                    1.541   +3.2%    +4.0%     +2.3%     +2.2%  +1.5%..+3.4%
+o10_f14                   1.572   +5.2%    +5.5%     +4.9%     +3.5%  +1.6%..+6.5%
+o10_f30                   1.555   +4.1%    +4.6%     +3.6%     +2.8%  +1.6%..+6.9%
+o11_f14                   1.576   +5.5%    +5.5%     +5.4%     +3.7%  +1.6%..+7.9%
+o11_f30                   1.567   +4.9%    +5.0%     +4.8%     +3.4%  +1.7%..+8.3%
+o12_f14                   1.581   +5.8%    +5.6%     +6.0%     +4.0%  +1.6%..+9.1%
+o12_f30                   1.580   +5.7%    +5.5%     +6.0%     +3.9%  +1.7%..+9.6%
+h16x22_f14                1.606   +7.5%    +6.7%     +8.2%     +5.1%  +1.7%..+10.6%
+avg_o8f30_o12f14          1.540   +3.0%    +3.7%     +2.4%     +2.1%  +1.4%..+4.6%
+avg_o8f30_o11f14          1.538   +3.0%    +3.8%     +2.2%     +2.0%  +1.3%..+4.4%
+avg_o10f30_h16f14         1.563   +4.6%    +4.8%     +4.4%     +3.1%  +1.6%..+7.9%
+
+== Campylobacterales: run 2 (orders 6-10, slower rates)
+49 packs, 9.63 Gbp, 562.1 MB of streams; ideal bits / actual = 0.9998
+literals: 2052 M (21.3% of bases); with a diagonal prediction 58.4%, of which hits 67.2%
+current literal cost: 1.494 bits/literal, 68.2% of the stream (with prediction 1.239, without 1.852)
+stream bits by category: lit count 7.2%, literals 68.2%, rep/near flags 3.0%, rep len 8.2%, near 0.1%, far rc/dist 10.5%, lengths 2.3%, jump flag 0.4%
+
+variant                bits/lit  lit +%  pred +% nopred +% stream +%  per pack stream +% (min..max)
+o8_f30                    1.541   +3.2%    +4.0%     +2.3%     +2.2%  +1.5%..+3.4%
+o6_f30                    1.536   +2.8%    +3.8%     +1.9%     +1.9%  +1.4%..+3.2%
+o6_f62                    1.526   +2.1%    +3.3%     +1.0%     +1.4%  +0.8%..+2.8%
+o7_f30                    1.538   +2.9%    +3.9%     +2.0%     +2.0%  +1.4%..+3.3%
+o7_f62                    1.528   +2.3%    +3.4%     +1.2%     +1.6%  +0.9%..+2.9%
+o8_f62                    1.534   +2.7%    +3.7%     +1.8%     +1.8%  +1.0%..+3.8%
+o8_f126                   1.535   +2.7%    +3.7%     +1.8%     +1.9%  +1.0%..+4.9%
+o9_f30                    1.546   +3.5%    +4.3%     +2.8%     +2.4%  +1.6%..+4.9%
+o9_f62                    1.542   +3.2%    +4.0%     +2.5%     +2.2%  +1.3%..+5.8%
+o10_f62                   1.555   +4.1%    +4.5%     +3.7%     +2.8%  +1.7%..+7.7%
+avg_o8f30_o11f14          1.538   +3.0%    +3.8%     +2.2%     +2.0%  +1.3%..+4.4%
+avg_o7f62_o11f30          1.532   +2.6%    +3.5%     +1.7%     +1.8%  +1.0%..+3.8%
+avg_o8f62_o12f30          1.542   +3.2%    +3.8%     +2.6%     +2.2%  +1.4%..+5.6%
+avg_o6f62_o10f30          1.525   +2.1%    +3.2%     +1.1%     +1.4%  +0.7%..+3.0%
+
+== Campylobacterales: run 3 (orders 4-7, richer flag contexts)
+49 packs, 9.63 Gbp, 562.1 MB of streams; ideal bits / actual = 0.9998
+literals: 2052 M (21.3% of bases); with a diagonal prediction 58.4%, of which hits 67.2%
+current literal cost: 1.494 bits/literal, 68.2% of the stream (with prediction 1.239, without 1.852)
+stream bits by category: lit count 7.2%, literals 68.2%, rep/near flags 3.0%, rep len 8.2%, near 0.1%, far rc/dist 10.5%, lengths 2.3%, jump flag 0.4%
+
+variant                bits/lit  lit +%  pred +% nopred +% stream +%  per pack stream +% (min..max)
+o6_f62                    1.526   +2.1%    +3.3%     +1.0%     +1.4%  +0.8%..+2.8%
+o4_f126                   1.524   +2.0%    +3.2%     +0.8%     +1.4%  +0.7%..+2.7%
+o5_f62                    1.526   +2.1%    +3.3%     +1.1%     +1.5%  +0.9%..+2.8%
+o5_f126                   1.522   +1.9%    +3.1%     +0.7%     +1.3%  +0.7%..+2.6%
+o6_f126                   1.522   +1.9%    +3.1%     +0.7%     +1.3%  +0.6%..+2.7%
+o6_f254                   1.522   +1.9%    +3.1%     +0.8%     +1.3%  +0.5%..+2.8%
+o7_f126                   1.527   +2.2%    +3.3%     +1.1%     +1.5%  +0.7%..+3.2%
+o6_f62_flagPB             1.523   +2.0%    +3.0%     +1.0%     +1.3%  +0.7%..+2.7%
+o6_f62_flag12P            1.496   +0.1%    -0.9%     +1.0%     +0.1%  -0.6%..+1.7%
+avg_o6f62_o11f30          1.530   +2.4%    +3.4%     +1.5%     +1.6%  +0.9%..+3.1%
+avg_o4f126_o8f30          1.520   +1.8%    +3.0%     +0.5%     +1.2%  +0.5%..+2.6%
+avg_o5f126_o10f30         1.524   +2.0%    +3.2%     +1.0%     +1.4%  +0.6%..+2.9%
+
+== Campylobacterales, pooled packs rebuilt with the current binary (build_base): run 4
+49 packs, 9.63 Gbp, 562.1 MB of streams; ideal bits / actual = 0.9998
+literals: 2052 M (21.3% of bases); with a diagonal prediction 58.4%, of which hits 67.2%
+current literal cost: 1.494 bits/literal, 68.2% of the stream (with prediction 1.239, without 1.852)
+stream bits by category: lit count 7.2%, literals 68.2%, rep/near flags 3.0%, rep len 8.2%, near 0.1%, far rc/dist 10.5%, lengths 2.3%, jump flag 0.4%
+
+variant                bits/lit  lit +%  pred +% nopred +% stream +%  per pack stream +% (min..max)
+o6_f62_flag12P            1.496   +0.1%    -0.9%     +1.0%     +0.1%  -0.6%..+1.7%
+o6_f126_flag12P           1.492   -0.1%    -1.0%     +0.7%     -0.1%  -0.9%..+1.7%
+o5_f126_flag12P           1.492   -0.1%    -1.1%     +0.7%     -0.1%  -0.8%..+1.6%
+o4_f126_flag12P           1.494   -0.0%    -0.9%     +0.8%     -0.0%  -0.7%..+1.6%
+o8_f30_flag12P            1.511   +1.2%    -0.1%     +2.3%     +0.8%  -0.0%..+2.6%
+o6_f126_flag12            1.500   +0.4%    +0.1%     +0.7%     +0.3%  -0.4%..+1.8%
+o6_f126_flag16P           1.492   -0.1%    -1.0%     +0.7%     -0.1%  -1.0%..+1.8%
+avg_o4f126_o8f30_flag12P    1.490   -0.3%    -1.1%     +0.5%     -0.2%  -1.0%..+1.6%
+
+== R232, 12 pooled packs of r232.gcz: run 1
+12 packs, 2.39 Gbp, 183.2 MB of streams; ideal bits / actual = 0.9998
+literals: 730 M (30.6% of bases); with a diagonal prediction 49.2%, of which hits 67.3%
+current literal cost: 1.581 bits/literal, 78.8% of the stream (with prediction 1.250, without 1.902)
+stream bits by category: lit count 6.4%, literals 78.8%, rep/near flags 2.0%, rep len 6.1%, near 0.1%, far rc/dist 5.3%, lengths 0.9%, jump flag 0.4%
+
+variant                bits/lit  lit +%  pred +% nopred +% stream +%  per pack stream +% (min..max)
+o11_f14_noflag            1.967  +24.4%   +56.4%     +4.1%    +19.2%  +7.7%..+22.9%
+o11_f14_flagH             1.645   +4.0%    +4.0%     +4.1%     +3.2%  +2.5%..+4.4%
+o8_f14                    1.641   +3.8%    +3.5%     +4.0%     +3.0%  +2.3%..+3.5%
+o8_f30                    1.613   +2.0%    +2.3%     +1.9%     +1.6%  +1.1%..+2.1%
+o10_f14                   1.642   +3.9%    +3.6%     +4.0%     +3.0%  +2.3%..+3.9%
+o10_f30                   1.621   +2.5%    +2.6%     +2.4%     +2.0%  +1.4%..+3.9%
+o11_f14                   1.643   +3.9%    +3.7%     +4.1%     +3.1%  +2.4%..+4.4%
+o11_f30                   1.631   +3.1%    +3.2%     +3.1%     +2.5%  +1.9%..+4.5%
+o12_f14                   1.645   +4.0%    +3.8%     +4.1%     +3.2%  +2.2%..+4.7%
+o12_f30                   1.641   +3.8%    +3.8%     +3.8%     +3.0%  +2.0%..+4.8%
+h16x22_f14                1.675   +5.9%    +5.4%     +6.3%     +4.7%  +3.1%..+5.7%
+avg_o8f30_o12f14          1.607   +1.7%    +2.1%     +1.4%     +1.3%  +0.9%..+2.6%
+avg_o8f30_o11f14          1.607   +1.6%    +2.1%     +1.4%     +1.3%  +0.8%..+2.5%
+avg_o10f30_h16f14         1.628   +2.9%    +3.1%     +2.8%     +2.3%  +1.9%..+4.2%
+
+== R232 sample: run 3
+12 packs, 2.39 Gbp, 183.2 MB of streams; ideal bits / actual = 0.9998
+literals: 730 M (30.6% of bases); with a diagonal prediction 49.2%, of which hits 67.3%
+current literal cost: 1.581 bits/literal, 78.8% of the stream (with prediction 1.250, without 1.902)
+stream bits by category: lit count 6.4%, literals 78.8%, rep/near flags 2.0%, rep len 6.1%, near 0.1%, far rc/dist 5.3%, lengths 0.9%, jump flag 0.4%
+
+variant                bits/lit  lit +%  pred +% nopred +% stream +%  per pack stream +% (min..max)
+o6_f62                    1.599   +1.2%    +1.7%     +0.8%     +0.9%  +0.6%..+1.2%
+o4_f126                   1.598   +1.0%    +1.8%     +0.6%     +0.8%  +0.6%..+1.2%
+o5_f62                    1.601   +1.3%    +1.9%     +0.9%     +1.0%  +0.8%..+1.3%
+o5_f126                   1.596   +0.9%    +1.6%     +0.5%     +0.7%  +0.5%..+1.0%
+o6_f126                   1.594   +0.8%    +1.5%     +0.4%     +0.7%  +0.4%..+1.0%
+o6_f254                   1.593   +0.7%    +1.5%     +0.3%     +0.6%  +0.3%..+1.1%
+o7_f126                   1.596   +0.9%    +1.6%     +0.5%     +0.7%  +0.3%..+1.5%
+o6_f62_flagPB             1.598   +1.1%    +1.5%     +0.8%     +0.8%  +0.5%..+1.1%
+o6_f62_flag12P            1.574   -0.5%    -2.4%     +0.8%     -0.4%  -1.1%..+0.5%
+avg_o6f62_o11f30          1.600   +1.2%    +1.8%     +0.8%     +0.9%  +0.6%..+1.8%
+avg_o4f126_o8f30          1.594   +0.8%    +1.5%     +0.3%     +0.6%  +0.3%..+1.0%
+avg_o5f126_o10f30         1.595   +0.9%    +1.6%     +0.5%     +0.7%  +0.3%..+1.5%
+
+== R232 sample: run 4
+12 packs, 2.39 Gbp, 183.2 MB of streams; ideal bits / actual = 0.9998
+literals: 730 M (30.6% of bases); with a diagonal prediction 49.2%, of which hits 67.3%
+current literal cost: 1.581 bits/literal, 78.8% of the stream (with prediction 1.250, without 1.902)
+stream bits by category: lit count 6.4%, literals 78.8%, rep/near flags 2.0%, rep len 6.1%, near 0.1%, far rc/dist 5.3%, lengths 0.9%, jump flag 0.4%
+
+variant                bits/lit  lit +%  pred +% nopred +% stream +%  per pack stream +% (min..max)
+o6_f62_flag12P            1.574   -0.5%    -2.4%     +0.8%     -0.4%  -1.1%..+0.5%
+o6_f126_flag12P           1.569   -0.8%    -2.7%     +0.4%     -0.6%  -1.3%..+0.4%
+o5_f126_flag12P           1.570   -0.7%    -2.6%     +0.5%     -0.5%  -1.1%..+0.3%
+o4_f126_flag12P           1.572   -0.6%    -2.4%     +0.6%     -0.5%  -1.0%..+0.5%
+o8_f30_flag12P            1.587   +0.4%    -1.9%     +1.9%     +0.3%  -0.6%..+1.6%
+o6_f126_flag12            1.574   -0.5%    -1.9%     +0.4%     -0.4%  -0.9%..+0.6%
+o6_f126_flag16P           1.568   -0.8%    -2.7%     +0.4%     -0.6%  -1.3%..+0.7%
+avg_o4f126_o8f30_flag12P    1.568   -0.8%    -2.7%     +0.3%     -0.7%  -1.4%..+0.4%
+
+== R232 sample genomes rebuilt with the current binary (11 pooled packs): run 4
+11 packs, 2.39 Gbp, 185.3 MB of streams; ideal bits / actual = 0.9998
+literals: 740 M (31.0% of bases); with a diagonal prediction 47.8%, of which hits 67.2%
+current literal cost: 1.591 bits/literal, 79.4% of the stream (with prediction 1.250, without 1.903)
+stream bits by category: lit count 6.2%, literals 79.4%, rep/near flags 2.0%, rep len 5.9%, near 0.1%, far rc/dist 5.1%, lengths 0.9%, jump flag 0.4%
+
+variant                bits/lit  lit +%  pred +% nopred +% stream +%  per pack stream +% (min..max)
+o6_f62_flag12P            1.584   -0.4%    -2.5%     +0.8%     -0.3%  -1.1%..+0.5%
+o6_f126_flag12P           1.579   -0.8%    -2.7%     +0.4%     -0.6%  -1.3%..+0.4%
+o5_f126_flag12P           1.580   -0.6%    -2.6%     +0.5%     -0.5%  -1.1%..+0.3%
+o4_f126_flag12P           1.582   -0.5%    -2.4%     +0.6%     -0.4%  -1.0%..+0.5%
+o8_f30_flag12P            1.598   +0.5%    -1.9%     +1.9%     +0.4%  -0.5%..+1.6%
+o6_f126_flag12            1.584   -0.5%    -1.9%     +0.4%     -0.4%  -0.9%..+0.6%
+o6_f126_flag16P           1.578   -0.8%    -2.7%     +0.4%     -0.6%  -1.3%..+0.7%
+avg_o4f126_o8f30_flag12P    1.578   -0.8%    -2.7%     +0.3%     -0.6%  -1.4%..+0.4%
+
+== The current model with the predictor in the context of the last 12 outcomes instead of 8 (s4_predictor_history12.patch),
+   encoded with -t 32 --max-memory 0, archive bytes of the packs:
+Campylobacterales (campylo_all.tsv, order campylo_order_tree.txt): pooled 49 packs 567.27 MB -> 559.83 MB (-1.31%); species 18 packs 157.18 MB -> 156.74 MB (-0.28%)
+R232 sample (885 genomes, order r232_order.txt): pooled 11 packs 186.46 MB -> 184.23 MB (-1.20%)

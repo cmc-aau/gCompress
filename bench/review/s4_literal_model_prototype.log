@@ -1,0 +1,51 @@
+Prototype decoder for the single-table literal model (s4_literal_model_prototype.patch, src/bin/litbench.rs),
+timed against the committed literal decoder (HEAD 52ff19c) on literal runs dumped from real pooled packs
+(GSEQ_DUMP=PREFIX gcompress -t 1 extract ... --null). Each decoder is timed over all literals of a pack, best
+of five, one process per pack pinned to its own core (taskset); the host was shared (load average 30-40).
+The diagonal predictions are read from the dump by both decoders, so neither pays for predict().
+Model: order-6 table (4,096 contexts) of four probabilities, rate 1/127.5; hit flag in the context of the
+last 12 outcomes and the table's probability of the predicted base; carry-less range coder, 12-bit
+frequencies. 'size' compares the two literal streams' actual bytes.
+
+("with_pred" in the lines below counts literals with a diagonal to predict from, whether or not the predictor was on.)
+
+Packs: campy50 = pack 50 of campylo_tree.gcz (112 genomes); r232_1627 and r232_3166 = R232 packs (55 and 60 genomes,
+12.7x and 6.8x compression).
+
+campy50.200513258.lits	literals=117801090	runs=2005283	with_pred=99.9%	cur_bytes=22261910	alt_bytes=22149215	size=-0.51%	cur_bits/lit=1.512	alt_bits/lit=1.504	cur_dec=36.66ns/lit	alt_dec=18.50ns/lit	speedup=1.98x	cur_MB/s=27.3	alt_MB/s=54.1	enc_s=6.8/3.1
+r232_1627.202551657.lits	literals=61721466	runs=2068765	with_pred=99.9%	cur_bytes=11757571	alt_bytes=11635996	size=-1.03%	cur_bits/lit=1.524	alt_bits/lit=1.508	cur_dec=36.60ns/lit	alt_dec=17.77ns/lit	speedup=2.06x	cur_MB/s=27.3	alt_MB/s=56.3	enc_s=4.3/1.4
+r232_3166.204885666.lits	literals=136705195	runs=807612	with_pred=100.0%	cur_bytes=28607826	alt_bytes=28491792	size=-0.41%	cur_bits/lit=1.674	alt_bits/lit=1.667	cur_dec=34.67ns/lit	alt_dec=16.53ns/lit	speedup=2.10x	cur_MB/s=28.8	alt_MB/s=60.5	enc_s=6.7/3.2
+
+Whole-pack decode, current binary (gcompress_q9.bin), -t 1 extract --list PACK --null, three runs:
+campy50 8.03 8.06 7.38 s; r232_1627 3.84 3.77 4.27 s; r232_3166 7.63 6.34 5.88 s
+
+Estimate: best whole-pack time minus literals x (current - prototype ns per literal):
+campy50: literals 4.32 s of 7.38 s (59%); with the prototype ~5.24 s, 1.41x
+r232_1627: literals 2.26 s of 3.77 s (60%); with the prototype ~2.61 s, 1.45x
+r232_3166: literals 4.74 s of 5.88 s (81%); with the prototype ~3.40 s, 1.73x
+
+Variants (same runs, decoder of the other session's uncommitted safe rewrite as 'current', five repeats):
+-- flagptrue_preloadfalse: as above
+campy50.200513258.lits	size=-0.51%	cur_bits/lit=1.512	alt_bits/lit=1.504	cur_dec=38.18ns/lit	alt_dec=18.19ns/lit	speedup=2.10x
+r232_1627.202551657.lits	size=-1.03%	cur_bits/lit=1.524	alt_bits/lit=1.508	cur_dec=37.89ns/lit	alt_dec=17.54ns/lit	speedup=2.16x
+r232_3166.204885666.lits	size=-0.41%	cur_bits/lit=1.674	alt_bits/lit=1.667	cur_dec=35.86ns/lit	alt_dec=16.17ns/lit	speedup=2.22x
+-- flagpfalse_preloadfalse: flag context without the table probability
+campy50.200513258.lits	size=+0.04%	cur_bits/lit=1.512	alt_bits/lit=1.512	cur_dec=38.33ns/lit	alt_dec=16.87ns/lit	speedup=2.27x
+r232_1627.202551657.lits	size=-0.69%	cur_bits/lit=1.524	alt_bits/lit=1.513	cur_dec=37.85ns/lit	alt_dec=16.40ns/lit	speedup=2.31x
+r232_3166.204885666.lits	size=-0.25%	cur_bits/lit=1.674	alt_bits/lit=1.670	cur_dec=35.99ns/lit	alt_dec=15.55ns/lit	speedup=2.31x
+-- flagptrue_preloadtrue: next four rows read before the decode
+campy50.200513258.lits	size=-0.51%	cur_bits/lit=1.512	alt_bits/lit=1.504	cur_dec=38.16ns/lit	alt_dec=19.13ns/lit	speedup=1.99x
+r232_1627.202551657.lits	size=-1.03%	cur_bits/lit=1.524	alt_bits/lit=1.508	cur_dec=37.78ns/lit	alt_dec=18.48ns/lit	speedup=2.04x
+r232_3166.204885666.lits	size=-0.41%	cur_bits/lit=1.674	alt_bits/lit=1.667	cur_dec=35.67ns/lit	alt_dec=17.35ns/lit	speedup=2.06x
+-- flagpfalse_preloadtrue: both
+campy50.200513258.lits	size=+0.04%	cur_bits/lit=1.512	alt_bits/lit=1.512	cur_dec=38.03ns/lit	alt_dec=17.86ns/lit	speedup=2.13x
+r232_1627.202551657.lits	size=-0.69%	cur_bits/lit=1.524	alt_bits/lit=1.513	cur_dec=37.75ns/lit	alt_dec=17.42ns/lit	speedup=2.17x
+r232_3166.204885666.lits	size=-0.25%	cur_bits/lit=1.674	alt_bits/lit=1.670	cur_dec=35.72ns/lit	alt_dec=16.52ns/lit	speedup=2.16x
+-- order 5 and prefetching (three repeats): no faster than order 6 without prefetching (17.9-22.8 ns per literal)
+
+Species packs (probe of s4_literal_model_probe.patch on HEAD 52ff19c, 18 species packs of campylo_tree.gcz):
+18 packs, 15.78 Gbp, 153.4 MB; literals 132 M (0.84% of bases), 17.0% of stream bits, 1.579 bits/literal
+o6_f126_flag12P: literal bits +4.2%, stream +0.71% (o4..o8 variants +0.65% to +0.96%)
+
+Decode CPU time by pack type, campylo_tree.gcz, gcompress_q9.bin -t 32 extract --list ... --null, two runs:
+pooled 122.3 and 134.1 s user (6.5 and 7.3 s wall); species 48.3 and 41.8 s user (7.3 and 6.5 s wall)
