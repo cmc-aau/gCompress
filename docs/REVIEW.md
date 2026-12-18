@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-18 13:17, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-18 13:37, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -311,8 +311,8 @@ cost nothing in compression or decode speed.
 
 What is left, smallest first:
 
-1. Rewriting the R232 archive's catalogue in the new layout (`append --meta`, 27 MB) or
-   rebuilding it with `--representatives`, for Q5 and Q7 to take full effect there.
+1. Rebuilding the R232 archive with `--representatives`, for Q7 to take effect there. (Its
+   catalogue is now in the new layout: one-genome lookups take 0.12 s; [DESIGN.md](DESIGN.md) §19.7.)
 2. The header transform of step 5.
 3. The compression research in step 6. The cheaper literal model of S4 (a guess of 3–4x on pooled packs, at an
    unmeasured cost in size) belongs with it.
