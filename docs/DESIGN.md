@@ -991,8 +991,9 @@ lookup skip the genome table, at the cost of every `catalog.genomes[...]` in the
 and it would not help `info`, `list` or `taxa`. The parallel layout helps all of them and leaves a load of a few
 tens of milliseconds, of which first-touch page faults (about 240 MB resident) are now the larger part.
 
-R232, median of seven runs. "New layout" is a sparse stand-in file with R232's catalogue in version 3 and only
-the packs the queries need; the R232 archive itself was not written to.
+R232, median of seven runs. "New layout" was first measured on a sparse stand-in file with R232's catalogue in
+version 3 and only the packs the queries need; §19.7 repeats it on the R232 archive after its catalogue was
+rewritten, with the same results to within 0.03 s except `extract --genome`, which was faster there.
 
 | Command (16 threads) | Before | Now, version 1 archive | Now, new layout |
 |---|---|---|---|
@@ -1207,4 +1208,34 @@ takes packs in order only when it has to hold some back.
 
 Other jobs of this work (tests, the fuzz runs) shared the host during the last three runs. Against the binary
 before this section, a full verify takes 26% less time and 29% less CPU time: 4.3 GB of FASTA per second.
+
+### 19.7 The R232 archive in the new catalogue layout
+
+`append --meta release=R232` on `bench/m5/r232.gcz` wrote a catalogue in version 3 after the old one, with
+footer version 2: 28.5 s, 1.8 GB peak, and 27.0 MB more in the file (133,428,376,064 to 133,455,390,572
+bytes). The 31.0 MB catalogue it replaced is now unused space, which `compact` would reclaim. No pack was
+touched.
+
+| Check | Result |
+|---|---|
+| `list` with every column (accession, pack, index, FASTA bytes, contigs, bases, MD5, verbatim flag, taxonomy), 901,341 rows | identical before and after |
+| `taxa -r s` | identical |
+| `verify --quick` | all 8,946 packs and the catalogue match their checksums |
+| *E. coli* K-12 extracted with `--verify` | MD5 matches the catalogue |
+
+`verify --quick` took 111 s this time against 6.4 s before: the archive was no longer in the page cache, so
+this was the speed of the network file system (1.2 GB/s), not of the check.
+
+Median of seven runs at 16 threads, on the R232 archive itself:
+
+| Command | Before §19 | Version 1 catalogue, new binary | Version 3 catalogue |
+|---|---|---|---|
+| `list --genome` | 0.35 s | 0.25 s | 0.12 s |
+| `list --contigs --genome` | 0.45 s | 0.33 s | 0.12 s |
+| `extract --genome` (*E. coli* K-12) | 0.68 s | 0.58 s | 0.37 s |
+| `info` | 0.46 s | 0.46 s | 0.33 s |
+| `taxa -r g` | 0.59 s | 0.58 s | 0.36 s |
+
+A build of gCompress from before this work cannot open the archive now: it reports an unsupported container
+version.
 
