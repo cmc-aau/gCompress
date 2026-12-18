@@ -4,14 +4,18 @@
 //! byte, e.g. N or IUPAC codes, removed from the symbol stream) and *case runs* (lowercase
 //! acgt). The symbol stream is parsed into literals and matches (forward, reverse-complement,
 //! or "rep" matches that continue the previous alignment diagonal, e.g. across a SNP) and
-//! entropy-coded with a binary arithmetic coder. Literals use a context-mixing model.
+//! entropy-coded with a range coder. Literals use one order-6 frequency table and a hit flag
+//! for the base the last match diagonal predicts ([`lit`]).
 //!
 //! Payload layout:
 //! ```text
-//! "GSQ3" | n_residues | n_symbols | min_far | min_rep | min_near | lit lo,hi,hi_bits (u8)
+//! "GSQ5" | n_residues | n_symbols | min_far | min_rep | min_near
 //!        | anchor_end | n_blocks | per block: (n_symbols, coded_len) | exc_len | exc (zstd)
 //!        | coded bytes of each block
 //! ```
+//! `"GSQ6"` adds the length and xxh3 of a reference prefix after `n_symbols`. `"GSQ3"` and
+//! `"GSQ4"` were the same layout with a binary arithmetic coder, a context-mixing literal
+//! model and its three sizes after `min_near`; they are no longer read.
 
 pub mod coder;
 pub mod lit;
@@ -21,14 +25,13 @@ use crate::varint::{Reader, Writer};
 use anyhow::{bail, Context, Result};
 use coder::{Bm, Decoder, Encoder, NumCoder};
 use lit::LitModel;
-pub use lit::LitParams;
 pub use matcher::{MatchParams, ParseStats};
 use coder::BitIo;
 use matcher::{Blocks, Diag, Kind, Match, RepCache, Scope, Token, N_REP};
 
-const MAGIC: &[u8; 4] = b"GSQ3";
-/// Same as GSQ3 plus a reference prefix (symbols of another stream that matches may use).
-const MAGIC_REF: &[u8; 4] = b"GSQ4";
+const MAGIC: &[u8; 4] = b"GSQ5";
+/// Same as GSQ5 plus a reference prefix (symbols of another stream that matches may use).
+const MAGIC_REF: &[u8; 4] = b"GSQ6";
 
 const SYM_OF: [u8; 256] = {
     let mut t = [255u8; 256];
@@ -222,7 +225,7 @@ struct Models {
 }
 
 impl Models {
-    fn new(lp: LitParams) -> Self {
+    fn new() -> Self {
         Models {
             lits: [NumCoder::default(), NumCoder::default(), NumCoder::default()],
             is_jump: [Bm::default(); 3],
@@ -236,7 +239,7 @@ impl Models {
             len_rep: [NumCoder::default(), NumCoder::default()],
             len_near: NumCoder::default(),
             len_far: NumCoder::default(),
-            lit: LitModel::new(lp),
+            lit: LitModel::new(),
         }
     }
 }
@@ -375,7 +378,7 @@ fn encode_symbols(s: &[u8], tokens: &[Token], p: &MatchParams, blocks: &Blocks) 
         let be = blocks.starts.get(b + 1).copied().unwrap_or(n);
         let mut c = Encoder::new();
         c.track = p.track_cost;
-        let mut m = Models::new(p.lit);
+        let mut m = Models::new();
         let mut pos = bs;
         let mut hist = 0u64;
         let mut cache = RepCache::default();
@@ -395,7 +398,7 @@ fn encode_symbols(s: &[u8], tokens: &[Token], p: &MatchParams, blocks: &Blocks) 
             for _ in 0..t.lits {
                 let sym = s[pos];
                 let pr = if m.lit.wants_pred() { predict(s, &cache, pos) } else { 4 };
-                m.lit.code(&mut c, hist, pr, sym);
+                m.lit.encode(&mut c, hist, pr, sym);
                 hist = (hist << 2) | sym as u64;
                 pos += 1;
             }
@@ -428,10 +431,10 @@ fn encode_symbols(s: &[u8], tokens: &[Token], p: &MatchParams, blocks: &Blocks) 
 /// Decode block `[bs, be)` of the symbol buffer `s` (earlier referenced blocks already filled),
 /// stopping once position `stop` (<= be) is reached.
 #[allow(clippy::too_many_arguments)]
-fn decode_symbols(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize, scope: Scope, mins: Mins, lp: LitParams) -> Result<()> {
+fn decode_symbols(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize, scope: Scope, mins: Mins) -> Result<()> {
     let n = be;
     let mut c = Decoder::new(data);
-    let mut m = Models::new(lp);
+    let mut m = Models::new();
     let mut pos = bs;
     let mut hist = 0u64;
     let mut cache = RepCache::default();
@@ -555,7 +558,6 @@ pub fn symbols_of(mut residues: Vec<u8>) -> Vec<u8> {
 /// [`symbols_of`] and [`GseqStream::decode_symbols`]); decoding then needs the same reference.
 /// Anchor mode is ignored when a reference is given.
 pub fn encode_owned_ref(mut buf: Vec<u8>, p: &MatchParams, genome_res: &[u64], anchors: usize, reference: Vec<u8>) -> Result<(Vec<u8>, EncodeStats)> {
-    p.lit.validate()?;
     let n_res = buf.len();
     if n_res as u64 > MAX_RESIDUES {
         bail!("gseq: stream too large ({} residues)", n_res);
@@ -612,9 +614,6 @@ pub fn encode_owned_ref(mut buf: Vec<u8>, p: &MatchParams, genome_res: &[u64], a
     w.uvar(p.min_match as u64);
     w.uvar(p.min_rep as u64);
     w.uvar(p.min_near as u64);
-    w.u8(p.lit.lo as u8);
-    w.u8(p.lit.hi as u8);
-    w.u8(p.lit.hi_bits as u8);
     w.uvar(blocks.anchor_end as u64);
     w.uvar(blocks.starts.len() as u64);
     for (b, cb) in coded.iter().enumerate() {
@@ -648,7 +647,6 @@ pub struct GseqStream<'a> {
     prefix: usize,
     ref_hash: u64,
     mins: Mins,
-    lp: LitParams,
     blocks: Blocks,
     /// (offset, length) of each block's coded bytes within `data`
     spans: Vec<(usize, usize)>,
@@ -664,6 +662,8 @@ impl<'a> GseqStream<'a> {
             false
         } else if magic == MAGIC_REF {
             true
+        } else if magic == b"GSQ3" || magic == b"GSQ4" {
+            bail!("gseq stream of an older gCompress (an earlier literal model); rebuild the archive with this version");
         } else {
             bail!("bad gseq magic");
         };
@@ -681,8 +681,6 @@ impl<'a> GseqStream<'a> {
             bail!("gseq reference too large");
         }
         let mins = Mins { far: r.u32()? as u64, rep: r.u32()? as u64, near: r.u32()? as u64 };
-        let lp = LitParams { lo: r.u8()? as u32, hi: r.u8()? as u32, hi_bits: r.u8()? as u32 };
-        lp.validate()?;
         let anchor_end = r.uvar()? as usize;
         let nb = r.uvar()? as usize;
         // every block has at least two bytes in the table below (a block may hold no symbols:
@@ -713,7 +711,7 @@ impl<'a> GseqStream<'a> {
             spans.push((off, l));
             off += l;
         }
-        Ok(GseqStream { n_res, n_sym, prefix, ref_hash, mins, lp, blocks: Blocks { starts, anchor_end }, spans, data, exc })
+        Ok(GseqStream { n_res, n_sym, prefix, ref_hash, mins, blocks: Blocks { starts, anchor_end }, spans, data, exc })
     }
 
     /// Length of the reference (in symbols) this stream needs; 0 if none.
@@ -757,7 +755,7 @@ impl<'a> GseqStream<'a> {
     fn decode_block(&self, b: usize, buf: &mut [u8], stop: usize) -> Result<()> {
         let (o, l) = self.spans[b];
         let be = self.block_end(b);
-        decode_symbols(&self.data[o..o + l], buf, self.blocks.starts[b], be, stop.min(be), self.blocks.scope(b), self.mins, self.lp)
+        decode_symbols(&self.data[o..o + l], buf, self.blocks.starts[b], be, stop.min(be), self.blocks.scope(b), self.mins)
     }
 
     /// Decode all residues.
@@ -1142,9 +1140,9 @@ mod tests {
         let mut wrong = reference.clone();
         wrong[7] ^= 1;
         assert!(gs.decode_all_ref(&wrong).is_err(), "wrong reference");
-        // streams without a reference keep the GSQ3 format
-        assert_eq!(&plain[..4], b"GSQ3");
-        assert_eq!(&with_ref[..4], b"GSQ4");
+        // streams without a reference keep the GSQ5 format
+        assert_eq!(&plain[..4], b"GSQ5");
+        assert_eq!(&with_ref[..4], b"GSQ6");
     }
 
     #[test]

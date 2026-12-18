@@ -202,12 +202,6 @@ struct CodecBenchArgs {
     jump_margin: u32,
     #[arg(long, default_value_t = 12)]
     jump_poor: u32,
-    #[arg(long, default_value_t = 8)]
-    lit_lo: u32,
-    #[arg(long, default_value_t = 12)]
-    lit_hi: u32,
-    #[arg(long, default_value_t = 18)]
-    lit_hi_bits: u32,
     /// Anchor mode: first N genomes are anchors; time single-genome decodes too
     #[arg(long, default_value_t = 0)]
     anchors: usize,
@@ -1427,7 +1421,6 @@ fn cmd_codec_bench(a: CodecBenchArgs) -> Result<()> {
             jump_min: a.jump_min,
             jump_margin: a.jump_margin,
             jump_poor: a.jump_poor,
-            lit: gseq::LitParams { lo: a.lit_lo, hi: a.lit_hi, hi_bits: a.lit_hi_bits },
             track_cost: true,
         };
         let (e, s) = gseq::encode_owned(res.clone(), &p, &glens, a.anchors)?;

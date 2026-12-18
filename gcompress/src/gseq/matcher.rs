@@ -39,15 +39,13 @@ pub struct MatchParams {
     /// Only look for jumps when the current diagonal predicted fewer than this many of the
     /// last 16 literals.
     pub jump_poor: u32,
-    /// Literal model sizes.
-    pub lit: super::lit::LitParams,
     /// Development: account coded bits per category (slower; not part of the format).
     pub track_cost: bool,
 }
 
 impl Default for MatchParams {
     fn default() -> Self {
-        MatchParams { k: 20, spaced: true, step: 8, slots: 8, min_match: 24, min_rep: 12, min_near: 12, rep_good: 64, rep_bonus: 0, jump_min: 44, jump_margin: 8, jump_poor: 12, lit: Default::default(), track_cost: false }
+        MatchParams { k: 20, spaced: true, step: 8, slots: 8, min_match: 24, min_rep: 12, min_near: 12, rep_good: 64, rep_bonus: 0, jump_min: 44, jump_margin: 8, jump_poor: 12, track_cost: false }
     }
 }
 
