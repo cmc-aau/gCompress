@@ -676,3 +676,85 @@ command, which is more than any difference between the rows; the two-run "after"
 | `append --remove` of an unknown accession was silent, and an append with nothing to do wrote a new catalogue, 31 MB each time on R232 (B11) | Unknown removals are named in a warning (exit code stays 0). An append that adds, removes and reclassifies nothing leaves the file untouched. |
 
 41 tests pass (32 unit, 9 integration) and clippy is clean.
+
+## 16. Hardened readers, pack limits, nested output and `append --dry-run` (2026-12-18)
+
+No format change. Archives written before read as before (checked on archives with the zstd sequence codec, with
+anchors, with reference packs, and on R232; §16.4).
+
+### 16.1 Readers (REVIEW B18, B19)
+
+Every length a reader takes from a file is now treated as untrusted. Checksums catch accidental damage before a
+reader sees it, so this matters for a file made to mislead and for the library entry points that take bytes directly.
+
+| Reader | Before | Now |
+|---|---|---|
+| Varint reader | `pos + n` could wrap; an over-long varint lost its top bits | Lengths are compared with the bytes left; a varint over 64 bits is an error; `u32()` refuses values over 32 bits; `count(min)` refuses a count the remaining bytes cannot hold |
+| Catalogue | Counts drove `reserve`; 64-bit ids were truncated to 32 bits | Taxon, pack and genome counts go through `count`; ids through `u32()` |
+| Archive open | A pack's offset and length were used as read | Every pack must lie between the superblock and the catalogue, so its length is safe to allocate |
+| Pack header and streams | `off + comp_len` could wrap | Stream payloads are split off the remaining bytes one by one |
+| zstd streams | The buffer was sized from the length field beside the stream | Sized from the frame's own content size, which must not exceed that field, with a fallible allocation |
+| Pack directory | Genome and exception counts drove `with_capacity`; sums of record lengths could wrap; the check that the directory matches its streams ran after a partial decode had sliced by it | Counts are bounded by the directory's size; sums are checked; the directory must match the streams before anything is sliced |
+| gseq header | Block table sums could wrap; the exception list buffer was `24 * n_res + 1024` bytes whatever the file held | 32-bit fields are read as such; the residue count must be under the format limit; block sizes are bounded by the stream |
+| gseq exception and case runs | Four copies of a loop with unchecked `+ 1` and `pos + len` | One checked `next_run` |
+| gseq matches | A corrupt stream decodes numbers up to 2^64 - 1; adding the minimum length or 1 could wrap, and a wrapped length passed the bounds check | Lengths, distances and diagonal shifts are checked before use |
+
+`tests/hostile.rs` keeps this in place: 20 hand-made length fields that must each give an error, five catalogues with
+valid checksums that place a pack inside or outside the file, and a mutation fuzz (1 to 3 flipped bytes, sometimes
+a truncation) over packs coded with gseq, gseq in anchor mode, gseq with a reference pack and zstd, through full
+decode, single-genome decode and symbol extraction, plus mutated catalogues.
+
+| Run | Before these changes | After |
+|---|---|---|
+| 20 hand-made length fields | the test process aborted on a 2^60-byte allocation | 20 errors |
+| Fuzz, debug build, 3,000 mutations per input (18,000 packs, 15,000 catalogues) | 13 panics, all arithmetic overflow | none |
+| Fuzz, debug build, 20,000 per input (120,000 packs, 100,000 catalogues), default seed | not run | none |
+| Fuzz, release build, 60,000 per input (360,000 packs, 300,000 catalogues), seed 7 | not run | none |
+| Fuzz, debug build, 20,000 per input (120,000 packs, 100,000 catalogues), seed 99 | not run | none |
+
+The review's B19 (10 panics in 80,000 mutated packs, in the single-genome path) was fixed in §14 without rerunning
+the fuzz that found it. These runs are that rerun: 600,000 mutated packs and 500,000 mutated catalogues after the
+fix, each pack through all three decoders, with no panic in the single-genome path or anywhere else. The debug
+builds matter here: they trap arithmetic overflow, which a release build lets wrap. Log:
+`bench/review/fuzz_after_b18.log`.
+
+### 16.2 Pack limits before encoding (REVIEW B13)
+
+A pack's sequence is one gseq stream with 32-bit positions: at most 4,294,967,294 residues, the reference pack's
+symbols included. A plan that broke the limit used to fail when that pack was reached, possibly hours into a build.
+
+- `--max-pack-bases` is capped at 4,000,000,000 by the argument parser (7% below the limit, for size estimates).
+- `build` and `append` check every planned pack against the limit before reading any input and list up to ten that
+  do not fit. With the cap, that can only be a single genome over the limit.
+- `append` drops the reference of a new pack that would not fit together with it (the reference's FASTA size bounds
+  its symbols) and says how many packs that affected.
+- Without a size column, a `.gz` input's size was `3.4 x` its length. It is now the uncompressed length in the gzip
+  trailer, unless that is smaller than the file (block gzip, several members, over 4 GiB), in which case the old
+  guess is kept. With a size column, as in the GTDB tables used here, nothing changes.
+
+### 16.3 `extract --nested` and `append --dry-run`
+
+`extract -O dir --nested` files each genome under `PREFIX/ddd/ddd/ddd/` taken from its accession, the layout of the
+NCBI genomes FTP site, so a directory holds at most a thousand assemblies. Directories are made once, before
+decoding starts. An accession that is not three capitals, an underscore and nine digits stays at the top.
+With `--tar`, the same path becomes the member name.
+
+`append --dry-run` runs the planning of a real append (new genomes, removals, reclassification, packs, reference
+packs, input and size checks), opens the archive read-only, and prints one line per genome: `add` with taxonomy, new
+pack id and reference pack; `remove` with taxonomy; `reclassify` with old and new taxonomy. The library function is
+`archive::preview_append`. In the test, the pack ids it names are the packs the genomes are then appended to.
+
+### 16.4 Checks
+
+| Check | Result |
+|---|---|
+| `cargo test --release` | 48 tests pass (35 unit, 13 integration); clippy clean |
+| Campylobacterales archive with 20 reference packs, verify | OK, 14,392 genomes |
+| 974-genome archives, zstd sequence codec and M3-era gseq, verify | OK |
+| Anchor-mode archives from the B1 reproduction, verify | OK |
+| Full R232 verify, 48 threads | OK: 901,341 genomes, 3,284 GB in 1,039 s (1,030 s before the changes); `bench/review/r232_verify_hardened_readers.log` |
+| `extract --taxon g__Arcobacter -O out --nested --verify` | 19 files under `GCA/…` and `GCF/…`, none at the top |
+| The same through `--tar --nested` and GNU tar | identical tree (`diff -r`) |
+| Decode speed, `extract --all --null` on 14,392 genomes, 8 threads, three alternating runs | before 32.8–37.0 s, after 32.3–36.4 s: no measurable cost from the checks |
+| `append --dry-run` of the 12,233 to 14,392 genome update | 2,159 `add` lines, 2,157 of them with a reference pack (53 of 54 packs); archive untouched |
+

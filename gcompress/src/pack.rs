@@ -118,10 +118,7 @@ fn decompress_stream(info: &StreamInfo, data: &[u8], reference: &[u8]) -> Result
         CODEC_STORE => Ok(data.to_vec()),
         CODEC_GSEQ => crate::gseq::decode_ref(data, info.raw_len as usize, reference),
         CODEC_ZSTD => {
-            use zstd::zstd_safe::DParameter;
-            let mut d = zstd::bulk::Decompressor::new()?;
-            d.set_parameter(DParameter::WindowLogMax(31))?;
-            let out = d.decompress(data, info.raw_len as usize)?;
+            let out = unzstd(data, info.raw_len)?;
             if out.len() as u64 != info.raw_len {
                 bail!("stream length mismatch");
             }
@@ -129,6 +126,50 @@ fn decompress_stream(info: &StreamInfo, data: &[u8], reference: &[u8]) -> Result
         }
         c => bail!("unknown codec {c}"),
     }
+}
+
+/// Decompress one zstd frame of at most `max_len` bytes. The size comes from the frame, not
+/// from a length field beside it, and a size that cannot be allocated is an error instead of
+/// an abort.
+pub(crate) fn unzstd(data: &[u8], max_len: u64) -> Result<Vec<u8>> {
+    use zstd::zstd_safe::DParameter;
+    let n = match zstd::zstd_safe::get_frame_content_size(data) {
+        Ok(Some(n)) => n,
+        _ => bail!("zstd frame does not state its size"),
+    };
+    if n > max_len {
+        bail!("zstd frame of {n} bytes where at most {max_len} are expected");
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(n as usize).map_err(|_| anyhow::anyhow!("cannot allocate {n} bytes for a stream"))?;
+    let mut d = zstd::bulk::Decompressor::new()?;
+    d.set_parameter(DParameter::WindowLogMax(31))?;
+    d.decompress_to_buffer(data, &mut out)?;
+    Ok(out)
+}
+
+/// Sum of record lengths as a size, or an error if it overflows.
+fn total_len(lens: &[u64]) -> Result<usize> {
+    let mut sum = 0u64;
+    for &l in lens {
+        sum = sum.checked_add(l).context("record lengths overflow")?;
+    }
+    usize::try_from(sum).context("record lengths overflow")
+}
+
+/// The payload of each stream, in stream order.
+fn stream_payloads<'a>(bytes: &'a [u8], h: &PackHeader) -> Result<Vec<&'a [u8]>> {
+    let mut rest = bytes.get(h.header_len..).context("truncated pack")?;
+    let mut out = Vec::with_capacity(h.streams.len());
+    for s in &h.streams {
+        if s.comp_len > rest.len() as u64 {
+            bail!("truncated pack");
+        }
+        let (payload, tail) = rest.split_at(s.comp_len as usize);
+        out.push(payload);
+        rest = tail;
+    }
+    Ok(out)
 }
 
 /// Encode a list of genome files (raw bytes, already decompressed) into a pack.
@@ -272,7 +313,7 @@ pub fn read_pack_header(bytes: &[u8]) -> Result<PackHeader> {
     if v != PACK_VERSION {
         bail!("unsupported pack version {v}");
     }
-    let n_genomes = r.uvar()? as usize;
+    let n_genomes = usize::try_from(r.uvar()?).context("bad genome count")?;
     let ns = r.u8()? as usize;
     if ns != N_STREAMS {
         bail!("unexpected stream count {ns}");
@@ -323,44 +364,27 @@ pub fn decode_pack_subset(bytes: &[u8], want: Option<&[usize]>) -> Result<Decode
 /// the reference of another pack. `reference` is this pack's own reference, if it has one.
 pub fn pack_symbols(bytes: &[u8], reference: &[u8]) -> Result<Vec<u8>> {
     let h = read_pack_header(bytes)?;
-    let mut off = h.header_len;
-    for (si, s) in h.streams.iter().enumerate() {
-        let end = off + s.comp_len as usize;
-        if end > bytes.len() {
-            bail!("truncated pack");
-        }
-        if si == S_SEQ {
-            let data = &bytes[off..end];
-            return if s.codec == CODEC_GSEQ {
-                crate::gseq::GseqStream::open(data, s.raw_len as usize)?.decode_symbols(reference)
-            } else {
-                Ok(crate::gseq::symbols_of(decompress_stream(s, data, reference)?))
-            };
-        }
-        off = end;
+    let (s, data) = (&h.streams[S_SEQ], stream_payloads(bytes, &h)?[S_SEQ]);
+    if s.codec == CODEC_GSEQ {
+        crate::gseq::GseqStream::open(data, s.raw_len as usize)?.decode_symbols(reference)
+    } else {
+        Ok(crate::gseq::symbols_of(decompress_stream(s, data, reference)?))
     }
-    bail!("pack has no sequence stream")
 }
 
 /// [`decode_pack_subset`] for a pack encoded with a reference.
 pub fn decode_pack_ref(bytes: &[u8], want: Option<&[usize]>, reference: &[u8]) -> Result<DecodedPack> {
     let h = read_pack_header(bytes)?;
-    let mut off = h.header_len;
     let mut data = Vec::with_capacity(N_STREAMS);
     let mut seq_src: Option<(&StreamInfo, &[u8])> = None;
-    for (si, s) in h.streams.iter().enumerate() {
-        let end = off + s.comp_len as usize;
-        if end > bytes.len() {
-            bail!("truncated pack");
-        }
+    for (si, (s, payload)) in h.streams.iter().zip(stream_payloads(bytes, &h)?).enumerate() {
         if si == S_SEQ && want.is_some() && s.codec == CODEC_GSEQ {
-            seq_src = Some((s, &bytes[off..end]));
+            seq_src = Some((s, payload));
             data.push(Vec::new());
         } else {
             let r = if si == S_SEQ { reference } else { &[] };
-            data.push(decompress_stream(s, &bytes[off..end], r).context("decompressing pack stream")?);
+            data.push(decompress_stream(s, payload, r).context("decompressing pack stream")?);
         }
-        off = end;
     }
     let raw = data.pop().unwrap();
     let mut seq = data.pop().unwrap();
@@ -380,27 +404,31 @@ pub fn decode_pack_ref(bytes: &[u8], want: Option<&[usize]>, reference: &[u8]) -
         lens.push(lr.uvar()?);
     }
 
+    // every genome takes at least two bytes of the directory
+    if h.n_genomes > dir_buf.len() / 2 {
+        bail!("pack directory too short for {} genomes", h.n_genomes);
+    }
     let mut dir = Vec::with_capacity(h.n_genomes);
     let mut r = Reader::new(&dir_buf);
     let (mut hdr_pos, mut rec_pos, mut seq_pos, mut raw_pos) = (0usize, 0usize, 0usize, 0usize);
     for _ in 0..h.n_genomes {
         match r.u8()? {
             0 => {
-                let n_records = r.uvar()? as u32;
-                let width = r.uvar()? as u32;
+                let n_records = r.u32()?;
+                let width = r.u32()?;
                 let final_newline = r.u8()? != 0;
-                let ne = r.uvar()? as usize;
+                let ne = r.count(2)?;
                 let mut exceptions = Vec::with_capacity(ne);
                 let mut prev = 0u32;
                 for _ in 0..ne {
-                    prev += r.uvar()? as u32;
-                    exceptions.push((prev, r.uvar()? as u32));
+                    prev = prev.checked_add(r.u32()?).context("pack directory: bad line-width exception")?;
+                    exceptions.push((prev, r.u32()?));
                 }
                 let nr = n_records as usize;
-                if rec_pos + nr > lens.len() || hdr_pos + nr > hdr_ranges.len() {
+                if nr > lens.len() - rec_pos || nr > hdr_ranges.len() - hdr_pos {
                     bail!("pack directory inconsistent with streams");
                 }
-                let sl: u64 = lens[rec_pos..rec_pos + nr].iter().sum();
+                let sl = total_len(&lens[rec_pos..rec_pos + nr])?;
                 dir.push(DirEntry {
                     kind: Kind::Structured(StructuredLayout { n_records, width, exceptions, final_newline }),
                     hdr_start: hdr_pos,
@@ -410,15 +438,20 @@ pub fn decode_pack_ref(bytes: &[u8], want: Option<&[usize]>, reference: &[u8]) -
                 });
                 hdr_pos += nr;
                 rec_pos += nr;
-                seq_pos += sl as usize;
+                seq_pos = seq_pos.checked_add(sl).context("pack directory: sequence lengths overflow")?;
             }
             1 => {
-                let n = r.uvar()? as usize;
+                let n = usize::try_from(r.uvar()?).ok().filter(|&n| n <= raw.len() - raw_pos).context("pack directory: verbatim file beyond its stream")?;
                 dir.push(DirEntry { kind: Kind::Raw(n), hdr_start: hdr_pos, rec_start: rec_pos, seq_start: seq_pos, raw_start: raw_pos });
                 raw_pos += n;
             }
             m => bail!("unknown genome mode {m}"),
         }
+    }
+    // the directory must account for every stream exactly, before anything is sliced by it
+    let seq_total = seq_src.map_or(seq.len() as u64, |(info, _)| info.raw_len);
+    if seq_pos as u64 != seq_total || raw_pos != raw.len() || rec_pos != lens.len() || hdr_pos != hdr_ranges.len() {
+        bail!("pack directory does not match its streams");
     }
     let mut valid = None;
     if let Some((info, payload)) = seq_src {
@@ -431,8 +464,8 @@ pub fn decode_pack_ref(bytes: &[u8], want: Option<&[usize]>, reference: &[u8]) -
             let e = dir.get(i).context("genome index out of range")?;
             ok[i] = true;
             if let Kind::Structured(l) = &e.kind {
-                let sl: u64 = lens[e.rec_start..e.rec_start + l.n_records as usize].iter().sum();
-                ranges.push((e.seq_start, e.seq_start + sl as usize));
+                let sl = total_len(&lens[e.rec_start..e.rec_start + l.n_records as usize])?;
+                ranges.push((e.seq_start, e.seq_start + sl));
             }
         }
         seq = vec![0u8; n_res];
@@ -440,9 +473,6 @@ pub fn decode_pack_ref(bytes: &[u8], want: Option<&[usize]>, reference: &[u8]) -
             seq[r.0..r.1].copy_from_slice(&v);
         }
         valid = Some(ok);
-    }
-    if seq_pos != seq.len() || raw_pos != raw.len() || rec_pos != lens.len() || hdr_pos != hdr_ranges.len() {
-        bail!("pack streams have trailing data");
     }
     Ok(DecodedPack { dir, hdr, hdr_ranges, lens, seq, raw, valid })
 }

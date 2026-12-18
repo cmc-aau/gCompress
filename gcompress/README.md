@@ -33,10 +33,12 @@ gcompress build -g genomes.tsv -o gtdb.gcz --dry-run          # print the packin
 # New packs reference the old pack of their nearest relatives (order.txt from `order` on the new
 # release); the result is within ~0.2% of a fresh build.
 gcompress -t 48 append gtdb.gcz -g r233_genomes.tsv --order order.txt --prune --verify
+gcompress append gtdb.gcz -g r233_genomes.tsv --prune --dry-run > changes.tsv  # list what would change; writes nothing
 gcompress repair gtdb.gcz                                      # only after a killed append: drop its unfinished tail
 
 gcompress -t 64 extract gtdb.gcz --all -O out/                 # one <accession>.fna per genome
 gcompress extract gtdb.gcz --all --gzip 6 -O out/              # ... as .fna.gz
+gcompress extract gtdb.gcz --all -O out/ --nested              # out/GCF/000/005/845/GCF_000005845.2.fna
 gcompress extract gtdb.gcz --taxon g__Escherichia -c > esch.fna
 gcompress extract gtdb.gcz --taxon g__Escherichia -c --gzip 6 > esch.fna.gz   # one gzip member per genome
 gcompress extract gtdb.gcz --taxon g__Escherichia --tar | tar -xf - -C out/   # tar stream, one member per genome
@@ -58,6 +60,17 @@ A requested accession that is missing, or a taxon with no genomes, gives a warni
 whatever else was selected is still extracted. List files (`--list`, `--remove`, `--order`) hold
 one accession per line in the first tab-separated column; blank lines and lines starting with `#`
 are skipped. An `append` with nothing to add, remove or reclassify leaves the archive untouched.
+
+`extract -O` puts every file in one directory, which is 901,341 files for all of GTDB R232.
+`--nested` files each genome under directories made from its accession, as on the NCBI genomes
+FTP site (`GCF_000005845.2` goes to `GCF/000/005/845/`), so no directory holds more than a
+thousand assemblies. An accession of any other form stays at the top of the output directory.
+With `--tar`, `--nested` gives the members the same paths, so `tar -x` recreates the layout.
+
+`append --dry-run` plans the update and stops. It prints one tab-separated line per genome:
+`add` with its taxonomy, the pack it would go to and that pack's reference pack; `remove` with
+its taxonomy; `reclassify` with the old and the new taxonomy. The input files and pack sizes are
+checked as for a real run, and the archive is opened read-only.
 
 ### What is in an archive
 
@@ -160,6 +173,15 @@ Safety of the files themselves:
   `append` or `gcompress repair` removes the unfinished tail.
 * Accessions are used as output file names and must not contain `/`, `\`, whitespace or control
   characters; `build` and `extract -O` reject any that do.
+* A pack holds fewer than 2^32 bases (its sequence is one stream with 32-bit positions), so
+  `--max-pack-bases` is capped at 4,000,000,000 and `build` and `append` refuse, before reading
+  any input, a plan with a pack over the limit: in practice a single genome of more than
+  4.29 Gbp. Genome sizes come from the fourth column of the table, else from the file size, else
+  for `.gz` from the length in the gzip trailer.
+* The readers treat every length in a file as untrusted: a damaged or hand-made archive gives an
+  error, not a panic or a huge allocation. `tests/hostile.rs` holds the cases and a mutation fuzz;
+  for a longer run, `GCOMPRESS_FUZZ_ITERS=20000 cargo test --test hostile mutation_fuzz` (a debug
+  build, so that arithmetic overflow is caught too; `GCOMPRESS_FUZZ_SEED` changes the mutations).
 
 ## Library
 

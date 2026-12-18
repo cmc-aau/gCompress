@@ -97,17 +97,20 @@ impl Catalog {
             bail!("unsupported catalogue version {v}");
         }
         let mut c = Catalog { version: v, tool_version: r.str()?, created: r.str()?, params: r.str()?, ..Default::default() };
-        let nt = r.uvar()? as usize;
+        // counts are checked against the bytes that follow (the smallest taxon, pack and genome
+        // entries take 1, 12 and 24 bytes), so a bad count cannot ask for memory
+        let nt = r.count(1)?;
         c.taxa = (0..nt).map(|_| r.str()).collect::<Result<_>>()?;
-        let np = r.uvar()? as usize;
+        let np = r.count(12)?;
+        c.packs.reserve(np);
         for _ in 0..np {
             c.packs.push(PackEntry {
                 offset: r.uvar()?,
                 len: r.uvar()?,
-                n_genomes: r.uvar()? as u32,
+                n_genomes: r.u32()?,
                 raw_bytes: r.uvar()?,
                 xxh3: r.u64le()?,
-                ref_pack: if v >= 2 { r.uvar()?.checked_sub(1).map(|x| x as u32) } else { None },
+                ref_pack: if v >= 2 { r.u32()?.checked_sub(1) } else { None },
             });
         }
         for (i, p) in c.packs.iter().enumerate() {
@@ -117,17 +120,17 @@ impl Catalog {
                 }
             }
         }
-        let ng = r.uvar()? as usize;
+        let ng = r.count(24)?;
         c.genomes.reserve(ng);
         for _ in 0..ng {
             c.genomes.push(GenomeEntry {
                 accession: r.str()?,
-                taxon: r.uvar()? as u32,
-                pack: r.uvar()? as u32,
-                index: r.uvar()? as u32,
+                taxon: r.u32()?,
+                pack: r.u32()?,
+                index: r.u32()?,
                 raw_size: r.uvar()?,
                 seq_len: r.uvar()?,
-                n_records: r.uvar()? as u32,
+                n_records: r.u32()?,
                 md5: r.fixed(16)?.try_into().unwrap(),
                 raw_mode: r.u8()? != 0,
             });
@@ -181,6 +184,16 @@ pub fn check_accession(a: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Directory for an accession in the layout of the NCBI genomes FTP site:
+/// `GCF_000005845.2` gives `GCF/000/005/845`, so no directory holds more than a thousand
+/// assemblies (and their versions). `None` for accessions of any other form.
+pub fn nested_dir(accession: &str) -> Option<String> {
+    let (prefix, rest) = accession.split_once('_')?;
+    let digits = rest.split('.').next()?;
+    let ok = prefix.len() == 3 && prefix.bytes().all(|b| b.is_ascii_uppercase()) && digits.len() == 9 && digits.bytes().all(|b| b.is_ascii_digit());
+    ok.then(|| format!("{prefix}/{}/{}/{}", &digits[..3], &digits[3..6], &digits[6..]))
+}
+
 pub fn normalize_accession(a: &str) -> &str {
     let a = a.trim();
     if a.len() > 3 && (a.starts_with("RS_") || a.starts_with("GB_")) {
@@ -222,6 +235,12 @@ mod tests {
         assert_eq!(d.genomes_in_taxon("d__Bacteria;p__P;c__C;o__O;f__F;g__Escherichia"), vec![0]);
         assert_eq!(d.genomes_in_taxon("d__Bacteria;p__P;c__C;o__O;f__F;g__Esch"), Vec::<u32>::new());
         assert_eq!(normalize_accession("RS_GCF_1.1"), "GCF_1.1");
+        assert_eq!(nested_dir("GCF_000005845.2").as_deref(), Some("GCF/000/005/845"));
+        assert_eq!(nested_dir("GCA_963974225.1").as_deref(), Some("GCA/963/974/225"));
+        assert_eq!(nested_dir("GCA_963974225").as_deref(), Some("GCA/963/974/225"));
+        for other in ["GCF_1.1", "genome7", "GCF_00000584.2", "gcf_000005845.2", "GCF_0000058459.1", "GCF_00000584x.1", ""] {
+            assert_eq!(nested_dir(other), None, "{other}");
+        }
         assert_eq!(c.serialize()[4], 1, "no references: version 1");
         let mut c2 = c.clone();
         c2.packs.push(PackEntry { ref_pack: Some(0), ..c.packs[0].clone() });

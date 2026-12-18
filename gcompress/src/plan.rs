@@ -35,6 +35,51 @@ pub fn check_inputs(genomes: &[InputGenome]) -> Result<()> {
     Ok(())
 }
 
+/// Uncompressed length of a gzip file of `len` bytes, from the 32-bit length in its trailer.
+/// The trailer describes only the last member and wraps at 4 GiB, so a value smaller than the
+/// file itself (block gzip, several members, over 4 GiB) is not believed; the fallback is the
+/// usual 3.4x for bacterial FASTA.
+fn gzip_uncompressed_len(path: &Path, len: u64) -> u64 {
+    use std::os::unix::fs::FileExt;
+    let guess = (len as f64 * 3.4) as u64;
+    let mut tail = [0u8; 4];
+    let read = len >= 18 && std::fs::File::open(path).and_then(|f| f.read_exact_at(&mut tail, len - 4)).is_ok();
+    match u64::from(u32::from_le_bytes(tail)) {
+        n if read && n >= len => n,
+        _ => guess,
+    }
+}
+
+/// Check, before anything is encoded, that every planned pack fits a gseq stream
+/// ([`crate::gseq::MAX_RESIDUES`] residues, the reference pack's symbols included).
+/// `ref_bases[i]` is an upper bound on the size of pack `i`'s reference, 0 without one.
+/// Lists up to ten packs that do not fit.
+pub fn check_pack_sizes(genomes: &[InputGenome], packs: &[Vec<usize>], ref_bases: &[u64]) -> Result<()> {
+    let limit = crate::gseq::MAX_RESIDUES;
+    let mut bad = Vec::new();
+    for (i, p) in packs.iter().enumerate() {
+        let bases: u64 = p.iter().map(|&g| genomes[g].est_bases).sum();
+        let reference = ref_bases.get(i).copied().unwrap_or(0);
+        if bases.saturating_add(reference) > limit {
+            let with_ref = if reference > 0 { format!(" plus a reference pack of up to {reference}") } else { String::new() };
+            let what = match p.len() {
+                1 => format!("genome {}", genomes[p[0]].accession),
+                n => format!("{n} genomes from {}", genomes[p[0]].accession),
+            };
+            bad.push(format!("pack {i} ({what}): about {bases} bases{with_ref}"));
+        }
+    }
+    if !bad.is_empty() {
+        let more = if bad.len() > 10 { format!("\n  ... and {} more", bad.len() - 10) } else { String::new() };
+        bail!(
+            "{} pack(s) exceed the {limit} bases one pack can hold:\n  {}{more}\nA single genome of that size cannot be stored; otherwise lower --max-pack-bases.",
+            bad.len(),
+            bad[..bad.len().min(10)].join("\n  ")
+        );
+    }
+    Ok(())
+}
+
 pub fn read_genomes_tsv(path: &Path) -> Result<Vec<InputGenome>> {
     let f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut out = Vec::new();
@@ -64,13 +109,14 @@ pub fn read_genomes_tsv(path: &Path) -> Result<Vec<InputGenome>> {
             est_bases: est,
         });
     }
-    // Estimate sizes from file sizes where not given (gz ~ 3.4x for bacterial FASTA).
+    // Sizes not given come from the file: its length (FASTA bytes, a little over the bases),
+    // or for .gz the uncompressed length the gzip trailer records.
     let est: Vec<(usize, u64)> = need_size
         .par_iter()
         .map(|&i| {
             let g = &out[i];
             let len = std::fs::metadata(&g.path).map(|m| m.len()).unwrap_or(0);
-            let e = if g.path.ends_with(".gz") { (len as f64 * 3.4) as u64 } else { len };
+            let e = if g.path.ends_with(".gz") { gzip_uncompressed_len(Path::new(&g.path), len) } else { len };
             (i, e)
         })
         .collect();
@@ -206,6 +252,37 @@ mod tests {
 
     fn g(acc: &str, tax: &str, bases: u64) -> InputGenome {
         InputGenome { accession: acc.into(), path: String::new(), taxonomy: tax.into(), est_bases: bases }
+    }
+
+    #[test]
+    fn pack_size_limit() {
+        let gs = vec![g("A1", "s__A", 3_000_000_000), g("A2", "s__A", 1_294_967_294), g("B1", "s__B", 5_000_000_000)];
+        assert!(check_pack_sizes(&gs, &[vec![0, 1]], &[]).is_ok(), "exactly the limit fits");
+        assert!(check_pack_sizes(&gs, &[vec![0, 1]], &[1]).is_err(), "a reference counts too");
+        let e = check_pack_sizes(&gs, &[vec![0], vec![2], vec![0, 1, 2]], &[]).unwrap_err().to_string();
+        assert!(e.contains("2 pack(s)") && e.contains("pack 1 (genome B1): about 5000000000 bases") && e.contains("pack 2 (3 genomes from A1)"), "{e}");
+    }
+
+    #[test]
+    fn gzip_length_from_trailer() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let data = b">c\n".iter().copied().chain(std::iter::repeat_n(b'A', 50_000)).collect::<Vec<u8>>();
+        let one = dir.path().join("one.fna.gz");
+        let mut e = flate2::write::GzEncoder::new(std::fs::File::create(&one).unwrap(), flate2::Compression::fast());
+        e.write_all(&data).unwrap();
+        e.finish().unwrap();
+        let len = std::fs::metadata(&one).unwrap().len();
+        assert_eq!(gzip_uncompressed_len(&one, len), data.len() as u64);
+        // a trailer that cannot be the whole file (here: an empty last member) is not believed
+        let two = dir.path().join("two.fna.gz");
+        let mut bytes = std::fs::read(&one).unwrap();
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(b"").unwrap();
+        bytes.extend(e.finish().unwrap());
+        std::fs::write(&two, &bytes).unwrap();
+        assert_eq!(gzip_uncompressed_len(&two, bytes.len() as u64), (bytes.len() as f64 * 3.4) as u64);
+        assert_eq!(gzip_uncompressed_len(&dir.path().join("missing.gz"), 1000), 3400);
     }
 
     #[test]

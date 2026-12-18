@@ -3,7 +3,7 @@ use clap::{Args, Parser, Subcommand};
 use gcompress::archive::{build_archive, Archive, BuildOptions};
 use gcompress::catalog::taxon_matches;
 use gcompress::pack::{CodecOptions, SeqCodec, STREAM_NAMES};
-use gcompress::plan::{check_inputs, plan_packs, read_accessions, read_genomes_tsv, read_order, PlanOptions};
+use gcompress::plan::{check_inputs, check_pack_sizes, plan_packs, read_accessions, read_genomes_tsv, read_order, PlanOptions};
 use gcompress::{tar, timestamp};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -71,7 +71,8 @@ struct AppendArgs {
     order: Option<PathBuf>,
     #[arg(long, default_value_t = 200_000_000)]
     min_pack_bases: u64,
-    #[arg(long, default_value_t = 2_000_000_000)]
+    /// Split packs larger than this many bases (at most 4,000,000,000)
+    #[arg(long, default_value_t = 2_000_000_000, value_parser = clap::value_parser!(u64).range(1..=MAX_PACK_BASES))]
     max_pack_bases: u64,
     #[arg(long, default_value_t = 0)]
     anchors: usize,
@@ -81,6 +82,10 @@ struct AppendArgs {
     /// Decode each new pack right after encoding it and check every genome against its input
     #[arg(long)]
     verify: bool,
+    /// Change nothing: list on stdout what would be added (with its new pack and reference
+    /// pack), removed and reclassified
+    #[arg(long)]
+    dry_run: bool,
     #[arg(short, long)]
     quiet: bool,
 }
@@ -177,8 +182,8 @@ struct BuildArgs {
     /// Pool species smaller than this many bases with taxonomic neighbours
     #[arg(long, default_value_t = 200_000_000)]
     min_pack_bases: u64,
-    /// Split packs larger than this many bases
-    #[arg(long, default_value_t = 2_000_000_000)]
+    /// Split packs larger than this many bases (at most 4,000,000,000)
+    #[arg(long, default_value_t = 2_000_000_000, value_parser = clap::value_parser!(u64).range(1..=MAX_PACK_BASES))]
     max_pack_bases: u64,
     /// Sequence codec: gseq (reference matching + context mixing) or zstd (fast, larger)
     #[arg(long, default_value = "gseq", value_parser = ["gseq", "zstd"])]
@@ -230,6 +235,10 @@ struct ExtractArgs {
     /// Write one <accession>.fna[.gz] per genome into this directory
     #[arg(short = 'O', long, conflicts_with = "stdout")]
     outdir: Option<PathBuf>,
+    /// With -O or --tar, file each genome under directories made from its accession, as on the
+    /// NCBI FTP site: GCF_000005845.2 goes to GCF/000/005/845/ (at most 1,000 assemblies each)
+    #[arg(long)]
+    nested: bool,
     /// Write all selected genomes, concatenated, to stdout (see --tar and --tag-headers for
     /// ways to keep the genomes apart)
     #[arg(short = 'c', long)]
@@ -287,6 +296,10 @@ struct InfoArgs {
 struct VerifyArgs {
     archive: PathBuf,
 }
+
+/// Upper limit of `--max-pack-bases`. A pack's sequence is one gseq stream of fewer than 2^32
+/// residues; this leaves 7% for genome sizes that are estimates.
+const MAX_PACK_BASES: u64 = 4_000_000_000;
 
 /// clap parser for a count with a lower bound.
 fn at_least<const MIN: usize>(s: &str) -> std::result::Result<usize, String> {
@@ -361,6 +374,9 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
     }
     check_inputs(&genomes)?;
     let seq_codec = if a.seq_codec == "zstd" { SeqCodec::Zstd } else { SeqCodec::Gseq };
+    if seq_codec == SeqCodec::Gseq {
+        check_pack_sizes(&genomes, &packs, &[])?;
+    }
     let codec = CodecOptions { seq_level: a.level, max_window_log: a.window_log, seq_codec, anchors: a.anchors, ..Default::default() };
     let seq_desc = match seq_codec {
         SeqCodec::Zstd => format!("zstd level={} window_log={} ldm={}", codec.seq_level, codec.max_window_log, codec.long_distance),
@@ -437,19 +453,35 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
     if a.outdir.is_none() && !to_stdout && !a.null {
         bail!("choose an output: -O <dir>, --stdout, --tar or --null");
     }
+    if a.nested && a.outdir.is_none() && !a.tar {
+        bail!("--nested arranges the files written by -O <dir> or --tar; it has no meaning for other outputs");
+    }
     if let Some(sep) = &a.tag_headers {
         if sep.chars().any(|c| c.is_whitespace() || c.is_control()) {
             bail!("--tag-headers: the separator must not contain whitespace (the accession would no longer be part of the sequence name)");
         }
-    }
-    if let Some(d) = &a.outdir {
-        std::fs::create_dir_all(d)?;
     }
     let ext = if a.gzip.is_some() { "fna.gz" } else { "fna" };
     if a.outdir.is_some() || a.tar {
         // accessions become file names: refuse any that would leave the output directory
         for &id in &ids {
             gcompress::catalog::check_accession(&ar.catalog.genomes[id as usize].accession)?;
+        }
+    }
+    // where each genome's file goes; with --nested, an accession that is not of the form
+    // GCF_000005845.2 stays at the top
+    let sub_of = |accession: &str| gcompress::catalog::nested_dir(accession).filter(|_| a.nested);
+    let dir_of = |accession: &str| match sub_of(accession) {
+        Some(sub) => a.outdir.as_ref().unwrap().join(sub),
+        None => a.outdir.clone().unwrap(),
+    };
+    if let Some(d) = &a.outdir {
+        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
+        if a.nested {
+            let dirs: std::collections::BTreeSet<PathBuf> = ids.iter().map(|&id| dir_of(&ar.catalog.genomes[id as usize].accession)).collect();
+            for sub in &dirs {
+                std::fs::create_dir_all(sub).with_context(|| format!("creating {}", sub.display()))?;
+            }
         }
     }
     // tar members carry the archive's creation time, so the same archive gives the same stream
@@ -506,12 +538,15 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
                     None => std::mem::take(data),
                 };
                 let head = match a.tar {
-                    true => Some(Box::new(tar::header(&format!("{}.{ext}", g.accession), body.len() as u64, mtime)?)),
+                    true => {
+                        let dir = sub_of(&g.accession).map_or_else(String::new, |sub| sub + "/");
+                        Some(Box::new(tar::header(&format!("{dir}{}.{ext}", g.accession), body.len() as u64, mtime)?))
+                    }
                     false => None,
                 };
                 return tx.send((head, body)).map_err(|_| anyhow::anyhow!("stdout closed"));
             }
-            let path = a.outdir.as_ref().unwrap().join(format!("{}.{ext}", g.accession));
+            let path = dir_of(&g.accession).join(format!("{}.{ext}", g.accession));
             match a.gzip {
                 Some(level) => {
                     let f = std::fs::File::create(path)?;
@@ -1118,7 +1153,7 @@ fn cmd_repair(a: RepairArgs) -> Result<()> {
 }
 
 fn cmd_append(a: AppendArgs) -> Result<()> {
-    use gcompress::archive::{append_archive, AppendOptions, Archive};
+    use gcompress::archive::{append_archive, preview_append, AppendOptions, Archive};
     use std::collections::{HashMap, HashSet};
     let t0 = Instant::now();
     let all = read_genomes_tsv(&a.genomes)?;
@@ -1135,17 +1170,27 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     let removed: HashSet<&str> = remove.iter().map(|r| gcompress::catalog::normalize_accession(r)).collect();
     let (fresh, skipped) = ar.new_genomes(all);
     let fresh: Vec<_> = fresh.into_iter().filter(|g| !removed.contains(gcompress::catalog::normalize_accession(&g.accession))).collect();
-    drop(ar);
     let order = a.order.as_ref().map(|p| read_order(p)).transpose()?;
     let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases };
-    let (packs, refs) = if a.no_reference || a.anchors > 0 {
+    let (packs, mut refs) = if a.no_reference || a.anchors > 0 {
         let p = plan_packs(&fresh, order.as_ref(), &popts);
         let n = p.len();
         (p, vec![None; n])
     } else {
-        let ar = Archive::open(&a.archive)?;
         gcompress::archive::plan_append(&ar.catalog, &retaxonomy, &fresh, order.as_ref(), &popts)
     };
+    // A new pack and its reference share one 32-bit position space. Where the two do not fit
+    // (the reference's FASTA size bounds its symbols), the pack goes without a reference.
+    let mut too_big = 0;
+    for (p, r) in packs.iter().zip(refs.iter_mut()) {
+        let bases: u64 = p.iter().map(|&g| fresh[g].est_bases).sum();
+        if r.is_some_and(|r| bases.saturating_add(ar.catalog.packs[r as usize].raw_bytes) > gcompress::gseq::MAX_RESIDUES) {
+            *r = None;
+            too_big += 1;
+        }
+    }
+    let first_new_pack = ar.catalog.packs.len();
+    drop(ar);
     let est: u64 = fresh.iter().map(|g| g.est_bases).sum();
     eprintln!(
         "[append] {} new genomes (~{:.2} Gbp) in {} packs ({} with a reference pack); {} already present; {} to remove",
@@ -1156,15 +1201,52 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         skipped,
         remove.len()
     );
+    if too_big > 0 {
+        eprintln!("[append] {too_big} pack(s) are too large to share a position space with their reference pack and are stored without one");
+    }
     let codec = CodecOptions { anchors: a.anchors, ..Default::default() };
     let params = format!("min_pack_bases={} max_pack_bases={} seq_codec=gseq anchors={} {:?}", a.min_pack_bases, a.max_pack_bases, a.anchors, codec.gseq);
     check_inputs(&fresh)?;
-    let s = append_archive(&a.archive, &fresh, &packs, &refs, &BuildOptions { codec, params, verbose: !a.quiet, verify: a.verify }, &AppendOptions { remove, retaxonomy })?;
-    if !s.not_found.is_empty() {
-        let shown: Vec<&str> = s.not_found.iter().take(10).map(|a| a.as_str()).collect();
-        let more = if s.not_found.len() > shown.len() { ", ..." } else { "" };
-        eprintln!("warning: {} accession(s) to remove are not in the archive: {}{more}", s.not_found.len(), shown.join(", "));
+    check_pack_sizes(&fresh, &packs, &[])?;
+    let aopts = AppendOptions { remove, retaxonomy };
+    let warn_not_found = |s: &gcompress::archive::AppendSummary| {
+        if !s.not_found.is_empty() {
+            let shown: Vec<&str> = s.not_found.iter().take(10).map(|a| a.as_str()).collect();
+            let more = if s.not_found.len() > shown.len() { ", ..." } else { "" };
+            eprintln!("warning: {} accession(s) to remove are not in the archive: {}{more}", s.not_found.len(), shown.join(", "));
+        }
+    };
+    if a.dry_run {
+        let s = preview_append(&a.archive, &fresh, &packs, &refs, &aopts)?;
+        warn_not_found(&s);
+        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+        writeln!(out, "action\taccession\ttaxonomy\tnew_taxonomy_or_pack\treference_pack")?;
+        for (i, (p, r)) in packs.iter().zip(&refs).enumerate() {
+            let r = r.map_or_else(|| "-".to_string(), |r| r.to_string());
+            for &g in p {
+                writeln!(out, "add\t{}\t{}\t{}\t{r}", fresh[g].accession, fresh[g].taxonomy, first_new_pack + i)?;
+            }
+        }
+        for (acc, taxonomy) in &s.removed_genomes {
+            writeln!(out, "remove\t{acc}\t{taxonomy}\t-\t-")?;
+        }
+        for (acc, old, new) in &s.reclassified {
+            writeln!(out, "reclassify\t{acc}\t{old}\t{new}\t-")?;
+        }
+        out.flush()?;
+        eprintln!(
+            "[append] dry run: would add {} genomes in {} packs ({} with a reference pack), remove {} and reclassify {}; {} was not changed",
+            s.build.n_genomes,
+            s.build.n_packs,
+            s.with_reference,
+            s.removed,
+            s.retaxonomized,
+            a.archive.display()
+        );
+        return Ok(());
     }
+    let s = append_archive(&a.archive, &fresh, &packs, &refs, &BuildOptions { codec, params, verbose: !a.quiet, verify: a.verify }, &aopts)?;
+    warn_not_found(&s);
     if s.unchanged {
         eprintln!("[append] nothing to add, remove or reclassify: {} is unchanged", a.archive.display());
         return Ok(());

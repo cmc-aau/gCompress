@@ -28,15 +28,15 @@ reviewed.
 
 | Section | Addressed | Open |
 |---|---|---|
-| 2. Bugs (19) | 16: B1–B11, B14–B17, B19. All four data-loss cases are among them. | 3: B12, B13, B18 |
+| 2. Bugs (19) | 18: B1–B11, B13–B19. All four data-loss cases are among them. | 1: B12 |
 | 3. Compression | none | all of it |
 | 4. Queries (7) | 3: Q1, Q2, Q3 | 4: Q4, Q5, Q6, Q7 |
 | 5. Streaming (5) | S3; S2 in part | S4, S5 (S1 is advice on usage, not a change) |
-| 6. Features (24) | 11: `info`, readable timestamp, framing for `--stdout` (`--tar` and `--tag-headers`), `--gzip` with `--stdout`, non-zero exit for an empty taxon, `#` comments in `--list`, `build --verify`, safe overwrite (`.tmp` and rename), `--force`, input pre-flight, `repair` | 13, listed in section 6 |
+| 6. Features (24) | 13: `info`, readable timestamp, framing for `--stdout` (`--tar` and `--tag-headers`), nested output directories, `--gzip` with `--stdout`, non-zero exit for an empty taxon, `#` comments in `--list`, `append --dry-run`, `build --verify`, safe overwrite (`.tmp` and rename), `--force`, input pre-flight, `repair` | 11, listed in section 6 |
 
 How far the addressed items were taken:
 
-- **Bug fixes, Q1–Q3 and S3** are finished: 5 regression tests added, 41 tests pass, clippy is
+- **Bug fixes, Q1–Q3 and S3** are finished: 5 regression tests added, 48 tests pass, clippy is
   clean, and the full R232 archive verified with the fixed binary (901,341 genomes). Before
   and after timings are in [DESIGN.md](DESIGN.md) §14 and the README is up to date.
 - **`info`, `--tar`, `--tag-headers` and the timestamp** were added later the same day. They
@@ -45,6 +45,9 @@ How far the addressed items were taken:
   0.44 s; all 14,392 Campylobacterales genomes through `--tar | tar -t`). `tests/cli.rs` runs
   them through the binary, and they are described in the README and in
   [DESIGN.md](DESIGN.md) §15.
+- **B13, B18, the B19 fuzz rerun, `--nested` and `append --dry-run`** followed. The hardened
+  readers were checked on the full R232 archive and on archives with reference packs, anchors
+  and the zstd codec; details and the fuzz runs are in [DESIGN.md](DESIGN.md) §16.
 
 ## 1. Summary
 
@@ -96,7 +99,7 @@ Suggested fixes, all of which are now in:
 | B10 | `--gzip` is silently ignored with `--stdout`. | agent | **fixed**. `--stdout --gzip` writes one gzip member per genome; the decompressed stream equals the plain one. |
 | B11 | `--remove` of an unknown accession is silent. A no-op `append` still writes a new catalogue, which is 31 MB of dead space each time on R232. | agent | **fixed**. `append` warns with the accessions to remove that are not in the archive (first ten named) and still exits 0, since a withdrawn genome that was never added is not an error. An append that adds, removes and reclassifies nothing writes nothing: a copy of the 12,233-genome archive stayed byte-identical. Same test. `info` reports the space held by earlier catalogues. |
 | B12 | A genome removed with `--prune` and later re-added is compressed again although its bytes are still in the old pack. | agent | open |
-| B13 | Pack limits surface late: a pack of 2^32 residues or more fails only when it is encoded. Sizes are a 3.4x guess for `.gz` inputs when the TSV has no size column. | reading | open |
+| B13 | Pack limits surface late: a pack of 2^32 residues or more fails only when it is encoded. Sizes are a 3.4x guess for `.gz` inputs when the TSV has no size column. | reading | **fixed**. `--max-pack-bases` is capped at 4,000,000,000. `build` and `append` check every planned pack against the limit (4,294,967,294 residues, reference pack included) before reading any input, and `append` drops a reference that would not fit. A `.gz` input without a size column is sized from its gzip trailer. A size that is still wrong (several gzip members and no size column) can fail late as before. Tests `pack_size_limit`, `gzip_length_from_trailer`, `nested_dirs_dry_run_and_size_limits`. |
 
 ### 2.3 Panics and aborts instead of errors
 
@@ -106,8 +109,8 @@ Suggested fixes, all of which are now in:
 | B15 | `extract --gzip 12` | assertion panic, leaves a 0-byte `.fna.gz` | confirmed | **fixed**: range 1–9 is checked when arguments are parsed. |
 | B16 | `order --sketch 0`, `-k 0`, `-k 32` | `unwrap` on `None` or assertion | confirmed (`--sketch 0`) | **fixed**: `-k` 1–31 and `--sketch` at least 1 are checked when arguments are parsed. |
 | B17 | `order --leaf-max 0` | infinite recursion, stack overflow | confirmed | **fixed**: `--leaf-max` must be at least 2. |
-| B18 | Crafted length fields: `pos + n` wraps in the varint reader, `off + comp_len` wraps in the pack reader, unchecked `with_capacity` in the catalogue and pack directory | slice or capacity panic. Needs a file whose checksums still match, so a hostile archive or library use. | agent | open |
-| B19 | Partial decode lacks the residue-count check that full decode has; 10 of 80,000 mutated packs panicked in the single-genome path | panic | agent | **fixed**: the same check and a bounds-checked slice are in the partial path. The mutation fuzz has not been rerun. |
+| B18 | Crafted length fields: `pos + n` wraps in the varint reader, `off + comp_len` wraps in the pack reader, unchecked `with_capacity` in the catalogue and pack directory | slice or capacity panic. Needs a file whose checksums still match, so a hostile archive or library use. | agent | **fixed**. All four are closed, and the same treatment was applied to the rest of the readers: zstd buffers are sized from the frame, the gseq header, run lists and match lengths are checked, and `open` requires every pack to lie inside the file. Before the fix the 20 hand-made cases in `tests/hostile.rs` aborted the process on a 2^60-byte allocation; now each returns an error. [DESIGN.md](DESIGN.md) §16.1. |
+| B19 | Partial decode lacks the residue-count check that full decode has; 10 of 80,000 mutated packs panicked in the single-genome path | panic | agent | **fixed**, and the fuzz is rerun. The same check and a bounds-checked slice are in the partial path. The mutation fuzz is now `tests/hostile.rs`. In a debug build it first found 13 arithmetic-overflow panics in the gseq and pack readers (none in the single-genome index path the review reported); after B18 it finds none in 600,000 mutated packs (each through full decode, single-genome decode and symbol extraction) and 500,000 mutated catalogues, over two debug runs and one release run with different seeds. [DESIGN.md](DESIGN.md) §16.1. |
 
 Fix for the group: checksum the footer, use checked arithmetic and bounded allocation in the
 readers, and validate CLI ranges with clap. *(The ranges are validated. The footer is
@@ -255,7 +258,7 @@ cost nothing in compression or decode speed.
 | Feature | Now |
 |---|---|
 | Framing for `--stdout`. Genomes are concatenated with nothing to say where one ends, so a consumer cannot assign contigs to genomes. Options: `--tar`, or prefixing each header with the accession. | **done**, both ways. `extract --tar` writes one `<accession>.fna[.gz]` member per genome; `--tag-headers[=SEP]` turns `>contig` into `>ACCESSION|contig` for any output. If a genome fails part-way, the tar stream is ended so that the reading `tar` fails too. |
-| Nested output directories (`GCF/000/005/845/`). `--all` puts 901,341 files in one directory. | open |
+| Nested output directories (`GCF/000/005/845/`). `--all` puts 901,341 files in one directory. | **done**: `extract -O dir --nested` writes `GCF/000/005/845/GCF_000005845.2.fna`. Accessions of another form stay at the top. |
 | `--gzip` with `--stdout`. | **done** (B10) |
 | A non-zero exit when a taxon matches nothing. | **done** (B8) |
 | `#` comments in `--list`. | **done** (B9) |
@@ -270,7 +273,7 @@ cost nothing in compression or decode speed.
 | Temp-and-rename output for `build`. | **done** (B3) |
 | `--force` to overwrite. | **done** (B3). Scripts that rebuild onto a fixed path now need it: `scripts/r2_throughput.sh` and `bench/m5/run_r232.sh` have not been updated. |
 | A pre-flight check that every input exists. | **done** (B7) |
-| `append --dry-run` to report what would be added, removed and reclassified. | open |
+| `append --dry-run` to report what would be added, removed and reclassified. | **done**: lists every `add` (with its new pack and reference pack), `remove` and `reclassify` on stdout and writes nothing. On the 12,233 to 14,392 genome update it lists 2,159 additions. |
 | `repair` for an interrupted append (or the backward footer scan in B2). | **done**, both |
 | `compact` to drop dead packs and old catalogues. | open |
 | `verify --quick`: pack and catalogue checksums only, with no decode. | open |
@@ -290,19 +293,18 @@ cost nothing in compression or decode speed.
 |---|---|
 | 1. B1, B2, B3 with `build --verify`: the only paths to a lost or unusable archive. | **done** |
 | 2. Q1, Q2 with the writer thread from S3, and Q3: small, measured, no format change. | **done** |
-| 3. `info`, `--stdout` framing, nested output directories, B5 and B8–B10. | **partly**: nested output directories are left |
-| 4. Footer checksum and hardened readers (B14–B19). | **partly**: B18 is left |
+| 3. `info`, `--stdout` framing, nested output directories, B5 and B8–B10. | **done** |
+| 4. Footer checksum and hardened readers (B14–B19). | **done**. The footer still has no checksum of its own; it is validated against the catalogue instead (B14). |
 | 5. Header transform and the catalogue index, together, as one format revision. | open |
 | 6. Research: several alignment experts and a more sensitive seed index, measured on the pooled packs with fewer than two genomes per species. | open |
 
 What is left, smallest first:
 
-1. Nested output directories, temp-and-rename for `extract`, `append --dry-run`.
-2. B18 (checked arithmetic in the readers) and a rerun of the mutation fuzz from B19.
-3. Q4 and Q7, then `list --contigs` and range extraction.
-4. The format revision in step 5 (header transform, Q5), which could also carry S5.
-5. B12, B13, Q6 and the rest of section 6.
-6. The compression research in step 6, and S4.
+1. Temp-and-rename for `extract`.
+2. Q4 and Q7, then `list --contigs` and range extraction.
+3. The format revision in step 5 (header transform, Q5), which could also carry S5.
+4. B12, Q6 and the rest of section 6.
+5. The compression research in step 6, and S4.
 
 ## 8. Reproducing
 
@@ -311,5 +313,6 @@ What is left, smallest first:
   a patched copy of the crate in the session scratch directory. The patches are a few lines
   each and are described above; the scratch directory is not durable.
 - Bug reproductions: the commands in section 2 on any small genome table.
-- Fixes: regression tests in `gcompress/tests/roundtrip.rs`; before and after timings in
+- Fixes: regression tests in `gcompress/tests/` (`roundtrip.rs`, `cli.rs` for the command line,
+  `hostile.rs` for bad input and the mutation fuzz); before and after timings in
   [DESIGN.md](DESIGN.md) §14; full-archive verify logs in `bench/review/`.

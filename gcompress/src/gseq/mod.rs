@@ -127,20 +127,13 @@ fn join_in_place(buf: &mut [u8], n_sym: usize, exc: &[u8]) -> Result<()> {
     let n_res = buf.len();
     let mut r = Reader::new(exc);
     // exception runs as (residue start, length, byte)
-    let n_exc = r.uvar()? as usize;
-    let mut runs: Vec<(usize, usize, u8)> = Vec::with_capacity(n_exc.min(1 << 20));
+    let n_exc = r.count(3)?;
+    let mut runs: Vec<(usize, usize, u8)> = Vec::with_capacity(n_exc);
     let mut rpos = 0usize;
     let mut in_exc = 0usize;
     for _ in 0..n_exc {
-        let gap = r.uvar()? as usize;
-        let len = r.uvar()? as usize + 1;
-        let b = r.u8()?;
-        rpos = rpos.checked_add(gap).ok_or_else(|| anyhow::anyhow!("bad exception list"))?;
-        if rpos + len > n_res {
-            bail!("exception list exceeds residue stream");
-        }
-        runs.push((rpos, len, b));
-        rpos += len;
+        let (start, len) = next_run(&mut r, &mut rpos, n_res, "exception run")?;
+        runs.push((start, len, r.u8()?));
         in_exc += len;
     }
     if n_sym + in_exc != n_res {
@@ -159,20 +152,30 @@ fn join_in_place(buf: &mut [u8], n_sym: usize, exc: &[u8]) -> Result<()> {
     }
     debug_assert_eq!(src, dst);
     to_ascii(&mut buf[..dst]);
-    let n_case = r.uvar()?;
+    let n_case = r.count(2)?;
     let mut pos = 0usize;
     for _ in 0..n_case {
-        pos += r.uvar()? as usize;
-        let len = r.uvar()? as usize + 1;
-        if pos + len > n_res {
-            bail!("case run out of range");
-        }
-        for x in &mut buf[pos..pos + len] {
+        let (start, len) = next_run(&mut r, &mut pos, n_res, "case run")?;
+        for x in &mut buf[start..start + len] {
             *x |= 0x20;
         }
-        pos += len;
     }
     Ok(())
+}
+
+/// The next run of a delta-coded run list (gap from the end of the previous run, length - 1):
+/// `(start, len)` with `*pos <= start` and `start + len <= limit`. Advances `*pos` to its end.
+fn next_run(r: &mut Reader, pos: &mut usize, limit: usize, what: &str) -> Result<(usize, usize)> {
+    let (gap, len_minus_1) = (r.uvar()?, r.uvar()?);
+    let start = (*pos as u64).checked_add(gap);
+    let end = start.and_then(|s| s.checked_add(len_minus_1)).and_then(|e| e.checked_add(1));
+    match (start, end) {
+        (Some(start), Some(end)) if end <= limit as u64 => {
+            *pos = end as usize;
+            Ok((start as usize, (end - start) as usize))
+        }
+        _ => bail!("corrupt gseq stream: {what} out of range"),
+    }
 }
 
 /// Models shared by encoder and decoder; the order of coding calls defines the format.
@@ -286,7 +289,8 @@ fn code_match<C: BitIo>(c: &mut C, m: &mut Models, cache: &RepCache, pos: u64, p
                 let ed = if let Kind::Near(d) = ek { d } else { 1 };
                 set_cat(c, 4);
                 let neg = m.near_sign.code(c, (ed < 0) as u32);
-                let mag = m.near.code(c, ed.unsigned_abs().wrapping_sub(1)) + 1;
+                // a decoded number can be anything up to 2^64 - 1 in a corrupt stream
+                let mag = m.near.code(c, ed.unsigned_abs().wrapping_sub(1)).checked_add(1).filter(|&x| x <= u32::MAX as u64).context("corrupt gseq stream: bad diagonal shift")?;
                 Kind::Near(if neg == 1 { -(mag as i64) } else { mag as i64 })
             } else {
                 Kind::Far
@@ -301,7 +305,7 @@ fn code_match<C: BitIo>(c: &mut C, m: &mut Models, cache: &RepCache, pos: u64, p
             set_cat(c, 3);
             let dg = cache.diag[j as usize];
             let r = cache.ref_at(j as usize, pos).ok_or_else(|| anyhow::anyhow!("corrupt gseq stream: rep before start"))?;
-            let len = if jump { 0 } else { m.len_rep[(j > 0) as usize].code(c, em.len.wrapping_sub(mins.rep)) + mins.rep };
+            let len = if jump { 0 } else { match_len(m.len_rep[(j > 0) as usize].code(c, em.len.wrapping_sub(mins.rep)), mins.rep)? };
             Match { rc: dg.rc, ref_start: r, len }
         }
         Kind::Near(delta) => {
@@ -309,23 +313,30 @@ fn code_match<C: BitIo>(c: &mut C, m: &mut Models, cache: &RepCache, pos: u64, p
             let dg = cache.diag[0];
             let nd = Diag { rc: dg.rc, d: dg.d + delta };
             let r = nd.ref_in(pos, &cache.scope).ok_or_else(|| anyhow::anyhow!("corrupt gseq stream: near before start"))?;
-            let len = if jump { 0 } else { m.len_near.code(c, em.len.wrapping_sub(mins.near)) + mins.near };
+            let len = if jump { 0 } else { match_len(m.len_near.code(c, em.len.wrapping_sub(mins.near)), mins.near)? };
             Match { rc: dg.rc, ref_start: r, len }
         }
         Kind::Far => {
             set_cat(c, 5);
             let rc = m.rc[0].code(c, em.rc as u32) == 1;
-            let d = m.dist.code(c, pos.wrapping_sub(em.ref_start).wrapping_sub(1)) + 1;
-            if d > pos {
-                bail!("corrupt gseq stream: distance beyond start");
-            }
+            let d = m.dist.code(c, pos.wrapping_sub(em.ref_start).wrapping_sub(1)).checked_add(1).filter(|&d| d <= pos).context("corrupt gseq stream: distance beyond start")?;
             set_cat(c, 6);
-            let len = if jump { 0 } else { m.len_far.code(c, em.len.wrapping_sub(mins.far)) + mins.far };
+            let len = if jump { 0 } else { match_len(m.len_far.code(c, em.len.wrapping_sub(mins.far)), mins.far)? };
             Match { rc, ref_start: pos - d, len }
         }
     };
     debug_assert!(enc.is_none() || (out == em && kind == ek), "enc {em:?} {ek:?} -> {out:?} {kind:?}");
     Ok((out, kind))
+}
+
+/// The most residues one stream can hold, and the most symbols of a stream and its reference
+/// together: positions are 32-bit. A pack's sequence is one stream.
+pub const MAX_RESIDUES: u64 = u32::MAX as u64 - 1;
+
+/// A match length from its coded value and the minimum for its kind.
+#[inline]
+fn match_len(coded: u64, min: u64) -> Result<u64> {
+    coded.checked_add(min).filter(|&l| l <= u32::MAX as u64).context("corrupt gseq stream: bad match length")
 }
 
 fn encode_symbols(s: &[u8], tokens: &[Token], p: &MatchParams, blocks: &Blocks) -> (Vec<Vec<u8>>, [f64; 8]) {
@@ -427,7 +438,7 @@ fn decode_symbols(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize, 
             lctx = 2;
             continue;
         }
-        if pos + len > n {
+        if len > n - pos {
             bail!("corrupt gseq stream: bad match length");
         }
         let r = mt.ref_start as usize;
@@ -482,34 +493,22 @@ fn sym_of(runs: &[(usize, usize)], cum: &[usize], r: usize) -> usize {
 #[allow(clippy::type_complexity)]
 fn parse_exc(exc: &[u8], n_res: usize) -> Result<(Vec<(usize, usize, u8)>, Vec<usize>, Vec<(usize, usize)>)> {
     let mut r = Reader::new(exc);
-    let n_exc = r.uvar()? as usize;
-    let mut runs = Vec::with_capacity(n_exc.min(1 << 20));
-    let mut cum = Vec::with_capacity(n_exc.min(1 << 20) + 1);
+    let n_exc = r.count(3)?;
+    let mut runs = Vec::with_capacity(n_exc);
+    let mut cum = Vec::with_capacity(n_exc + 1);
     cum.push(0usize);
     let mut rpos = 0usize;
     for _ in 0..n_exc {
-        let gap = r.uvar()? as usize;
-        let len = r.uvar()? as usize + 1;
-        let b = r.u8()?;
-        rpos = rpos.checked_add(gap).ok_or_else(|| anyhow::anyhow!("bad exception list"))?;
-        if rpos + len > n_res {
-            bail!("exception list exceeds residue stream");
-        }
-        runs.push((rpos, len, b));
+        let (start, len) = next_run(&mut r, &mut rpos, n_res, "exception run")?;
+        runs.push((start, len, r.u8()?));
+        // runs do not overlap and end by n_res, so this sum cannot overflow
         cum.push(cum.last().unwrap() + len);
-        rpos += len;
     }
-    let n_case = r.uvar()? as usize;
-    let mut case = Vec::with_capacity(n_case.min(1 << 20));
+    let n_case = r.count(2)?;
+    let mut case = Vec::with_capacity(n_case);
     let mut pos = 0usize;
     for _ in 0..n_case {
-        pos += r.uvar()? as usize;
-        let len = r.uvar()? as usize + 1;
-        if pos + len > n_res {
-            bail!("case run out of range");
-        }
-        case.push((pos, len));
-        pos += len;
+        case.push(next_run(&mut r, &mut pos, n_res, "case run")?);
     }
     Ok((runs, cum, case))
 }
@@ -536,7 +535,7 @@ pub fn symbols_of(mut residues: Vec<u8>) -> Vec<u8> {
 pub fn encode_owned_ref(mut buf: Vec<u8>, p: &MatchParams, genome_res: &[u64], anchors: usize, reference: Vec<u8>) -> Result<(Vec<u8>, EncodeStats)> {
     p.lit.validate()?;
     let n_res = buf.len();
-    if n_res >= u32::MAX as usize {
+    if n_res as u64 > MAX_RESIDUES {
         bail!("gseq: stream too large ({} residues)", n_res);
     }
     if !genome_res.is_empty() && genome_res.iter().sum::<u64>() != n_res as u64 {
@@ -544,7 +543,7 @@ pub fn encode_owned_ref(mut buf: Vec<u8>, p: &MatchParams, genome_res: &[u64], a
     }
     let exc = split_in_place(&mut buf);
     let prefix = reference.len();
-    if prefix + buf.len() >= u32::MAX as usize {
+    if (prefix + buf.len()) as u64 > MAX_RESIDUES {
         bail!("gseq: stream plus reference too large");
     }
     let ref_hash = if prefix > 0 { xxhash_rust::xxh3::xxh3_64(&reference) } else { 0 };
@@ -646,19 +645,20 @@ impl<'a> GseqStream<'a> {
         } else {
             bail!("bad gseq magic");
         };
-        let n_res = r.uvar()? as usize;
-        if n_res != n_residues_expected {
+        // the encoder refuses streams of 2^32 - 1 residues or more
+        let n_res = r.u32()? as usize;
+        if n_res != n_residues_expected || n_res as u64 > MAX_RESIDUES {
             bail!("gseq residue count mismatch");
         }
-        let n_sym = r.uvar()? as usize;
+        let n_sym = r.u32()? as usize;
         if n_sym > n_res {
             bail!("gseq symbol count exceeds residues");
         }
-        let (prefix, ref_hash) = if has_ref { (r.uvar()? as usize, r.u64le()?) } else { (0, 0) };
-        if prefix as u64 + n_sym as u64 >= u32::MAX as u64 {
+        let (prefix, ref_hash) = if has_ref { (r.u32()? as usize, r.u64le()?) } else { (0, 0) };
+        if prefix as u64 + n_sym as u64 > MAX_RESIDUES {
             bail!("gseq reference too large");
         }
-        let mins = Mins { far: r.uvar()?, rep: r.uvar()?, near: r.uvar()? };
+        let mins = Mins { far: r.u32()? as u64, rep: r.u32()? as u64, near: r.u32()? as u64 };
         let lp = LitParams { lo: r.u8()? as u32, hi: r.u8()? as u32, hi_bits: r.u8()? as u32 };
         lp.validate()?;
         let anchor_end = r.uvar()? as usize;
@@ -673,19 +673,19 @@ impl<'a> GseqStream<'a> {
         let mut sp = prefix;
         for _ in 0..nb {
             starts.push(sp);
-            sp += r.uvar()? as usize;
-            lens.push(r.uvar()? as usize);
+            // symbols of the block, then its coded bytes; both are bounded by what was read above
+            sp = sp.checked_add(r.u32()? as usize).filter(|&e| e <= prefix + n_sym).context("bad gseq block table")?;
+            lens.push(r.count(1)?);
         }
         if sp != prefix + n_sym || anchor_end > n_sym || (anchor_end > 0 && (prefix > 0 || starts.get(1) != Some(&anchor_end))) {
             bail!("bad gseq block table");
         }
-        let exc_len = r.uvar()? as usize;
-        let exc_z = r.fixed(exc_len)?;
-        let exc = zstd::bulk::decompress(exc_z, 24 * n_res + 1024)?;
+        let exc_z = r.bytes()?;
+        let exc = crate::pack::unzstd(exc_z, 24 * n_res as u64 + 1024).context("gseq exception list")?;
         let mut off = r.pos();
         let mut spans = Vec::with_capacity(nb);
         for l in lens {
-            if off + l > data.len() {
+            if l > data.len() - off {
                 bail!("truncated gseq stream");
             }
             spans.push((off, l));

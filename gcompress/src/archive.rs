@@ -301,6 +301,62 @@ pub struct AppendSummary {
     pub not_found: Vec<String>,
     /// Nothing was added, removed or reclassified, so nothing was written.
     pub unchanged: bool,
+    /// Only from [`preview_append`]: removed genomes as (accession, taxonomy).
+    pub removed_genomes: Vec<(String, String)>,
+    /// Only from [`preview_append`]: reclassified genomes as (accession, old, new taxonomy).
+    pub reclassified: Vec<(String, String, String)>,
+}
+
+/// Apply the removals and the reclassification of `aopts` to `cat` and count them in `sum`
+/// (with `detail`, also list the genomes). Returns the id of every taxonomy string in `cat`.
+fn edit_catalog(cat: &mut Catalog, aopts: &AppendOptions, sum: &mut AppendSummary, detail: bool) -> HashMap<String, u32> {
+    let remove: std::collections::HashSet<&str> = aopts.remove.iter().map(|a| crate::catalog::normalize_accession(a)).collect();
+    let before = cat.genomes.len();
+    {
+        let idx = cat.accession_index();
+        sum.not_found = remove.iter().filter(|a| !idx.contains_key(**a)).map(|a| a.to_string()).collect();
+        sum.not_found.sort();
+    }
+    if detail {
+        sum.removed_genomes = cat.genomes.iter().filter(|g| remove.contains(g.accession.as_str())).map(|g| (g.accession.clone(), cat.taxa[g.taxon as usize].clone())).collect();
+    }
+    cat.genomes.retain(|g| !remove.contains(g.accession.as_str()));
+    sum.removed = before - cat.genomes.len();
+    let mut taxon_id: HashMap<String, u32> = cat.taxa.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
+    for g in cat.genomes.iter_mut() {
+        if let Some(t) = aopts.retaxonomy.get(&g.accession) {
+            let id = intern_taxon(&mut cat.taxa, &mut taxon_id, t);
+            if id != g.taxon {
+                if detail {
+                    sum.reclassified.push((g.accession.clone(), cat.taxa[g.taxon as usize].clone(), t.clone()));
+                }
+                g.taxon = id;
+                sum.retaxonomized += 1;
+            }
+        }
+    }
+    taxon_id
+}
+
+/// What [`append_archive`] would do with the same arguments, without locking or writing
+/// anything: its summary, plus the genomes that would be removed and reclassified.
+pub fn preview_append(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>], refs: &[Option<u32>], aopts: &AppendOptions) -> Result<AppendSummary> {
+    if refs.len() != packs.len() {
+        bail!("append: one reference entry per pack expected");
+    }
+    let ar = Archive::open(path)?;
+    if let Some(g) = { let idx = ar.catalog.accession_index(); genomes.iter().find(|g| idx.contains_key(g.accession.as_str())) } {
+        bail!("append: {} is already in the archive", g.accession);
+    }
+    let mut cat = ar.catalog.clone();
+    let mut sum = AppendSummary { old_bytes: ar.file_len, ..Default::default() };
+    edit_catalog(&mut cat, aopts, &mut sum, true);
+    sum.unchanged = genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0;
+    sum.build.n_genomes = genomes.len();
+    sum.build.n_packs = packs.len();
+    sum.build.archive_bytes = ar.file_len;
+    sum.with_reference = refs.iter().flatten().count();
+    Ok(sum)
 }
 
 /// Plan the packs of genomes being appended and the reference pack of each.
@@ -483,25 +539,7 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
     let mut sum = AppendSummary { old_bytes: old_len, ..Default::default() };
 
     // catalogue edits: removals and reclassification
-    let remove: std::collections::HashSet<&str> = aopts.remove.iter().map(|a| crate::catalog::normalize_accession(a)).collect();
-    let before = cat.genomes.len();
-    {
-        let idx = cat.accession_index();
-        sum.not_found = remove.iter().filter(|a| !idx.contains_key(**a)).map(|a| a.to_string()).collect();
-        sum.not_found.sort();
-    }
-    cat.genomes.retain(|g| !remove.contains(g.accession.as_str()));
-    sum.removed = before - cat.genomes.len();
-    let mut taxon_id: HashMap<String, u32> = cat.taxa.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
-    for g in cat.genomes.iter_mut() {
-        if let Some(t) = aopts.retaxonomy.get(&g.accession) {
-            let id = intern_taxon(&mut cat.taxa, &mut taxon_id, t);
-            if id != g.taxon {
-                g.taxon = id;
-                sum.retaxonomized += 1;
-            }
-        }
-    }
+    let mut taxon_id = edit_catalog(&mut cat, aopts, &mut sum, false);
     if genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0 {
         // a new catalogue would only add dead space (31 MB each time on GTDB R232)
         sum.unchanged = true;
@@ -696,6 +734,12 @@ impl Archive {
         };
         let raw = zstd::stream::decode_all(&cat[..])?;
         let catalog = Catalog::deserialize(&raw)?;
+        // every pack lies between the superblock and the catalogue, so a pack's length is safe
+        // to allocate and read
+        let packs_end = foot - cat.len() as u64;
+        if let Some(i) = catalog.packs.iter().position(|p| p.offset < SUPERBLOCK_LEN || p.offset.checked_add(p.len).is_none_or(|end| end > packs_end)) {
+            bail!("catalogue places pack {i} outside the archive");
+        }
         let file_len = foot + FOOTER_LEN;
         let format_version = u32::from_le_bytes(sb[8..12].try_into().unwrap());
         Ok(Archive { file, catalog, file_len, trailing_bytes: real_len - file_len, catalog_bytes: cat.len() as u64, format_version })
