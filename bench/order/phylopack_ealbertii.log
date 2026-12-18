@@ -1,0 +1,20 @@
+[INFO] Temp directory at: /tmp/tmpe2h08i2f
+[INFO] Splitting genomes
+Warning: requested 59 genomes but minimum 5000 genomes allowed.
+Warning: requested 5000 genomes but only 298 available. Taking all.
+[INFO] Splitted into 297 and 1 lists
+[INFO] Splitting elapsed time: 0.0003s
+[INFO] Running attotree on /tmp/tmpe2h08i2f/references.txt...
+[INFO] Tree inference elapsed time: 5.6661s
+[INFO] Sketching genomes from: /tmp/tmpe2h08i2f/remains.txt
+[INFO] Running mash sketch with:
+mash sketch -l /tmp/tmpe2h08i2f/remains.txt -o /tmp/tmpe2h08i2f/remains -k 21 -s 1000 -p 10
+[INFO] Sketching genomes from: /tmp/tmpe2h08i2f/leaf_order.txt
+[INFO] Running mash sketch with:
+mash sketch -l /tmp/tmpe2h08i2f/leaf_order.txt -o /tmp/tmpe2h08i2f/leaf_order -k 21 -s 1000 -p 10
+[INFO] Calculating Mash distance between /tmp/tmpe2h08i2f/remains and /tmp/tmpe2h08i2f/leaf_order
+[INFO] Finding argmin from distance file: /tmp/tmpe2h08i2f/remains_leaf_order_distance.tsv
+[INFO] Writing preorder result to file
+[INFO] Placement elapsed time: 4.4781s
+[INFO] Preorder written to order/ealbertii.phylopack.txt
+10.38 s 260008 KB

@@ -1,0 +1,678 @@
+//! Encoder-side match finder over a 2-bit symbol sequence.
+//!
+//! Every `step`-th position of the already-parsed prefix is indexed by the hash of its k-mer
+//! (bucketed, most recent first). At each literal position the finder considers
+//! 1. *rep* matches: continuing one of the most recently used alignment diagonals
+//!    (cheap: SNPs, alternating references);
+//! 2. forward and reverse-complement k-mer hits, extended forward and backwards into the
+//!    pending literal run; each is classified as rep, *near* (small shift of the last
+//!    diagonal, e.g. an indel) or *far*, and scored by bases covered minus estimated cost.
+//!
+//! The decoder needs none of this: it only copies.
+
+#[derive(Clone, Debug)]
+pub struct MatchParams {
+    /// Seed span for the index (<= 32).
+    pub k: u32,
+    /// Spaced seed: ignore every third position of the span (codon wobble). Requires
+    /// k % 3 == 2 so that the pattern is palindromic and serves reverse-complement lookups.
+    pub spaced: bool,
+    /// Index every `step`-th reference position.
+    pub step: u32,
+    /// Slots per hash bucket.
+    pub slots: usize,
+    /// Minimum length of a far match.
+    pub min_match: u32,
+    /// Minimum length of a rep match.
+    pub min_rep: u32,
+    /// Minimum length of a near match.
+    pub min_near: u32,
+    /// A rep match at least this long is taken without searching the index.
+    pub rep_good: u32,
+    /// Unused (kept for CLI compatibility).
+    pub rep_bonus: u32,
+    /// Diagonal jumps (length-0 matches that only set the predictor's diagonal): minimum
+    /// identity over a 64-base window, in bases (0 disables jumps).
+    pub jump_min: u32,
+    /// A jump must beat the current diagonal's identity by this many bases.
+    pub jump_margin: u32,
+    /// Only look for jumps when the current diagonal predicted fewer than this many of the
+    /// last 16 literals.
+    pub jump_poor: u32,
+    /// Literal model sizes.
+    pub lit: super::lit::LitParams,
+    /// Development: account coded bits per category (slower; not part of the format).
+    pub track_cost: bool,
+}
+
+impl Default for MatchParams {
+    fn default() -> Self {
+        MatchParams { k: 20, spaced: true, step: 8, slots: 8, min_match: 24, min_rep: 12, min_near: 12, rep_good: 64, rep_bonus: 0, jump_min: 44, jump_margin: 8, jump_poor: 12, lit: Default::default(), track_cost: false }
+    }
+}
+
+/// Number of recent diagonals kept for rep matches.
+pub const N_REP: usize = 4;
+/// Largest |shift| coded as a near match.
+pub const NEAR_MAX: i64 = 1 << 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Match {
+    pub rc: bool,
+    /// Forward: first reference position copied. RC: reference position aligned with the
+    /// first copied base (reference is read downwards, complemented).
+    pub ref_start: u64,
+    pub len: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Rep(u8),
+    Near(i64),
+    Far,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Token {
+    /// Literals preceding the match (or the end of the sequence).
+    pub lits: u64,
+    pub m: Option<(Match, Kind)>,
+}
+
+/// An alignment diagonal: forward d = cur - ref; reverse complement d = cur + ref.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Diag {
+    pub rc: bool,
+    pub d: i64,
+}
+
+impl Diag {
+    pub fn of(m: &Match, cur: u64) -> Diag {
+        if m.rc {
+            Diag { rc: true, d: cur as i64 + m.ref_start as i64 }
+        } else {
+            Diag { rc: false, d: cur as i64 - m.ref_start as i64 }
+        }
+    }
+    /// Reference position aligned with `pos`, if it is a valid source (0 <= ref < pos).
+    #[inline]
+    pub fn ref_at(&self, pos: u64) -> Option<u64> {
+        let r = if self.rc { self.d - pos as i64 } else { pos as i64 - self.d };
+        if r < 0 || r as u64 >= pos {
+            None
+        } else {
+            Some(r as u64)
+        }
+    }
+    /// As [`Diag::ref_at`], also requiring the reference to lie in the decodable scope.
+    #[inline]
+    pub fn ref_in(&self, pos: u64, sc: &Scope) -> Option<u64> {
+        self.ref_at(pos).filter(|&r| sc.ok(r))
+    }
+}
+
+/// Which earlier symbols a block may reference: `[0, anchor_end)` and `[block_start, pos)`.
+/// The default (both 0) allows everything before `pos`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scope {
+    pub anchor_end: u64,
+    pub block_start: u64,
+}
+
+impl Scope {
+    #[inline(always)]
+    pub fn ok(&self, r: u64) -> bool {
+        r < self.anchor_end || r >= self.block_start
+    }
+    /// Longest forward copy allowed from reference `r`.
+    #[inline(always)]
+    pub fn fwd_cap(&self, r: u64) -> usize {
+        if r < self.anchor_end && self.block_start > self.anchor_end {
+            (self.anchor_end - r) as usize
+        } else {
+            usize::MAX
+        }
+    }
+    /// Longest reverse-complement copy allowed from reference `q` (read downwards).
+    #[inline(always)]
+    pub fn rc_cap(&self, q: u64) -> usize {
+        if q < self.anchor_end {
+            (q + 1) as usize
+        } else {
+            (q + 1 - self.block_start.min(q + 1)) as usize
+        }
+    }
+}
+
+/// Most-recently-used alignment diagonals; shared by encoder and decoder.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RepCache {
+    pub diag: [Diag; N_REP],
+    pub n: usize,
+    pub scope: Scope,
+}
+
+impl RepCache {
+    /// Start a new block: forget all diagonals and set the reference scope.
+    pub fn reset(&mut self, scope: Scope) {
+        *self = RepCache { scope, ..Default::default() };
+    }
+    /// Reference aligned with `pos` on diagonal `j`, within scope.
+    #[inline]
+    pub fn ref_at(&self, j: usize, pos: u64) -> Option<u64> {
+        self.diag[j].ref_in(pos, &self.scope)
+    }
+    pub fn push(&mut self, d: Diag) {
+        let j = self.diag[..self.n].iter().position(|&x| x == d).unwrap_or_else(|| {
+            if self.n < N_REP {
+                self.n += 1;
+            }
+            self.n - 1
+        });
+        self.diag.copy_within(0..j, 1);
+        self.diag[0] = d;
+    }
+    /// Classify a match starting at `pos`.
+    pub fn classify(&self, m: &Match, pos: u64) -> Kind {
+        let d = Diag::of(m, pos);
+        if let Some(j) = self.diag[..self.n].iter().position(|&x| x == d) {
+            return Kind::Rep(j as u8);
+        }
+        if self.n > 0 && self.diag[0].rc == d.rc {
+            let delta = d.d - self.diag[0].d;
+            if delta != 0 && delta.abs() <= NEAR_MAX {
+                return Kind::Near(delta);
+            }
+        }
+        Kind::Far
+    }
+}
+
+#[inline]
+fn log2f(x: u64) -> i64 {
+    64 - x.max(1).leading_zeros() as i64
+}
+
+/// Rough coding cost in bits of a match of a given kind (for parse decisions only).
+#[inline]
+fn kind_cost(k: Kind, pos: u64, m: &Match) -> i64 {
+    match k {
+        Kind::Rep(j) => 3 + j as i64,
+        Kind::Near(d) => 8 + 2 * log2f(d.unsigned_abs()),
+        Kind::Far => 6 + log2f(pos - m.ref_start),
+    }
+}
+
+#[inline]
+fn kmer_at(s: &[u8], p: usize, k: usize) -> u64 {
+    let mut v = 0u64;
+    for &b in &s[p..p + k] {
+        v = (v << 2) | b as u64;
+    }
+    v
+}
+
+/// Bit mask selecting the seed's informative positions (2 bits per base, first base highest).
+pub fn seed_mask(span: u32, spaced: bool) -> u64 {
+    let mut m = 0u64;
+    for j in 0..span {
+        if !spaced || j % 3 != 2 {
+            m |= 3u64 << (2 * (span - 1 - j));
+        }
+    }
+    m
+}
+
+#[inline]
+fn rc_kmer(v: u64, k: u32) -> u64 {
+    // complement (3 - x) of every 2-bit symbol, then reverse symbol order
+    let mut x = !v;
+    x = ((x >> 2) & 0x3333_3333_3333_3333) | ((x & 0x3333_3333_3333_3333) << 2);
+    x = ((x >> 4) & 0x0F0F_0F0F_0F0F_0F0F) | ((x & 0x0F0F_0F0F_0F0F_0F0F) << 4);
+    x = x.swap_bytes();
+    x >> (64 - 2 * k)
+}
+
+/// Length of the forward match S[p..] vs S[i..] (p < i), up to `n`.
+#[inline]
+fn extend_fwd(s: &[u8], p: usize, i: usize, cap: usize) -> usize {
+    let n = s.len().min(i.saturating_add(cap));
+    let mut l = 0;
+    while i + l + 8 <= n {
+        let a = u64::from_le_bytes(s[p + l..p + l + 8].try_into().unwrap());
+        let b = u64::from_le_bytes(s[i + l..i + l + 8].try_into().unwrap());
+        let x = a ^ b;
+        if x != 0 {
+            return l + (x.trailing_zeros() / 8) as usize;
+        }
+        l += 8;
+    }
+    while i + l < n && s[p + l] == s[i + l] {
+        l += 1;
+    }
+    l
+}
+
+/// Length of the reverse-complement match: S[i+j] == 3 - S[q-j].
+#[inline]
+fn extend_rc(s: &[u8], q: usize, i: usize, cap: usize) -> usize {
+    let n = s.len().min(i.saturating_add(cap));
+    let mut l = 0;
+    while i + l < n && l <= q && s[i + l] == 3 - s[q - l] {
+        l += 1;
+    }
+    l
+}
+
+/// Bucketed hash table of sampled k-mer positions. Each entry holds a 32-bit fingerprint of
+/// the k-mer next to its position, so most false candidates are rejected without touching the
+/// sequence (a random memory access).
+struct Index {
+    table: Vec<u64>,
+    bits: u32,
+    slots: usize,
+}
+
+const EMPTY: u64 = u64::MAX;
+
+impl Index {
+    fn new(n: usize, step: usize, slots: usize) -> Index {
+        let entries = (n / step.max(1)).max(1);
+        let buckets = (entries / slots).max(1 << 12).next_power_of_two();
+        let bits = buckets.trailing_zeros();
+        Index { table: vec![EMPTY; buckets * slots], bits, slots }
+    }
+    #[inline]
+    fn hash(&self, kmer: u64) -> (usize, u64) {
+        let h = kmer.wrapping_add(0x632B_E59B_D9B4_E019).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let h2 = (h ^ (h >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (((h >> (64 - self.bits)) as usize) * self.slots, h2 >> 32)
+    }
+    #[inline]
+    fn insert(&mut self, kmer: u64, pos: u32) {
+        let (b, fp) = self.hash(kmer);
+        let slot = &mut self.table[b..b + self.slots];
+        slot.copy_within(0..self.slots - 1, 1);
+        slot[0] = (fp << 32) | pos as u64;
+    }
+    fn clear(&mut self) {
+        self.table.fill(EMPTY);
+    }
+    #[inline]
+    fn prefetch(&self, kmer: u64) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let (b, _) = self.hash(kmer);
+            std::arch::x86_64::_mm_prefetch(self.table.as_ptr().add(b) as *const i8, std::arch::x86_64::_MM_HINT_T0);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = kmer;
+    }
+    /// Candidate positions whose fingerprint matches.
+    #[inline]
+    fn get(&self, kmer: u64) -> impl Iterator<Item = usize> + '_ {
+        let (b, fp) = self.hash(kmer);
+        self.table[b..b + self.slots].iter().take_while(|&&e| e != EMPTY).filter(move |&&e| e >> 32 == fp).map(|&e| (e & 0xFFFF_FFFF) as usize)
+    }
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct ParseStats {
+    pub literals: u64,
+    pub matches: u64,
+    pub rep_matches: u64,
+    pub near_matches: u64,
+    pub jumps: u64,
+    pub rc_matches: u64,
+    pub matched_bases: u64,
+}
+
+const JUMP_W: usize = 64;
+
+/// Number of positions in `[i, i + w)` where the diagonal predicts the base correctly.
+#[inline]
+fn ident(s: &[u8], dg: Diag, sc: &Scope, i: usize, w: usize) -> usize {
+    // fast paths: the whole window's references are valid and contiguous
+    if let Some(r0) = dg.ref_in(i as u64, sc) {
+        let r0 = r0 as usize;
+        if !dg.rc {
+            if r0 + w <= i && (r0 + w <= sc.anchor_end as usize || r0 >= sc.block_start as usize) {
+                return s[r0..r0 + w].iter().zip(&s[i..i + w]).filter(|(a, b)| a == b).count();
+            }
+        } else if r0 + 1 >= w && (r0 < sc.anchor_end as usize || r0 + 1 - w >= sc.block_start as usize) {
+            return (0..w).filter(|&t| s[i + t] == 3 - s[r0 - t]).count();
+        }
+    }
+    let mut m = 0usize;
+    for t in 0..w {
+        if let Some(r) = dg.ref_in((i + t) as u64, sc) {
+            let b = s[r as usize];
+            let b = if dg.rc { 3 - b } else { b };
+            m += (b == s[i + t]) as usize;
+        }
+    }
+    m
+}
+
+/// Block layout of a pack's symbol stream. Block 0 starts at 0; blocks are coded with fresh
+/// models. If `anchor_end > 0`, block 0 must be `[0, anchor_end)` and every later block may only
+/// reference the anchors and itself (anchor mode); otherwise blocks may reference everything
+/// before them.
+#[derive(Clone, Debug)]
+pub struct Blocks {
+    pub starts: Vec<usize>,
+    pub anchor_end: usize,
+}
+
+impl Blocks {
+    pub fn single() -> Blocks {
+        Blocks { starts: vec![0], anchor_end: 0 }
+    }
+    /// One block after a reference prefix of `prefix` symbols.
+    pub fn after_prefix(prefix: usize) -> Blocks {
+        Blocks { starts: vec![prefix], anchor_end: 0 }
+    }
+    pub fn scope(&self, b: usize) -> Scope {
+        if b == 0 || self.anchor_end == 0 {
+            Scope::default()
+        } else {
+            Scope { anchor_end: self.anchor_end as u64, block_start: self.starts[b] as u64 }
+        }
+    }
+}
+
+/// Parse `s` (symbols 0..=3, length < 2^32) into tokens. A token whose match has length 0 is
+/// a *jump*: it only sets the alignment diagonal used by the literal predictor. Each block's
+/// tokens end with a token without a match.
+pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseStats) {
+    let n = s.len();
+    let k = p.k as usize;
+    assert!(k > 0 && k <= 32 && n < u32::MAX as usize);
+    assert!(!p.spaced || k % 3 == 2, "spaced seeds need span % 3 == 2");
+    // `starts[0]` > 0: symbols before it are a reference prefix (indexed, never coded)
+    let prefix = blocks.starts[0];
+    assert!(prefix == 0 || blocks.anchor_end == 0, "a reference prefix cannot be combined with anchor mode");
+    assert!(prefix <= n && blocks.starts.windows(2).all(|w| w[0] <= w[1]));
+    assert!(blocks.anchor_end == 0 || blocks.starts.get(1).copied().unwrap_or(n) == blocks.anchor_end);
+    let anchored = blocks.anchor_end > 0;
+    let smask = seed_mask(p.k, p.spaced);
+    let mut idx = Index::new(n, p.step as usize, p.slots.max(1));
+    let mut tokens = Vec::new();
+    let mut st = ParseStats::default();
+    let kmask = if k == 32 { u64::MAX } else { (1u64 << (2 * k)) - 1 };
+    const AHEAD: usize = 8;
+    // anchor mode: later blocks index their own positions in a separate, per-block table so
+    // that they never evict anchor entries or see other non-anchor genomes
+    let max_blk = if anchored {
+        (1..blocks.starts.len()).map(|b| blocks.starts.get(b + 1).copied().unwrap_or(n) - blocks.starts[b]).max().unwrap_or(0)
+    } else {
+        0
+    };
+    let mut own = Index::new(if anchored { max_blk } else { 0 }, p.step as usize, p.slots.max(1));
+    let mut pre = 0usize;
+    while pre + k <= prefix {
+        idx.insert(kmer_at(s, pre, k) & smask, pre as u32);
+        pre += p.step as usize;
+    }
+
+    for b in 0..blocks.starts.len() {
+        let bs = blocks.starts[b];
+        let be = blocks.starts.get(b + 1).copied().unwrap_or(n).min(n);
+        let mut cache = RepCache::default();
+        cache.reset(blocks.scope(b));
+        let sc = cache.scope;
+        let mut i = bs;
+        let mut lit_start = bs;
+        let mut next_ins = if anchored && b > 0 {
+            bs
+        } else if b == 0 && prefix > 0 {
+            pre
+        } else {
+            next_ins_carry(bs, p.step as usize)
+        };
+        let mut roll = 0u64;
+        let mut roll_pos = usize::MAX;
+        let mut phits: u32 = 0;
+        let mut jump_ok = bs;
+        let use_own = anchored && b > 0;
+        if use_own {
+            own.clear();
+        }
+
+        while i < be {
+            while next_ins + k <= i {
+                let key = kmer_at(s, next_ins, k) & smask;
+                if use_own {
+                    own.insert(key, next_ins as u32);
+                } else {
+                    idx.insert(key, next_ins as u32);
+                }
+                next_ins += p.step as usize;
+            }
+            let room = be - i;
+            // best: (score, cur_start, match, kind)
+            let mut best: Option<(i64, usize, Match, Kind)> = None;
+            let mut best_rep_len = 0usize;
+            let mut seeds: [Diag; 32] = [Diag::default(); 32];
+            let mut n_seeds = 0usize;
+            let consider = |best: &mut Option<(i64, usize, Match, Kind)>, cs: usize, m: Match, kind: Kind| {
+                let min = match kind {
+                    Kind::Rep(_) => p.min_rep,
+                    Kind::Near(_) => p.min_near,
+                    Kind::Far => p.min_match,
+                } as u64;
+                if m.len < min {
+                    return;
+                }
+                let score = 2 * m.len as i64 - kind_cost(kind, cs as u64, &m);
+                if score > 0 && best.is_none_or(|b| score > b.0) {
+                    *best = Some((score, cs, m, kind));
+                }
+            };
+            for j in 0..cache.n {
+                let dg = cache.diag[j];
+                if let Some(r) = cache.ref_at(j, i as u64) {
+                    let l = if dg.rc {
+                        extend_rc(s, r as usize, i, room.min(sc.rc_cap(r)))
+                    } else {
+                        extend_fwd(s, r as usize, i, room.min(sc.fwd_cap(r)))
+                    };
+                    best_rep_len = best_rep_len.max(l);
+                    consider(&mut best, i, Match { rc: dg.rc, ref_start: r, len: l as u64 }, Kind::Rep(j as u8));
+                }
+            }
+            if best_rep_len < p.rep_good as usize && i + k <= be {
+                if roll_pos.wrapping_add(1) == i {
+                    roll = ((roll << 2) | s[i + k - 1] as u64) & kmask;
+                } else if roll_pos != i {
+                    roll = kmer_at(s, i, k);
+                }
+                roll_pos = i;
+                let fwd = roll & smask;
+                if i + k + AHEAD <= be {
+                    let ahead = kmer_at(s, i + AHEAD, k);
+                    idx.prefetch(ahead & smask);
+                    idx.prefetch(rc_kmer(ahead, p.k) & smask);
+                }
+                let lit_run = i - lit_start;
+                let own_ref = &own;
+                let own_get = |key: u64| own_ref.get(key).take(if use_own { usize::MAX } else { 0 });
+                for pp in idx.get(fwd).chain(own_get(fwd)) {
+                    if !sc.ok(pp as u64) || pp >= i {
+                        continue;
+                    }
+                    if n_seeds < seeds.len() {
+                        seeds[n_seeds] = Diag { rc: false, d: (i - pp) as i64 };
+                        n_seeds += 1;
+                    }
+                    let l = extend_fwd(s, pp, i, room.min(sc.fwd_cap(pp as u64)));
+                    if l < p.min_rep as usize {
+                        continue;
+                    }
+                    let mut t = 0usize;
+                    while t < lit_run && pp > t && sc.ok((pp - 1 - t) as u64) && s[pp - 1 - t] == s[i - 1 - t] {
+                        t += 1;
+                    }
+                    let m = Match { rc: false, ref_start: (pp - t) as u64, len: (l + t) as u64 };
+                    let kind = cache.classify(&m, (i - t) as u64);
+                    consider(&mut best, i - t, m, kind);
+                }
+                let rck = rc_kmer(roll, p.k) & smask;
+                if rck != fwd {
+                    for pos in idx.get(rck).chain(own_get(rck)) {
+                        let q = pos + k - 1;
+                        if q >= i || !sc.ok(pos as u64) || !sc.ok(q as u64) {
+                            continue;
+                        }
+                        if n_seeds < seeds.len() {
+                            seeds[n_seeds] = Diag { rc: true, d: (i + q) as i64 };
+                            n_seeds += 1;
+                        }
+                        let l = extend_rc(s, q, i, room.min(sc.rc_cap(q as u64)));
+                        if l < p.min_rep as usize {
+                            continue;
+                        }
+                        let mut t = 0usize;
+                        while t < lit_run && q + 1 + t < i - 1 - t && sc.ok((q + 1 + t) as u64) && s[i - 1 - t] == 3 - s[q + 1 + t] {
+                            t += 1;
+                        }
+                        let m = Match { rc: true, ref_start: (q + t) as u64, len: (l + t) as u64 };
+                        let kind = cache.classify(&m, (i - t) as u64);
+                        consider(&mut best, i - t, m, kind);
+                    }
+                }
+            }
+            match best {
+                None => {
+                    let poor = cache.n == 0 || (phits & 0xFFFF).count_ones() < p.jump_poor;
+                    // older cached diagonals are re-tested only every 16th position; seeds always
+                    let n_rep_c = if i & 15 == 0 { cache.n } else { 1.min(cache.n) };
+                    if p.jump_min > 0 && i >= jump_ok && poor && (n_seeds > 0 || n_rep_c > 1) && i + JUMP_W <= be {
+                        let cur = if cache.n > 0 { ident(s, cache.diag[0], &sc, i, JUMP_W) } else { 0 };
+                        let mut bj: Option<(usize, Diag)> = None;
+                        let cands = seeds[..n_seeds].iter().chain(cache.diag[1.min(cache.n)..n_rep_c].iter());
+                        for &dg in cands {
+                            if cache.n > 0 && dg == cache.diag[0] {
+                                continue;
+                            }
+                            if dg.ref_in(i as u64, &sc).is_none() {
+                                continue;
+                            }
+                            let m = ident(s, dg, &sc, i, JUMP_W);
+                            if m >= p.jump_min as usize && m >= cur + p.jump_margin as usize && bj.is_none_or(|b| m > b.0) {
+                                bj = Some((m, dg));
+                            }
+                        }
+                        if let Some((_, dg)) = bj {
+                            let r = dg.ref_in(i as u64, &sc).unwrap();
+                            let m = Match { rc: dg.rc, ref_start: r, len: 0 };
+                            let kind = cache.classify(&m, i as u64);
+                            st.literals += (i - lit_start) as u64;
+                            st.jumps += 1;
+                            tokens.push(Token { lits: (i - lit_start) as u64, m: Some((m, kind)) });
+                            cache.push(dg);
+                            lit_start = i;
+                            jump_ok = i + 1;
+                            phits = 0xFFFF;
+                            continue;
+                        }
+                    }
+                    if cache.n > 0 {
+                        let dg = cache.diag[0];
+                        if let Some(r) = cache.ref_at(0, i as u64) {
+                            let bse = s[r as usize];
+                            let bse = if dg.rc { 3 - bse } else { bse };
+                            phits = (phits << 1) | (bse == s[i]) as u32;
+                        } else {
+                            phits <<= 1;
+                        }
+                    }
+                    i += 1;
+                }
+                Some((_, cs, m, kind)) => {
+                    debug_assert!(cs >= lit_start);
+                    debug_assert_eq!(cache.classify(&m, cs as u64), kind);
+                    st.literals += (cs - lit_start) as u64;
+                    st.matches += 1;
+                    st.rep_matches += matches!(kind, Kind::Rep(_)) as u64;
+                    st.near_matches += matches!(kind, Kind::Near(_)) as u64;
+                    st.rc_matches += m.rc as u64;
+                    st.matched_bases += m.len;
+                    tokens.push(Token { lits: (cs - lit_start) as u64, m: Some((m, kind)) });
+                    cache.push(Diag::of(&m, cs as u64));
+                    i = cs + m.len as usize;
+                    lit_start = i;
+                    phits = 0xFFFF;
+                }
+            }
+        }
+        st.literals += (be - lit_start) as u64;
+        tokens.push(Token { lits: (be - lit_start) as u64, m: None });
+        if anchored && b == 0 {
+            // index the anchors' tail k-mers that end exactly at the boundary
+            while next_ins + k <= be {
+                idx.insert(kmer_at(s, next_ins, k) & smask, next_ins as u32);
+                next_ins += p.step as usize;
+            }
+        }
+    }
+    (tokens, st)
+}
+
+/// First indexed position at or after `bs` on the global sampling grid (`0, step, 2 step, ...`).
+#[inline]
+fn next_ins_carry(bs: usize, step: usize) -> usize {
+    bs.div_ceil(step) * step
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rep_cache() {
+        let mut c = RepCache::default();
+        let a = Diag { rc: false, d: 10 };
+        let b = Diag { rc: true, d: 500 };
+        c.push(a);
+        c.push(b);
+        c.push(a);
+        assert_eq!(c.n, 2);
+        assert_eq!(c.diag[0], a);
+        assert_eq!(c.diag[1], b);
+        for d in 1..10 {
+            c.push(Diag { rc: false, d: 100 + d });
+        }
+        assert_eq!(c.n, N_REP);
+        assert_eq!(c.diag[0].d, 109);
+        let m = Match { rc: false, ref_start: 1000 - 109, len: 30 };
+        assert_eq!(c.classify(&m, 1000), Kind::Rep(0));
+        let m = Match { rc: false, ref_start: 1000 - 112, len: 30 };
+        assert_eq!(c.classify(&m, 1000), Kind::Near(3));
+        let m = Match { rc: true, ref_start: 5, len: 3 };
+        assert_eq!(c.classify(&m, 1000), Kind::Far);
+        assert_eq!(Diag { rc: true, d: 20 }.ref_at(15), Some(5));
+        assert_eq!(Diag { rc: true, d: 20 }.ref_at(9), None);
+    }
+
+    #[test]
+    fn spaced_mask_is_palindromic() {
+        for span in [20u32, 23, 26, 29, 32] {
+            let m = seed_mask(span, true);
+            // reversing symbol order (rc without complement) must keep the mask
+            assert_eq!(rc_kmer(!m & seed_mask(span, false), span) & seed_mask(span, false), m, "span {span}");
+            assert_eq!(m.count_ones() / 2, span - span / 3);
+        }
+    }
+
+    #[test]
+    fn rc_kmer_works() {
+        // ACGTT -> AACGT : A=0 C=1 G=2 T=3
+        let s = [0u8, 1, 2, 3, 3];
+        let r = [0u8, 0, 1, 2, 3];
+        assert_eq!(rc_kmer(kmer_at(&s, 0, 5), 5), kmer_at(&r, 0, 5));
+        let s32: Vec<u8> = (0..32).map(|i| (i * 7 % 4) as u8).collect();
+        let r32: Vec<u8> = s32.iter().rev().map(|&b| 3 - b).collect();
+        assert_eq!(rc_kmer(kmer_at(&s32, 0, 32), 32), kmer_at(&r32, 0, 32));
+    }
+}

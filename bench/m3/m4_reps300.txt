@@ -1,0 +1,3 @@
+codec=gseq bytes=204401156 hdr_bytes=302932 bpb=1.7742 enc_s=677.21 (1.4 MB/s) dec_s=58.08 (15.9 MB/s) per_genome_KB=681.3
+  exc_bytes=16659 coder_bytes=204384474 literals=869395175 (94.36%) matches=2344572 rep=1944319 near=44565 jumps=901805 rc=1140522 matched=52003558 avg_match=22
+  cost: lit_run=3281KB literal=195007KB kind=641KB rep_len=984KB near=126KB far_dist=3767KB len=216KB jump_flag=323KB

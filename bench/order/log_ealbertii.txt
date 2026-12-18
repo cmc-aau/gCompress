@@ -1,0 +1,7 @@
+ealbertii  phylopack  mbgc_m3  9556201
+ealbertii  random     mbgc_m3  9570932
+ealbertii  accession  mbgc_m3  9705140
+set        order      tool     bytes
+ealbertii  phylopack  xz9      43692260
+ealbertii  accession  xz9      53846308
+ealbertii  random     xz9      59169304

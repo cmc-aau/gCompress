@@ -1,0 +1,1 @@
+packs=15 seq_bytes=429104235 hdr_bytes=1427330 total=430531565 enc_cpu_s=1031 dec_cpu_s=127

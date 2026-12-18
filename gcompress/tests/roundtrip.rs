@@ -1,0 +1,384 @@
+use gcompress::archive::{build_archive, Archive, BuildOptions};
+use gcompress::pack::CodecOptions;
+use gcompress::plan::{plan_packs, read_genomes_tsv, PlanOptions};
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::Mutex;
+
+fn random_seq(n: usize, seed: &mut u64) -> Vec<u8> {
+    (0..n)
+        .map(|_| {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            b"ACGT"[(*seed % 4) as usize]
+        })
+        .collect()
+}
+
+fn fasta(records: &[(&str, &[u8])], width: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (h, s) in records {
+        out.push(b'>');
+        out.extend_from_slice(h.as_bytes());
+        out.push(b'\n');
+        for c in s.chunks(width) {
+            out.extend_from_slice(c);
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+#[test]
+fn build_extract_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let base = random_seq(50_000, &mut seed);
+    let taxa = [
+        "d__Bacteria;p__P1;c__C1;o__O1;f__F1;g__G1;s__G1 alpha",
+        "d__Bacteria;p__P1;c__C1;o__O1;f__F1;g__G1;s__G1 beta",
+        "d__Bacteria;p__P1;c__C1;o__O1;f__F2;g__G2;s__G2 gamma",
+        "d__Archaea;p__A1;c__C9;o__O9;f__F9;g__G9;s__G9 delta",
+    ];
+    let mut tsv = String::new();
+    let mut expected: HashMap<String, Vec<u8>> = HashMap::new();
+    for i in 0..24 {
+        let mut s = base.clone();
+        for k in 0..50 {
+            let p = (i * 997 + k * 1013) % s.len();
+            s[p] = b"ACGT"[(i + k) % 4];
+        }
+        let acc = format!("GCF_{:09}.1", i);
+        let mut data = fasta(&[(&format!("ctg1 genome {i}"), &s[..30_000]), ("ctg2 plasmid", &s[30_000..])], if i % 5 == 0 { 60 } else { 80 });
+        if i == 7 {
+            data = b"weird\r\nnot fasta\r\n".to_vec(); // must be stored verbatim
+        }
+        if i == 8 {
+            data.pop(); // no final newline
+        }
+        let path = if i % 2 == 0 {
+            let p = dir.path().join(format!("{acc}.fna.gz"));
+            let mut e = flate2::write::GzEncoder::new(std::fs::File::create(&p).unwrap(), flate2::Compression::fast());
+            e.write_all(&data).unwrap();
+            e.finish().unwrap();
+            p
+        } else {
+            let p = dir.path().join(format!("{acc}.fna"));
+            std::fs::write(&p, &data).unwrap();
+            p
+        };
+        let prefix = if i % 3 == 0 { "RS_" } else { "" };
+        tsv.push_str(&format!("{prefix}{acc}\t{}\t{}\n", path.display(), taxa[i % taxa.len()]));
+        expected.insert(acc, data);
+    }
+    let tsv_path = dir.path().join("genomes.tsv");
+    std::fs::write(&tsv_path, tsv).unwrap();
+
+    let genomes = read_genomes_tsv(&tsv_path).unwrap();
+    // small packs so the test exercises pooling and splitting
+    let packs = plan_packs(&genomes, None, &PlanOptions { min_pack_bases: 150_000, max_pack_bases: 200_000 });
+    assert!(packs.len() > 2);
+    for anchors in [0usize, 2] {
+        check_archive(&dir, &genomes, &packs, &expected, anchors);
+    }
+    check_append(&dir, &genomes, &expected);
+}
+
+/// Build from the first 16 genomes, then append the rest while removing one genome and
+/// reclassifying the G2 species; the archive must then match a fresh catalogue.
+fn check_append(dir: &tempfile::TempDir, genomes: &[gcompress::plan::InputGenome], expected: &HashMap<String, Vec<u8>>) {
+    use gcompress::archive::{append_archive, AppendOptions};
+    let out = dir.path().join("append.gcz");
+    let opts = BuildOptions { codec: CodecOptions::default(), params: "test".into(), verbose: false, verify: true };
+    let popts = PlanOptions { min_pack_bases: 150_000, max_pack_bases: 200_000 };
+    let first: Vec<_> = genomes[..16].to_vec();
+    build_archive(&first, &plan_packs(&first, None, &popts), &out, &opts).unwrap();
+    let len0 = std::fs::metadata(&out).unwrap().len();
+
+    let ar = Archive::open(&out).unwrap();
+    let (fresh, skipped) = ar.new_genomes(genomes.to_vec());
+    assert_eq!((fresh.len(), skipped), (8, 16));
+    let n_packs0 = ar.catalog.packs.len();
+    drop(ar);
+    let new_g2 = "d__Bacteria;p__P1;c__C1;o__O1;f__F1;g__G1;s__G1 gamma";
+    let retaxonomy: HashMap<String, String> = genomes
+        .iter()
+        .map(|g| {
+            let a = gcompress::catalog::normalize_accession(&g.accession).to_string();
+            (a, if g.taxonomy.contains("g__G2") { new_g2.to_string() } else { g.taxonomy.clone() })
+        })
+        .collect();
+    let fresh: Vec<_> = fresh.into_iter().map(|mut g| {
+        if g.taxonomy.contains("g__G2") {
+            g.taxonomy = new_g2.to_string();
+        }
+        g
+    }).collect();
+    let (packs, refs) = {
+        let ar = Archive::open(&out).unwrap();
+        gcompress::archive::plan_append(&ar.catalog, &retaxonomy, &fresh, None, &popts)
+    };
+    assert_eq!(packs.iter().map(|p| p.len()).sum::<usize>(), 8);
+    let aopts = AppendOptions { remove: vec!["RS_GCF_000000003.1".into()], retaxonomy };
+    let s = append_archive(&out, &fresh, &packs, &refs, &opts, &aopts).unwrap();
+    assert_eq!((s.build.n_genomes, s.removed), (8, 1));
+    assert!(s.with_reference > 0, "new packs of existing taxa reference old packs");
+    assert_eq!(s.retaxonomized, 4, "G2 genomes among the first 16");
+    assert!(s.build.archive_bytes > len0);
+
+    let ar = Archive::open(&out).unwrap();
+    assert!(ar.catalog.packs.len() > n_packs0);
+    assert!(ar.catalog.packs.iter().any(|p| p.ref_pack.is_some()));
+    assert_eq!(ar.catalog.genomes.len(), 23);
+    assert!(ar.resolve_accessions(["GCF_000000003.1"].into_iter()).1.len() == 1);
+    assert_eq!(ar.catalog.genomes_in_taxon("g__G2").len(), 0);
+    assert_eq!(ar.catalog.genomes_in_taxon("g__G1").len(), 12 + 6);
+    assert_eq!(ar.catalog.genomes_in_taxon("d__Archaea").len(), 6 - 1);
+    assert!(ar.catalog.taxa.iter().all(|t| !t.contains("g__G2")), "unused taxa are dropped");
+    let got = Mutex::new(HashMap::new());
+    let all: Vec<u32> = (0..ar.catalog.genomes.len() as u32).collect();
+    ar.par_for_each(&all, true, |g, d| {
+        got.lock().unwrap().insert(g.accession.clone(), d.to_vec());
+        Ok(())
+    })
+    .unwrap();
+    let mut want = expected.clone();
+    want.remove("GCF_000000003.1");
+    assert_eq!(got.into_inner().unwrap(), want);
+    for id in 0..ar.catalog.genomes.len() as u32 {
+        ar.par_for_each(&[id], true, |g, d| {
+            assert_eq!(d, &want[&g.accession][..], "append {}", g.accession);
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+fn check_archive(
+    dir: &tempfile::TempDir,
+    genomes: &[gcompress::plan::InputGenome],
+    packs: &[Vec<usize>],
+    expected: &HashMap<String, Vec<u8>>,
+    anchors: usize,
+) {
+    let out = dir.path().join(format!("test_{anchors}.gcz"));
+    let opts = BuildOptions { codec: CodecOptions { seq_level: 3, anchors, ..Default::default() }, params: "test".into(), verbose: false, verify: true };
+    let summary = build_archive(genomes, packs, &out, &opts).unwrap();
+    assert_eq!(summary.n_genomes, 24);
+    assert_eq!(summary.raw_mode_genomes, 1);
+    assert!(summary.archive_bytes < summary.raw_bytes / 5, "poor compression: {summary:?}");
+
+    let ar = Archive::open(&out).unwrap();
+    // all genomes, verified
+    let got = Mutex::new(HashMap::new());
+    let all: Vec<u32> = (0..ar.catalog.genomes.len() as u32).collect();
+    ar.par_for_each(&all, true, |g, d| {
+        got.lock().unwrap().insert(g.accession.clone(), d.to_vec());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(&got.into_inner().unwrap(), expected);
+
+    // every genome on its own (exercises partial pack decoding)
+    for id in 0..ar.catalog.genomes.len() as u32 {
+        ar.par_for_each(&[id], true, |g, d| {
+            assert_eq!(d, &expected[&g.accession][..], "anchors={anchors} {}", g.accession);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // taxon queries
+    assert_eq!(ar.catalog.genomes_in_taxon("g__G1").len(), 12);
+    assert_eq!(ar.catalog.genomes_in_taxon("f__F2").len(), 6);
+    assert_eq!(ar.catalog.genomes_in_taxon("d__Archaea").len(), 6);
+    assert_eq!(ar.catalog.genomes_in_taxon("d__Bacteria;p__P1;c__C1;o__O1;f__F1").len(), 12);
+
+    // single genome by accession (with GTDB prefix)
+    let (ids, missing) = ar.resolve_accessions(["GB_GCF_000000013.1", "GCF_999.1"].into_iter());
+    assert_eq!(missing, vec!["GCF_999.1".to_string()]);
+    let one = Mutex::new(Vec::new());
+    ar.par_for_each(&ids, true, |_, d| {
+        *one.lock().unwrap() = d.to_vec();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(one.into_inner().unwrap(), expected["GCF_000000013.1"]);
+}
+
+#[test]
+fn rejects_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("g.fna");
+    std::fs::write(&p, b">a\nACGTACGT\n").unwrap();
+    let tsv = dir.path().join("g.tsv");
+    std::fs::write(&tsv, format!("GCF_1.1\t{}\ts__X\n", p.display())).unwrap();
+    let genomes = read_genomes_tsv(&tsv).unwrap();
+    let packs = plan_packs(&genomes, None, &PlanOptions::default());
+    let out = dir.path().join("t.gcz");
+    build_archive(&genomes, &packs, &out, &BuildOptions { codec: CodecOptions::default(), params: String::new(), verbose: false, verify: true }).unwrap();
+    let mut bytes = std::fs::read(&out).unwrap();
+    bytes[20] ^= 0xff; // inside the first pack
+    std::fs::write(&out, &bytes).unwrap();
+    let ar = Archive::open(&out).unwrap();
+    assert!(ar.par_for_each(&[0], true, |_, _| Ok(())).is_err());
+}
+
+fn test_opts(anchors: usize) -> BuildOptions {
+    BuildOptions { codec: CodecOptions { anchors, ..Default::default() }, params: String::new(), verbose: false, verify: true }
+}
+
+/// Write `files` (accession, content) plus a genome table; all one species.
+fn write_inputs(dir: &std::path::Path, files: &[(&str, Vec<u8>)]) -> Vec<gcompress::plan::InputGenome> {
+    let mut tsv = String::new();
+    for (acc, data) in files {
+        let p = dir.join(format!("{acc}.fna"));
+        std::fs::write(&p, data).unwrap();
+        tsv.push_str(&format!("{acc}\t{}\td__B;s__X\n", p.display()));
+    }
+    let t = dir.join("genomes.tsv");
+    std::fs::write(&t, tsv).unwrap();
+    read_genomes_tsv(&t).unwrap()
+}
+
+fn verify_all(path: &std::path::Path, files: &[(&str, Vec<u8>)]) {
+    let ar = Archive::open(path).unwrap();
+    let expected: HashMap<&str, &Vec<u8>> = files.iter().map(|(a, d)| (*a, d)).collect();
+    assert_eq!(ar.catalog.genomes.len(), files.len());
+    for id in 0..files.len() as u32 {
+        // one at a time, so the partial-decode path is used as well
+        ar.par_for_each(&[id], true, |g, d| {
+            assert_eq!(&**d, &expected[g.accession.as_str()][..], "{}", g.accession);
+            Ok(())
+        })
+        .unwrap();
+    }
+    let all: Vec<u32> = (0..files.len() as u32).collect();
+    ar.par_for_each(&all, true, |_, _| Ok(())).unwrap();
+}
+
+/// Anchor mode makes a block per genome; genomes without any ACGT give empty blocks, which the
+/// decoder used to reject ("bad gseq block count").
+#[test]
+fn anchors_with_genomes_lacking_acgt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut files: Vec<(&str, Vec<u8>)> = vec![("G_a.1", b">a\nA\n".to_vec())];
+    for acc in ["G_n1.1", "G_n2.1", "G_n3.1", "G_n4.1"] {
+        files.push((acc, format!("not fasta {acc}\n").into_bytes()));
+    }
+    files.push(("G_e.1", Vec::new()));
+    files.push(("G_N.1", b">n\nNNNNNNNN\n".to_vec()));
+    let genomes = write_inputs(dir.path(), &files);
+    let packs = plan_packs(&genomes, None, &PlanOptions::default());
+    for anchors in [0usize, 1, 3] {
+        let out = dir.path().join(format!("a{anchors}.gcz"));
+        build_archive(&genomes, &packs, &out, &test_opts(anchors)).unwrap();
+        verify_all(&out, &files);
+    }
+}
+
+/// A killed append leaves bytes after the footer: the archive must still open, `repair` must
+/// restore it exactly, and a later append must work over the stale tail.
+#[test]
+fn interrupted_append_is_recoverable() {
+    use gcompress::archive::{append_archive, repair_archive, AppendOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = 7u64;
+    let base = random_seq(20_000, &mut seed);
+    let mut files: Vec<(&str, Vec<u8>)> = Vec::new();
+    for (i, acc) in ["G_1.1", "G_2.1", "G_3.1", "G_4.1"].into_iter().enumerate() {
+        let mut s = base.clone();
+        s[i * 100] = b'N';
+        files.push((acc, fasta(&[("c", &s)], 70)));
+    }
+    let genomes = write_inputs(dir.path(), &files);
+    let out = dir.path().join("t.gcz");
+    let first = genomes[..2].to_vec();
+    build_archive(&first, &plan_packs(&first, None, &PlanOptions::default()), &out, &test_opts(0)).unwrap();
+    let clean = std::fs::read(&out).unwrap();
+
+    // tail that even contains a footer magic and a whole fake footer
+    let mut damaged = clean.clone();
+    damaged.extend_from_slice(&random_seq(5000, &mut seed));
+    damaged.extend_from_slice(b"GCZFOOT1");
+    damaged.extend_from_slice(&[0u8; 100]);
+    std::fs::write(&out, &damaged).unwrap();
+    let ar = Archive::open_quiet(&out).unwrap();
+    assert_eq!(ar.trailing_bytes, (damaged.len() - clean.len()) as u64);
+    assert_eq!(ar.file_len, clean.len() as u64);
+    drop(ar);
+    verify_all(&out, &files[..2]);
+
+    assert_eq!(repair_archive(&out).unwrap(), (damaged.len() - clean.len()) as u64);
+    assert_eq!(std::fs::read(&out).unwrap(), clean);
+    assert_eq!(repair_archive(&out).unwrap(), 0);
+
+    // append straight over a stale tail
+    std::fs::write(&out, &damaged).unwrap();
+    let rest = genomes[2..].to_vec();
+    let packs = plan_packs(&rest, None, &PlanOptions::default());
+    let refs = vec![None; packs.len()];
+    append_archive(&out, &rest, &packs, &refs, &test_opts(0), &AppendOptions { remove: vec![], retaxonomy: HashMap::new() }).unwrap();
+    assert_eq!(Archive::open_quiet(&out).unwrap().trailing_bytes, 0);
+    verify_all(&out, &files);
+    // the same genomes cannot be appended twice
+    assert!(append_archive(&out, &rest, &packs, &refs, &test_opts(0), &AppendOptions { remove: vec![], retaxonomy: HashMap::new() }).is_err());
+    verify_all(&out, &files);
+}
+
+/// A damaged footer is an error, never a panic or a huge allocation.
+#[test]
+fn corrupt_footer_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = vec![("G_1.1", b">a\nACGTACGTAC\n".to_vec())];
+    let genomes = write_inputs(dir.path(), &files);
+    let out = dir.path().join("t.gcz");
+    build_archive(&genomes, &plan_packs(&genomes, None, &PlanOptions::default()), &out, &test_opts(0)).unwrap();
+    let clean = std::fs::read(&out).unwrap();
+    let n = clean.len();
+    for off in 0..40 {
+        for bit in [0x01u8, 0x80] {
+            let mut b = clean.clone();
+            b[n - 40 + off] ^= bit;
+            std::fs::write(&out, &b).unwrap();
+            // bytes 36..40 are reserved; everything else must be detected
+            let r = Archive::open_quiet(&out);
+            assert_eq!(r.is_err(), off < 36, "footer byte {off}");
+        }
+    }
+    // truncation
+    std::fs::write(&out, &clean[..n - 7]).unwrap();
+    assert!(Archive::open_quiet(&out).is_err());
+}
+
+/// A failed build must leave an existing archive untouched and no temporary file behind.
+#[test]
+fn failed_build_keeps_existing_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = vec![("G_1.1", b">a\nACGTACGTAC\n".to_vec()), ("G_2.1", b">b\nACGTACGTAA\n".to_vec())];
+    let genomes = write_inputs(dir.path(), &files);
+    let packs = plan_packs(&genomes, None, &PlanOptions::default());
+    let out = dir.path().join("t.gcz");
+    build_archive(&genomes, &packs, &out, &test_opts(0)).unwrap();
+    let clean = std::fs::read(&out).unwrap();
+    std::fs::remove_file(dir.path().join("G_2.1.fna")).unwrap();
+    assert!(gcompress::plan::check_inputs(&genomes).is_err());
+    assert!(build_archive(&genomes, &packs, &out, &test_opts(0)).is_err());
+    assert_eq!(std::fs::read(&out).unwrap(), clean);
+    assert!(!dir.path().join("t.gcz.tmp").exists());
+}
+
+/// Accessions become file names, so the genome table must not smuggle in a path.
+#[test]
+fn rejects_unsafe_accessions() {
+    let dir = tempfile::tempdir().unwrap();
+    for bad in ["../escaped", "sub/dir", "a b", "..", "."] {
+        let t = dir.path().join("bad.tsv");
+        std::fs::write(&t, format!("{bad}\t/dev/null\ts__X\n")).unwrap();
+        assert!(read_genomes_tsv(&t).is_err(), "{bad:?} accepted");
+    }
+    let t = dir.path().join("ok.tsv");
+    std::fs::write(&t, "RS_GCF_000005845.2\t/dev/null\ts__X\nmy-genome_1.v2\t/dev/null\ts__X\n").unwrap();
+    assert_eq!(read_genomes_tsv(&t).unwrap().len(), 2);
+}

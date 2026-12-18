@@ -1,0 +1,13 @@
+set      tool               bytes      comp_s   decomp_s  comp_maxrss_kb  decomp_maxrss_kb  ok
+reps300  raw                939189661                                                       
+reps300  gzip_ncbi          270563490                                                       
+reps300  agc                243681205  237.06   5.88      2044048         867548            seq_ok
+reps300  mbgc_m1            216820813  87.66    31.56     3082516         2377404           exact
+reps300  mbgc_m3            215299270  145.66   31.47     4457960         3063180           exact
+reps300  hecate_zstd_19     225900688  50.83    2.80      3277732         939224            exact
+reps300  hecate_bwt         222855489  42.00    27.15     1700344         495744            exact
+reps300  hecate_markov      232848467  193.44   149.35    3619216         2436388           exact
+reps300  xz9_single_thread  244445960  1378.16  14.74     691104          67448             exact
+reps300  zstd19_long31      247663329  290.47   2.12      1567248         919376            exact
+reps300  zcat_parallel_16                       1.20                                        
+reps300  zcat_serial                            5.55                                        

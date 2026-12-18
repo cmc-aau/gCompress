@@ -1,0 +1,31 @@
+[package]
+name = "gcompress"
+version = "0.1.0"
+edition = "2021"
+description = "Compressed, taxonomy-aware archive format and CLI for GTDB genome assemblies"
+publish = false
+
+[lib]
+name = "gcompress"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gcompress"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+rayon = "1"
+zstd = "0.13"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+md-5 = "0.10"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+memchr = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

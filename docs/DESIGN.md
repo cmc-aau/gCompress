@@ -1,0 +1,596 @@
+# gCompress — design proposal (draft v0.1, 2026-12-18)
+
+gCompress is a lightweight **Rust** command-line tool and library, with its own storage format,
+for compressing every genome assembly in GTDB. Third-party compressors in `third_party/`
+(AGC, MBGC, MiniPhy in C++/Python; Hecate in Rust) are used only as benchmarks. No code is copied from
+them, which also avoids licence entanglement (Hecate is GPL/AGPL; AGC and MBGC are MIT-like).
+
+## 1. Requirements
+
+| # | Requirement | Target |
+|---|---|---|
+| R1 | High compression | Beat the best published GTDB number (PhyloPack: 193 GB for R226, 715k genomes) on R232 (901k); stretch goal ≤ 150 GB |
+| R2 | Decode **all** genomes, any order, as fast as reading the original files from disk | Wall time ≤ `zcat` of the NCBI `.fna.gz` files with the same thread count; output-bound, not CPU-bound |
+| R3 | Decode all genomes of a GTDB taxon | Touches only the packs holding that taxon; minutes, not hours, for the largest species |
+| R4 | Decode one genome or a list | Seconds per genome is acceptable |
+| — | Lossless | Byte-identical FASTA to the decompressed NCBI file (headers, line width, case, IUPAC) |
+
+## 2. What the data look like (GTDB R232)
+
+* 901,341 genomes, 3.23 Tbp, mean 3.58 Mb, mean 153 contigs (138 M contigs total).
+* 199,923 species. **15.5% of genomes are singleton species**; species with ≥ 100 genomes hold
+  46.7% of genomes; the 53 species with ≥ 1,000 genomes hold 27.6%.
+* Format profile from 2,000 random genomes (`bench/random2000_profile.tsv`):
+  all files use 80-column lines with no irregular lines, no lowercase, no CRLF;
+  39% contain N (4×10⁻⁴ of bases); 2% contain other IUPAC codes (2×10⁻⁶ of bases);
+  headers average 125 B/contig ≈ 16.5 KB/genome (≈ 15 GB raw for R232).
+* Paths: `/srv/db/gtdb/genomes/ncbi/release232/genome_dirs.tsv`; the taxonomy join is in
+  `data/gtdb_r232/gtdb_r232_genomes.tsv` (accession, fna.gz path, GTDB taxonomy).
+
+**Implication.** Within-species redundancy compresses to ~30 KB/genome (see §3), so the ~700k
+non-representative genomes cost only tens of GB. The ~200k species representatives (~700 Gbp of
+largely novel sequence) cannot be matched against anything closer than a congener. At ~1.9 bits/base
+they alone are ~160 GB. **That novel sequence, not the redundancy, sets the archive size.** Two levers
+matter most:
+(a) a good entropy coder for unmatched bases, and (b) grouping congeneric species so that partial
+matches at 80–95% ANI are exploited.
+
+## 3. Smoke-test benchmark (16 threads; `scripts/bench_tools.sh`, results in `bench/results_*.tsv`)
+
+Full tables are in §9. Findings:
+
+1. **Within a species, MBGC wins by a wide margin.** *E. albertii* (298 genomes, 1.47 GB): MBGC `-m3` 9.7 MB (152×, 32.6 KB/genome; 7 s to compress, 3 s to decompress). MiniPhy (tree order, xz) 21.5 MB, AGC `-a` 79 MB, AGC default 110 MB, Hecate-markov 34 MB, xz-9 54 MB, zstd-19-long 96 MB.
+2. **Across unrelated species nothing helps much.** 300 random species reps (0.94 GB): every tool lands at **1.86–2.0 bits/base**. MBGC 215 MB, Hecate-bwt 223 MB, MiniPhy-xz 225 MB, Hecate-zstd 226 MB, Hecate-markov 233 MB, AGC 244 MB, NCBI gzip 271 MB. Heavier context models (Hecate-markov) do not help here.
+3. **Congeneric grouping helps a lot.** The 376 *Novosphingobium* species reps (1.38 GB) compress to **227 MB with MBGC (1.35 bits/base)**, versus zstd-19 359 MB and gzip 395 MB. GTDB species within a genus share enough sequence for long-range matching to pay off. Packing small species by genus is therefore a first-order design decision.
+4. **Ordering matters for windowed coders, not for MBGC.** xz on *E. albertii*: random 59.2 MB, accession 53.8 MB, PhyloPack 43.7 MB. MBGC: 9.57 / 9.71 / 9.56 MB, flat because it matches against every earlier genome in the batch. Ordering will matter again for gCompress's random-access mode (anchors) and for where packs are cut.
+5. **Line breaks hurt LZ coders.** MiniPhy runs `seqtk seq -U` (one line per sequence, uppercase), so its output is *not* byte-exact. That accounts for most of its 2× xz advantage over our raw-FASTA xz runs. gCompress strips layout into its own stream (§4.3).
+6. **Decode speed.** MBGC decodes *E. albertii* at ~490 MB/s (redundant sequence is cheap) but the diverse reps at only ~30 MB/s (literal coding dominates). Parallel `zcat` of the original files, warm cache, 16 threads: 1.95 s for 1.47 GB. So R2 will be won or lost on the diverse fraction, and it needs parallelism across packs.
+
+**Size estimate for R232 (rough).** Species reps: 654.7 Gbp. At 1.86 bpb (random grouping) that is ~152 GB; at 1.35 bpb (genus grouping, if *Novosphingobium* is typical) ~110 GB. Non-reps: 701k genomes at ~30–60 KB each is ~20–40 GB. Headers: <1 GB. **Expected total ≈ 130–190 GB, against PhyloPack's reported 193 GB for R226 (715k genomes).** Beating that needs (a) genus- and family-aware packing and (b) a literal coder at least as good as MBGC's. Hecate's results suggest high-order CM alone buys little.
+
+So an **MBGC-style matcher** (minimizer index over everything already encoded in a pack, with
+reverse-complement matches) is the right core. Wins over the state of the art should come from
+**packing by GTDB taxonomy**, **byte-exact but layout-free sequence streams**, and **pack-parallel decoding**.
+
+## 4. Archive format (`.gcz`)
+
+A single file, append-friendly (zip-like footer), made of independent **packs** plus a **catalogue**.
+
+```
+┌ superblock: magic "GCZ1", format version, flags
+├ pack 0 ┐
+├ pack 1 │  each independently decodable (except an optional dependency on one reference pack)
+├ …      ┘
+├ catalogue (zstd): genome table, taxonomy table, pack table, string pools
+└ footer: catalogue offset/len, xxh3 checksum, version
+```
+
+### 4.1 Catalogue (always loaded; ~tens of MB for 900k genomes)
+* **genomes**: accession, pack id, index within pack, #contigs, length, md5 of decompressed FASTA, GTDB taxon id, flags (species rep).
+* **taxonomy**: GTDB taxon string → id; per-rank tables, so a taxon query becomes a set of genome ids and then a set of packs.
+* **packs**: file offset, length, #genomes, raw bases, codec id/params, optional reference-pack id.
+* Taxon queries never rely on packs lining up with taxa. A new GTDB release can remap the taxonomy in the catalogue without rewriting packs.
+
+### 4.2 Pack = a group of related genomes
+* **Grouping**: by GTDB species. A large species is split into chunks of ≤ `max_pack_bases` (default ~2 Gbp ≈ 500 genomes). Small and singleton species are pooled up the taxonomy (genus → family → order) until a pack reaches a minimum size, keeping congeners adjacent. This is MiniPhy's "dustbin" idea, guided by GTDB taxonomy instead of a fresh tree.
+* **Order within a pack**: species representative first, then genomes in a tree or nearest-neighbour order. Candidates:
+  (a) GTDB taxonomy, then accession (free; baseline);
+  (b) the GTDB bac120/ar53 trees, which contain only species reps, so they order *between* species but not within;
+  (c) **PhyloPack** (skeleton tree plus placement; its authors report ~7 KB/genome with MBGC on ATB);
+  (d) an in-house MinHash nearest-neighbour or greedy-TSP order in Rust.
+  The order is computed at build time and stored in the catalogue, so it can be swapped without a format change. (c) is the reference ordering to beat; see §9.
+* ~1,500–3,000 packs for R232, giving ample parallelism for R2.
+
+### 4.3 Streams inside a pack (separately coded, NAF/Hecate-style)
+| Stream | Content | Coding |
+|---|---|---|
+| directory | per-genome: #contigs, line width, offsets into the other streams | varint + zstd |
+| headers | contig header lines, tokenised (accession prefix + numeric suffix delta, description remainder) | field-wise + zstd with a per-pack dictionary |
+| lengths | contig lengths | varint + zstd |
+| exceptions | runs of N / other IUPAC / lowercase (position, length, symbol) | varint + zstd |
+| sequence | ACGT as 2-bit symbols, all contigs of all genomes concatenated | **gseq codec** (below) |
+
+### 4.4 `gseq` sequence codec (M3, extended in M4: `gcompress/src/gseq/`)
+The pack's SEQ stream (all residues of all genomes, in pack order) is one gseq payload, codec id 2, magic `GSQ3`.
+1. **Split** (`mod.rs`, in place): ACGT/acgt become a 2-bit symbol stream. Runs of any other byte (N, IUPAC, `*`, …) are
+   removed and stored as (gap, run length, byte). Lowercase acgt is stored as case runs. Both lists are zstd-19 compressed.
+2. **Matcher** (`matcher.rs`, encoder only): every 8th position of the already-parsed prefix is indexed by a
+   **spaced seed**: span 20, every third position ignored, weight 14. The pattern is palindromic, so the same key serves
+   reverse-complement lookups, and it tolerates codon-wobble substitutions. The table is bucketed, 8 slots, newest first,
+   with a 32-bit fingerprint per entry. At each position the parser considers
+   (a) **rep** matches on the 4 most recently used alignment diagonals (SNPs; alternation between references);
+   (b) forward and **reverse-complement** seed hits, extended exactly forwards and backwards into the pending literal run;
+   (c) M4: **jumps**, length-0 matches that only move the literal predictor to a new diagonal. A jump is tried when the current
+   diagonal predicted < 12 of the last 16 literals. It is taken if a seed's diagonal (or an older cached one, re-tested every
+   16th position) agrees with ≥ 44 of the next 64 bases and beats the current diagonal by ≥ 8. This is how
+   70–90%-identity homologues from congeners are used: k-mer matchers never find exact matches there.
+   Matches are classified as *rep j*, *near* (shift of the last diagonal by ≤ 64 kb) or *far*, and scored as
+   2 × bases − estimated bits. Minimum lengths are 12 (rep), 12 (near) and 24 (far).
+3. **Token coding**: binary arithmetic coder (12-bit probabilities, carry-less 32-bit range). For each token:
+   literal-run length (3 contexts); jump flag; kind (rep / near / far; rep index in unary); near shift or far distance;
+   length (log-bucket plus mantissa number coder per kind; none for jumps).
+4. **Literal model** (`lit.rs`): each base is two binary decisions with a logistic mix of order-8 direct, order-12 hashed
+   (2^18), order-4, a bias, and the **diagonal predictor**, i.e. the base aligned on the newest diagonal. The predictor's
+   probability is learned per 8-prediction hit history. The second bit also uses it after a first-bit miss (transitions
+   A↔G and C↔T keep the low bit). Mixer weights are selected by node × predictor confidence × first-bit hit/miss. The predictor
+   switches itself off at chance level (≤ 4 of the last 16 right) until the next match or jump, which saves ~25% of literal
+   decode time in novel sequence with no loss in ratio. Tables use 32-byte buckets with next-base prefetch.
+5. **Blocks and anchor mode** (M4, R4): the symbol stream is a list of blocks, each with its own coder state. By default a
+   pack is one block. With `build --anchors N`, block 0 holds the first N genomes and every later genome is its own block that
+   may reference only the anchors and itself: matches, rep/near geometry and predictor references are all confined to that
+   scope. A genome then decodes from the anchors plus itself.
+6. **Decoder** = token decoding plus copies; no index. `GseqStream::decode_ranges` decodes only what a set of residue
+   ranges needs: with anchors, the anchors plus the wanted blocks; otherwise the single block, stopping right after the last
+   wanted symbol. `extract` uses it automatically when fewer than half of a pack's genomes are requested.
+
+### 4.5 Reference packs (implemented in M5 for `append`)
+A pack may name one **reference pack**. Its sequence stream then matches against that pack's 2-bit symbols, which form a
+prefix that is indexed but never coded (gseq `GSQ4` stores the prefix length and its xxh3). A reference pack never has a
+reference itself (depth 1, checked when the catalogue is read). Decoding a pack decodes its reference first. Full
+extraction runs one task per reference root, decoding the root once and its dependants in parallel. `build` makes no
+references; `append` uses them so that new genomes are coded against their old relatives (§13.3).
+
+## 5. CLI sketch
+
+```
+gcompress build   --genomes genomes.tsv --taxonomy gtdb_taxonomy.tsv -o gtdb_r232.gcz [--threads 64]
+gcompress append  gtdb_r232.gcz --genomes new.tsv          # new packs + new catalogue
+gcompress extract gtdb_r232.gcz --all       -O out_dir/  [--gzip] [--threads 64]
+gcompress extract gtdb_r232.gcz --taxon "g__Escherichia" -O out_dir/
+gcompress extract gtdb_r232.gcz --genome GCF_000005845.2 [--genome …] [--list ids.txt] [-o -]
+gcompress stream  gtdb_r232.gcz [--taxon …]  > all.fna     # concatenated stream, any order
+gcompress list    gtdb_r232.gcz [--taxon …] [--long]
+gcompress verify  gtdb_r232.gcz                            # md5 of every genome vs catalogue
+gcompress stats   gtdb_r232.gcz
+```
+The library crate exposes `Archive::open`, `par_iter_genomes()` and `genomes_in_taxon()`, so
+downstream Rust tools can consume all genomes in memory without writing 3 TB of files. That is the fastest way to meet R2.
+
+## 6. Crate layout and dependencies
+* Workspace: `gcompress-core` (format, catalogue, codecs), `gcompress` (CLI).
+* Dependencies: `clap`, `rayon`, `zstd`, `memmap2`, `xxhash-rust`, `flate2` (zlib-ng backend) or `libdeflater` for gz input/output, `md-5`, `anyhow`/`thiserror`, `serde` + `bincode` (or hand-rolled) for the catalogue. The FASTA parser is our own, for speed and exact layout capture.
+* The CM/arithmetic coder and minimizer matcher will be written in-house; Hecate's ideas are acceptable to borrow, its code is not (licence).
+
+## 7. Milestones
+| M | Deliverable | Exit criterion |
+|---|---|---|
+| M0 ✔ | third-party tools built; survey; smoke benchmark | this document |
+| M1 ◐ | Stratified benchmark subset (~20k genomes: big species, mid species, singleton-rich genera); baselines for all tools incl. MiniPhy and PhyloPack+MBGC; **packing experiment** (species vs genus vs family pooling of reps, pack-size sweep); cold-cache `zcat` baseline for R2 | reproducible `bench/` targets; chosen packing rule |
+| M2 ✔ | Rust skeleton (`gcompress/`): container, catalogue, packing by taxonomy, exact FASTA round-trip, **zstd-long sequence codec** as a placeholder | R2–R4 working end-to-end; byte-exact verify on the subset |
+| M3 ✔ | `gseq` codec: matcher (fwd/RC/rep/near), arithmetic-coded tokens, CM literal coder with diagonal predictor | within 10% of MBGC on species packs → **1–8% smaller than MBGC** on every test set (§11) |
+| M4 ✔ | Divergent-homologue matching (spaced seeds, jumps, transition-aware predictor); blocks + anchor mode + partial decode for R4; build memory halved | **10–12% smaller than MBGC** on the pooled rep packs; 9.6% smaller than MiniPhy and 5.4% smaller than MBGC on reps300 (§12); R2 met (§12.4) |
+| M5 ✔ | Full R232 build; tuning of pack size and ordering; `append` for R233 | **R232: 901,341 genomes, 3.28 TB → 133.4 GB (24.6×), verified** (§13) |
+
+## 8. Open questions for the user
+1. **Losslessness**: byte-identical to the NCBI `.fna` (recommended; cheap given §2), or is canonical FASTA plus headers enough?
+2. **R2 definition**: is the target "write every genome as an individual `.fna(.gz)` file", or "stream/iterate all genomes into a program"? Writing 3.2 TB of files will be I/O-bound whatever the codec.
+3. **Incremental releases**: should R233 be appendable to an R232 archive, or is a full rebuild per release fine?
+4. **Scope**: genomic FASTA only, or also proteins/genes (`prodigal/` outputs) later?
+5. **Pack size versus single-genome latency** (R4): is ~1–5 s per genome acceptable?
+
+## 9. Benchmark tables
+Setup: 96-core host, 16 threads unless noted, inputs on NFS (`/srv/projects1`), page cache warm.
+"ok" means a byte-exact round trip; AGC was checked on sequence content only.
+Sources: `bench/results_*.tsv`, `bench/order_results_ealbertii.tsv`, MiniPhy `third_party/miniphy/output/asm/`.
+
+**E. albertii (species, 298 genomes, 1,474 MB raw)**
+
+| Tool | Size (MB) | × vs raw | KB/genome | Compress (s) | Decompress (s) | Exact |
+|---|---|---|---|---|---|---|
+| NCBI gzip (as distributed) | 433.7 | 3.4 | 1,455 | – | 8.6 serial / 1.95 ×16 zcat | – |
+| MBGC 2.1.6 `-m 3` | **9.7** | **152** | **32.6** | 6.9 | 3.0 | yes |
+| MBGC 2.1.6 `-m 1` | 11.8 | 125 | 39.5 | 2.9 | 3.0 | yes |
+| MiniPhy (attotree order, seqtk-normalised, xz -9) | 21.5 | 69 | 72.2 | 1,432 (whole run, both sets) | – | no (layout) |
+| Hecate 1.0 `-M markov` (concatenated) | 33.9 | 43 | 114 | 298 | 282 | yes |
+| xz -9, PhyloPack order | 43.7 | 34 | 147 | ~1,600 | – | yes |
+| xz -9, accession order | 53.8 | 27 | 181 | 1,608 | 5.6 | yes |
+| xz -9, random order | 59.2 | 25 | 199 | ~1,600 | – | yes |
+| AGC 3.2.5 `-a` (adaptive) | 78.9 | 19 | 265 | 36.8 | 6.2 | seq |
+| zstd -19 --long=31 | 96.2 | 15 | 323 | 249 | 2.7 | yes |
+| AGC 3.2.5 default | 110.0 | 13 | 369 | 78.4 | 5.9 | seq |
+| Hecate 1.0 `-M zstd:19` | 177.9 | 8.3 | 597 | 46.4 | 4.2 | yes |
+| Hecate 1.0 `-M bwt` | 231.2 | 6.4 | 776 | 173.5 | 36.6 | yes |
+
+MBGC `-m 3` with different orders: accession 9.71 MB, PhyloPack 9.56 MB, random 9.57 MB.
+
+**300 random species representatives (939 MB raw)**
+
+| Tool | Size (MB) | bits/base | Compress (s) | Decompress (s) | Exact |
+|---|---|---|---|---|---|
+| MBGC `-m 3` | **215.3** | 1.86 | 145.7 | 31.5 | yes |
+| MBGC `-m 1` | 216.8 | 1.87 | 87.7 | 31.6 | yes |
+| Hecate `-M bwt` | 222.9 | 1.92 | 42.0 | 27.2 | yes |
+| MiniPhy (xz -9, normalised) | 225.3 | 1.94 | – | – | no (layout) |
+| Hecate `-M zstd:19` | 225.9 | 1.95 | 50.8 | 2.8 | yes |
+| Hecate `-M markov` | 232.8 | 2.01 | 193.4 | 149.4 | yes |
+| AGC default | 243.7 | 2.10 | 237.1 | 5.9 | seq |
+| xz -9 (raw FASTA) | 244.4 | 2.11 | 1,378 | 14.7 | yes |
+| zstd -19 --long=31 | 247.7 | 2.14 | 290.5 | 2.1 | yes |
+| NCBI gzip | 270.6 | 2.33 | – | 5.6 serial / 1.2 ×16 zcat | – |
+
+**376 *Novosphingobium* species representatives (1,384 MB raw)**: MBGC `-m 3` 226.9 MB (**1.35 bits/base**, 148 s); zstd -19 358.6 MB; NCBI gzip 395.3 MB.
+
+## 10. M1 results (2026-12-18)
+
+Scripts: `scripts/m1_partitions.py` (generates partitions), `scripts/m1_run_packs.sh` (MBGC `-m 3` per pack, sizes summed).
+Results: `bench/m1/*/results.tsv`. MBGC stands in for the eventual gseq codec: it is the best existing
+matcher, so these numbers rank packing rules, not gCompress itself.
+
+### 10.1 Packing the diverse fraction (species representatives of one GTDB order)
+
+Every strategy covers the same genomes. Pooling uses a 200 Mbp minimum; family/order packs are capped at 2 Gbp.
+
+| Strategy | o__Campylobacterales (1,516 reps, 3.02 Gbp) | | o__Cytophagales (1,916 reps, 9.16 Gbp) | |
+|---|---|---|---|---|
+| | packs / MB | bits/base | packs / MB | bits/base |
+| each genome alone | 1,516 / 711.8 | 1.89 | 1,916 / 2,223.5 | 1.94 |
+| random order, pooled | 15 / 622.1 | 1.65 | 45 / 2,177.1 | 1.90 |
+| one pack per genus | 137 / 488.8 | 1.30 | 321 / 1,782.5 | 1.56 |
+| genera pooled (taxonomy order) | 12 / 484.2 | 1.28 | 30 / 1,774.9 | 1.55 |
+| one pack per family | 26 / 481.3 | 1.28 | 25 / 1,779.2 | 1.55 |
+| whole order | 2 / 481.5 | 1.28 | 5 / 1,774.8 | 1.55 |
+| **GTDB-tree leaf order, pooled** | 15 / **478.7** | **1.27** | 45 / **1,772.5** | **1.55** |
+
+* Taxonomic grouping cuts the diverse fraction by **33% (Campylobacterales) and 20% (Cytophagales)** compared with storing genomes independently. Random pooling recovers only a small part of that.
+* **Nearly all the gain comes from putting congeners together.** Family- or order-level packs add < 1%. Packs can therefore stay small, which is good for R4, as long as they never split a genus without need.
+* GTDB-tree leaf order is marginally best (0.1–1%); taxonomy order is a fine default.
+
+### 10.2 Pack size and order inside a big species (2,000 random *E. coli*, ≈ 10 Gbp)
+
+| Genomes per pack | accession order: MB (KB/genome) | PhyloPack order: MB (KB/genome) | PhyloPack saving |
+|---|---|---|---|
+| 50 | 226.0 (113) | 138.5 (69) | 39% |
+| 200 | 114.7 (57) | 78.1 (39) | 32% |
+| 1,000 | 60.4 (30) | 51.1 (26) | 15% |
+| 2,000 | 49.6 (25) | 46.6 (23) | 6% |
+
+* For big species, **both pack size and order matter.** Shrinking packs from 2,000 to 200 genomes costs 2.3× in accession order but only 1.7× in PhyloPack order.
+* This sets R4's trade-off: smaller packs mean faster single-genome access. Phylogenetic ordering within species is needed to make small packs affordable. Two routes: feed PhyloPack output through `gcompress build --order`, or later build an in-house MinHash nearest-neighbour ordering in Rust.
+
+### 10.3 Revised size estimate for R232 (MBGC-class sequence coder)
+
+* Species reps: 654.7 Gbp × 1.27–1.55 bpb ≈ **104–127 GB** (vs 152 GB with no grouping).
+* Non-representatives: 701k genomes × ~23–40 KB (depending on pack size/order) ≈ **16–28 GB**.
+* Headers, layout and catalogue: ~1 GB.
+* **Total ≈ 120–155 GB**, below PhyloPack's 193 GB for R226. This rests on two orders and one species, so the stratified full-GTDB sample planned for M1 is still needed to confirm it.
+
+### 10.4 Packing rule adopted for the skeleton
+
+`gcompress build` sorts genomes by GTDB taxonomy string, then by the optional `--order`, then by
+accession. A species ≥ `--min-pack-bases` (200 Mbp) gets its own pack(s), split evenly at
+`--max-pack-bases` (2 Gbp). Smaller species are pooled in taxonomy order until 200 Mbp.
+This is the "genera pooled" row above. Planned refinements:
+(a) never close a pool in the middle of a genus when the genus fits under the cap;
+(b) apply the order file globally (tree order across species, PhyloPack inside species);
+(c) choose max pack size from the R4 latency target once gseq exists.
+
+### 10.5 R2 throughput: 5,000 random R232 genomes not read before (`scripts/r2_throughput.sh`, `bench/r2/`)
+
+20.13 GB FASTA; NCBI `.fna.gz` total 5.86 GB; gcompress skeleton archive **1.79 GB** (zstd placeholder codec,
+11.3× vs FASTA, 3.3× smaller than the gzip files). 64 threads; inputs and outputs on NFS (`/srv/projects1`).
+
+| Operation | Time (s) | Throughput (FASTA MB/s) |
+|---|---|---|
+| zcat of original `.fna.gz`, **cold** (first read) | 140.1 | 143 |
+| zcat of original `.fna.gz`, warm page cache | 2.18 | 9,229 |
+| zcat originals → 5,000 `.fna` files | 28.5 | 705 |
+| gcompress build | 178.1 | 113 |
+| **gcompress decode all (`--null`, warm)** | **1.68** | **11,998** |
+| gcompress decode all → one stdout pipe (`| wc -c`) | 13.3 | 1,516 (single pipe is the bottleneck) |
+| **gcompress extract → 5,000 `.fna` files** | **29.2** | **689** |
+
+Reading the archive with O_DIRECT (page cache bypassed; the NFS server may still have cached it)
+takes 1.49 s (1.2 GB/s, one sequential file). Reading 200 of the original `.gz` files the same way runs
+at ~120 MB/s because of per-file latency.
+
+**Conclusion.** With warm caches, decoding beats `zcat` of the originals, and writing files is
+output-bound for both (689 vs 705 MB/s). When cold, the originals are dominated by small-file reads (143 MB/s),
+whereas the archive is one large sequential file 3.3× smaller, so R2 is met with margin. The real
+risk to R2 is M3/M4: the gseq literal coder must keep aggregate decoding well above output bandwidth
+(≥ 1–2 GB/s across 64 threads). MBGC's 30 MB/s single-stream literal decoding on diverse genomes
+must not be copied. Pack-level parallelism gives ~64× on top, but the per-thread budget is
+≥ 20–30 MB/s on the worst (all-literal) packs.
+
+## 11. M3 results: the `gseq` codec (2026-12-18)
+
+All numbers are byte-exact round trips. `gcompress codec-bench` codes one list as a single pack (seq stream only,
+headers reported separately), `scripts/m3_packs.sh` runs it over M1 pack lists, and raw logs are in `bench/m3/`.
+MBGC means `mbgc c -m 3`, including headers (≈0.3% of its output).
+
+### 11.1 Size vs MBGC
+
+| Set | Bases | MBGC -m 3 | gseq (seq + zstd headers) | Δ |
+|---|---|---|---|---|
+| *E. albertii*, 298 genomes (one species) | 1.45 Gbp | 9.70 MB | **8.91 + ~0.1 MB** | −7% |
+| reps300 (300 unrelated species reps) | 0.94 Gbp | 215 MB | **211.7 MB** + hdr | −1.5% |
+| first 20 of reps300 | 53 Mbp | 12.67 MB | 12.49 MB + hdr | −1.4% |
+| Campylobacterales reps, tree_pooled (15 packs) | 3.02 Gbp | 478.7 MB | **468.7 MB** | −2.1% |
+| Cytophagales reps, tree_pooled (45 packs) | 9.16 Gbp | 1,772.5 MB | **1,742.6 MB** | −1.7% |
+
+Bit budget, *E. albertii* (8.9 MB). Literals: 1.17% of bases, 4.0 MB (≈1.9 bits/literal). Far distances: 1.8 MB.
+Rep lengths: 1.6 MB. Other lengths: 0.6 MB. Match kinds: 0.36 MB. Literal-run lengths: 0.4 MB. Of 1.93 M matches, 74% are rep matches and 47% are RC.
+The rep cache (4 diagonals) and the near/far split were the largest single gains: 11.8 → 9.0 MB.
+In reps300, 97.6% of bases are literals at ≈1.84 bpb. The species-rep fraction is effectively literal coding.
+
+### 11.2 Literal model: table size doesn't matter, speed does
+Size sweep on reps300, as (direct order / hashed order / hashed table bits):
+8/16/16 → 211.69 MB, 10/16/20 → 211.69, 11/16/22 → 211.78, 12/20/24 → 211.72, 11/24/24 → 211.78.
+All within 0.05%. Decoding, however, drops from 22 to 12 MB/s/thread with the large (cache-missing) tables.
+The default is 8/12/18, which keeps tables at ~3 MB, L2/L3-resident.
+Speed work: bucketed tables with next-base prefetch (6.5 → 11.5 MB/s), small tables (→ 20.7), and literal-run
+tokens instead of a per-base match flag (→ 21.4).
+
+### 11.3 Whole archive (`gcompress build`, default `--seq-codec gseq`)
+
+| Set | zstd placeholder (size, build) | **gseq** (size, build) | gseq decode `--null` | gseq extract → files |
+|---|---|---|---|---|
+| combo (974 genomes, 3.80 GB, 13 packs) | 615 MB, 150 s | **474 MB**, 43 s (16 t) | 13.0 s (13 packs → ≤13-way parallel) | 12.9 s |
+| R2 sample (5,000 random genomes, 20.13 GB, 58 packs) | 1,787 MB, 178 s | **1,276 MB** (15.8×, 0.516 bpb), 73 s (32 t) | 1 t: 357 s (56 MB/s); 32 t: 18.9 s (1.07 GB/s); 58 t: 14.8 s (1.36 GB/s) | **26.6 s** (vs zcat→files 28.5 s) |
+
+* An independent check (gcompress extract vs `zcat` of each original, MD5) gave 974/974 identical; `verify` passed on both archives.
+* **R2:** decoding the whole R2 sample is 7× faster than reading the original `.gz` files cold (140 s), and extracting to
+  files matches `zcat`→files: both are output-bound. Per-thread decoding is 20–25 MB/s on all-literal packs and
+  ~350 MB/s on redundant species packs.
+* **R4:** a single genome currently costs a whole-pack decode, ≈10 s for a 2 Gbp literal-heavy pack. This is the target for anchor mode.
+* **Build memory** is the main operational issue: 58 GB peak RSS at 32 threads on the R2 sample, i.e. up to ~6–8 GB per
+  2 Gbp pack (FASTA, residues, symbols, index). For M4: free the FASTA after parsing, and use u32 symbols-to-index slots.
+
+### 11.4 What this means for R232
+The archive cost is dominated by the species representatives: 654.7 Gbp at the M1 genus/tree-pooled rate of 1.24–1.52 bpb
+gives ≈ 100–125 GB. Redundant species add only ≈ 20–40 KB per extra genome (≈ 15–28 GB). The estimate stays at
+**≈ 120–150 GB**, versus 193 GB reported for PhyloPack+MBGC on R226. The remaining big lever is better use of
+*divergent* homologues (70–90% identity) within a genus. k = 24 exact seeds barely touch them, and pooling plus the diagonal
+predictor recovered only ~2% so far. Candidates for M4: spaced or shorter seeds restricted to the genus anchor,
+alignment-guided "near" chains, and a second diagonal predictor.
+
+## 12. M4 results: divergent homologues, anchor mode, memory (2026-12-18)
+
+Same harness as §11, using `codec-bench`, `scripts/m3_packs.sh` and `gcompress build`. Logs are in `bench/m3/m4*.txt`. All results are byte-exact.
+
+### 12.1 Size
+
+| Set | MBGC -m 3 | MiniPhy | gseq M3 | **gseq M4** | M4 vs MBGC |
+|---|---|---|---|---|---|
+| *E. albertii*, 298 genomes | 9.70 MB | 21.5 MB | 8.91 MB | **8.86 MB** | −8.6% |
+| reps300 (unrelated reps) | 215 MB | 225 MB | 211.7 MB | **203.4 MB** | −5.4% |
+| Campylobacterales reps, tree_pooled | 478.7 MB | – | 468.7 MB | **428.3 MB** | −10.5% |
+| Cytophagales reps, tree_pooled | 1,772.5 MB | – | 1,742.6 MB | **1,556.1 MB** | −12.2% |
+| combo archive (974 genomes) | – | – | 474.1 MB | **447.5 MB** | |
+| R2 archive (5,000 random genomes) | – | – | 1,275.9 MB | **1,210.4 MB** (16.6×, 0.49 bpb) | |
+
+Gains are largest where congeners share a pack (pooled reps: −9 to −11% vs M3). They are smaller in the sparse R2 sample
+and in single-species packs, where exact matches already dominate.
+
+### 12.2 What each step bought (Campylobacterales pack 3, 90 reps, 200 Mbp; M3 = 34.81 MB)
+
+| Step | Size | Encode |
+|---|---|---|
+| M3 (k = 24 contiguous, no jumps) | 34.81 MB | 32 s |
+| + jumps with k = 24 seeds | 34.87 | 71 s (seeds too rare: no gain) |
+| k = 16 seeds, no jumps | 33.62 | 32 s |
+| k = 16 + jumps | 32.82 | 62 s |
+| k = 14 + jumps, min_rep 12 | 32.12 | 81 s |
+| + transition-aware second bit | 31.93 | 81 s |
+| contiguous k = 12 | 31.61 | 162 s |
+| **spaced span 20 / weight 14** (default) | **31.38** | 75 s |
+| spaced span 20, step 4 (2× index memory) | 31.23 | 87 s |
+| rate-limited cached-diagonal jump tests | 31.41 | 49 s |
+| predictor off-switch at chance level | **31.24** | 47 s |
+
+* Minimum rep length 12 beat 6. With the predictor running, short rep tokens (~10 bits each) cost more than predicted literals.
+* Packing strategy re-checked with the M4 codec (Campylobacterales): tree_pooled 430.5 MB, family 433.0, genus_pooled 433.0,
+  order (2 packs of 1.5 Gbp) 435.7. Bigger pools don't help, so the packing rule stays.
+
+### 12.3 Anchor mode (R4) — implemented, off by default
+
+| Set | anchors | size | single-genome decode (middle / last) |
+|---|---|---|---|
+| *E. albertii* 298 genomes | off | 8.80 MB | 1.85 / 2.53 s (early stop) |
+| | 64 | 13.98 MB (+59%) | 1.25 s |
+| | 32 | 17.92 MB (+104%) | 0.90 s |
+| | 4 | 44.33 MB (5×) | 0.46 s |
+| Campylobacterales pack 3 | off | 31.38 MB | 4.7 / 9.5 s |
+| | 64 | 33.27 MB (+6%) | 4.8 / 6.6 s |
+| | 16 | 40.48 MB (+29%) | 1.7 s |
+
+In a species pack each genome compresses against its nearest relatives, and a fixed anchor set cannot stand in for them.
+Latency gains of 2–5× cost 1.6–5× in size, so anchor mode stays an option (`build --anchors N`) for latency-critical
+deployments. **Early stop** is the default R4 path instead: a single-block pack decodes only up to the requested genome. On the R2
+archive this gives 0.9–2.3 s per genome, down from ~10 s for a whole-pack decode. Better options for M5 are smaller packs with
+phylogenetic order, or anchors chosen as pack medoids.
+
+### 12.4 Throughput and memory (R2 sample, 20.13 GB)
+
+| | M3 | **M4** |
+|---|---|---|
+| build (32 threads) | 73 s, 58 GB peak RSS | 97–109 s, **32.5 GB** peak RSS |
+| decode `--null`, 32 / 64 threads | 18.9 s / 14.8 s | **16.5 s (1.22 GB/s) / 12.0 s (1.68 GB/s)** |
+| extract → 5,000 files, 32 threads | 26.6 s | 29.7 s (zcat → files: 28.5 s; output-bound) |
+| verify | 20.3 s | 26.1 s |
+| per-thread literal decode (all-literal) | 21.4 MB/s | 19.2–20.0 MB/s |
+| single genome (`extract --genome`) | ~10 s | 0.9–2.3 s |
+
+* **Memory:** genomes are now streamed into the pack and dropped after parsing, residues are converted to symbols in place,
+  and residues are joined in place on decode. Peak build memory is ≈ 2.2 bytes per residue of each pack in flight
+  (symbols 1 + index ≈ 1.07 + tokens). Decoding needs one buffer of the pack's residues.
+* **Encode speed** on literal-heavy data is 2.4–4.3 MB/s per thread (6.8 in M3), and 37 MB/s on species packs. At R232 scale that
+  is roughly 655 Gbp of reps / 3 MB/s ≈ 60 core-hours plus the redundant species (fast), so a full build takes a few hours on 64 cores.
+* Independent check: all 974 combo genomes extracted with M4 match `zcat` of the originals (MD5); `verify` passed on both archives.
+
+### 12.5 Revised R232 estimate
+Species reps at the pooled-pack rates of 1.13–1.36 bpb (Campylobacterales, Cytophagales) give 654.7 Gbp → **93–111 GB**.
+Non-representatives add ≈ 14–28 GB, and headers/layout/catalogue ≈ 1 GB. **Total ≈ 110–140 GB**, against 193 GB reported for
+PhyloPack+MBGC on R226. The next steps are M5's stratified full-GTDB sample, which tests this on all phyla, then the full build.
+
+## 13. M5: full-GTDB ordering, pack-size tuning, append, full R232 build (2026-12-18)
+
+Logs are in `bench/m5/`. The input is the R232 genome table with GTDB genome sizes
+(`data/gtdb_r232/gtdb_r232_genomes_sized.tsv`): 901,341 genomes, 3,226.8 Gbp, 199,923 species.
+
+### 13.1 Ordering (`gcompress order`)
+`order` writes an accession list for `build --order`:
+* **Species** are written in leaf order of their genomes in the GTDB bac120 and ar53 trees (i.e. by their representative).
+  The planner places each species at its first listed genome, so pooled packs hold phylogenetic neighbours rather than
+  alphabetical genera.
+* **Genomes within a species** are written in leaf order of an average-linkage tree on MinHash distances
+  (k = 21, 1,000-hash bottom sketches, canonical k-mers). Species with more than 1,500 genomes are first split by recursive
+  bisection around two distant pivots. At each merge the two subtrees are flipped so the closest leaves meet.
+  `--min-species-bases` limits sketching to species that will be split across packs, where ordering matters.
+
+| Test | accession order | MinHash order | PhyloPack order |
+|---|---|---|---|
+| *E. coli* 2,000 genomes, packs of 400 | 80.4 MB | 59.4 MB (−26%) | 59.1 MB |
+| *E. coli* 2,000 genomes, packs of 200 | 109.7 MB | 75.0 MB (−32%) | 73.7 MB |
+
+| Campylobacterales, all 14,392 genomes (25.9 GB) | archive |
+|---|---|
+| taxonomy (alphabetical) + accession | 753.1 MB |
+| + MinHash order within every species | 747.0 MB (−0.8%) |
+| + MinHash order within species > 2 Gbp only | 748.2 MB (−0.7%) |
+| **+ tree order of species** + MinHash (all species) | **724.9 MB (−3.7%)** |
+
+The *E. coli* gains are large because big species are split across packs, and the order decides which genomes share a pack.
+In the Campylobacterales test, tree order of species is what counts. Taxon queries are unaffected: *Helicobacter*
+(2,903 genomes) took 7.0 s against 7.4 s, and Arcobacteraceae 6.8 s against 6.0 s.
+Cost on full R232: 33 min and 4.2 GB RAM (sketching species > 2 Gbp: 1.23 Tbp at 620 MB/s from NFS).
+
+### 13.2 Pack size (Campylobacterales, tree order)
+
+| min_pack_bases / max_pack_bases | packs | size | build (32 threads, shared machine) |
+|---|---|---|---|
+| 100 M / 2 G | 113 | 734.6 MB | 147 s |
+| **200 M / 2 G** (default) | 67 | 724.9 MB | 63 s (64 threads) |
+| 400 M / 2 G | 41 | 719.5 MB (−0.7%) | 148 s |
+| 1 G / 2 G | 23 | 712.4 MB (−1.7%) | 383 s |
+| 200 M / 1 G | 74 | 728.5 MB | 126 s |
+| 200 M / 4 G | 64 | 721.4 MB (−0.5%) | 228 s |
+
+Larger pools gain up to 1.7%, but build more slowly (big pooled rep packs are a long single-thread tail) and make single
+genomes slower to reach (R4). Larger maximum packs need proportionally more build memory. The defaults stay.
+
+### 13.3 `append` (R233 updates)
+`gcompress append ARCHIVE -g NEW_RELEASE.tsv [--prune] [--remove LIST]` updates an archive in place:
+* Genomes whose accession is not yet in the archive are planned (same packing rules) and encoded into **new packs**,
+  written after the current end of the file and followed by a new catalogue and footer. Existing packs are not touched.
+  On any error the file is truncated back to its old length. If the process is killed instead, the old footer is still
+  in the file: `open` finds the last complete footer, ignores the unfinished tail with a warning, and the next `append`
+  or `gcompress repair` removes it (§14). The archive is locked while an append runs.
+* Genomes already in the archive take the taxonomy given in the TSV (reclassification is a catalogue edit).
+* `--prune` drops archive genomes that are absent from the TSV, and `--remove` drops listed ones. Only their catalogue
+  entries go; their bytes stay in their packs until a rebuild. Unused taxonomy strings are dropped.
+
+**Reference packs.** Each new genome gets a *home*: the existing pack of its nearest old relative, i.e. the nearest old
+genome of the same species in the order file from `gcompress order` run on the new release. Without one, or for a new
+species, the home is the old pack holding most of its species, failing that genus, then family. Genomes sharing a home form
+new packs that reference that pack. Genomes with no old relative in their family are planned as in `build`.
+`--no-reference` keeps every pack independent.
+
+Simulated update: build Campylobacterales from the oldest 85% of accessions (12,233 genomes), then append the newest 15%
+(2,159 genomes, 3.8 Gbp; 86% of the bases are in species already present):
+
+| | size | append time (32 threads, shared machine) |
+|---|---|---|
+| base archive (85%) | 622.6 MB | |
+| append, no references (20 new packs) | 782.6 MB (+8.0% vs fresh) | 105 s |
+| append, one reference per pooled pack (20 packs) | 765.8 MB (+5.6%) | 176 s |
+| **append, packs grouped by home pack** (54 packs, 53 with a reference) | **726.3 MB (+0.2%)** | 118 s, 48 GB peak |
+| fresh build of 100% | 724.9 MB | |
+
+Cost of references: extracting everything took 19.7 s against 15.3 s for the fresh archive, because each of the 53 referenced
+packs is decoded before its dependants. A single new genome took up to 7.6 s, since its home pack is decoded in full.
+Removed genomes still take space until a rebuild, so `append` serves between releases. A periodic full rebuild keeps
+packs balanced and drops the dead bytes.
+
+### 13.4 Full GTDB R232 build
+
+`bench/m5/run_r232.sh` runs `order` (species in tree order; MinHash order within species > 2 Gbp), then `build -t 48`, then
+`verify -t 48`. The machine was shared (load 45–105 of 96 cores).
+
+| | |
+|---|---|
+| genomes / species / packs | 901,341 / 199,923 / 8,946 |
+| FASTA (uncompressed) | 3,284.1 GB (3,226.8 Gbp) |
+| **archive** | **133.43 GB: 24.6×, 0.331 bits per base, 148 KB per genome** |
+| sequence / headers / lengths+layout | 132.38 GB / 0.765 GB / 0.254 GB |
+| order | 33 min, 4.2 GB RAM |
+| build | 2 h 18 min wall, 106 GB peak RSS (48 threads, 395 MB/s input) |
+| verify: decode all + MD5 | **17.4 min = 3.14 GB/s** (48 threads), 26.8 GB peak; all 901,341 genomes OK |
+| single genome (`extract --genome`) | 0.9 / 1.8 / 4.7 s (three genomes) |
+| taxon (`g__Campylobacter_D`, 6,734 genomes, 11.6 GB) | 6.8 s (1.7 GB/s) |
+| open + list a species | 0.38 s |
+
+Where the bytes go:
+
+| packs | count | FASTA | archive | ratio |
+|---|---|---|---|---|
+| pooled small species (< 200 Mbp each; hold 660.7 GB of species representatives) | 6,914 | 1,423.8 GB | 121.21 GB | 11.7× |
+| single-species packs (200 Mbp – 2 Gbp) | 2,032 | 1,860.3 GB | 12.19 GB | 152.6× |
+| (subset: packs with > 80% representative bytes) | 818 | 149.1 GB | 22.52 GB | 6.6× |
+
+91% of the archive is the pooled packs, i.e. the ~200k species representatives and their few relatives. The 280k genomes of
+the 105 largest species (1.23 Tbp) cost only a few GB. The total is at the low end of the M4 estimate (110–140 GB) and well
+below the 193 GB reported for PhyloPack+MBGC on the smaller R226. Requirements:
+* R1: 24.6× overall.
+* R2: the whole release decodes at 3.1 GB/s on 48 threads, faster than reading 3.3 TB of FASTA from this NFS.
+* R3: whole genera in seconds.
+* R4: single genomes in 1–5 s.
+
+Further gains must come from the representatives (§12.2). Options: larger pools (−1.7% at min 1 Gbp, §13.2), and
+stronger divergent-homologue modelling.
+
+## 14. Review fixes (2026-12-18)
+
+A full review ([REVIEW.md](REVIEW.md)) found no codec asymmetry but several ways to lose or lock out an archive, and two
+cheap decode speedups. This section records what was changed. No format change: archives written before these fixes
+read as before, and old binaries read new archives.
+
+### 14.1 Safety
+
+| Problem (REVIEW id) | Fix |
+|---|---|
+| `build --anchors` wrote packs the decoder rejected when a pack had more non-anchor genomes than ACGT symbols (B1) | The decoder's block-count bound is now the size of the block table, so empty blocks are legal. Archives hit by the bug become readable. |
+| A killed `append` left an archive that would not open (B2) | `open` validates the footer (the catalogue must end where the footer begins) and, if the file does not end in one, searches backwards for the last complete footer. The stale tail is ignored with a warning and removed by the next `append` or by the new `gcompress repair`. |
+| Two concurrent appends interleaved (B4) | `append` takes an exclusive lock on the archive before reading its catalogue, and refuses genomes that are already present. |
+| `build` truncated an existing archive first and left partial files (B3) | Output goes to `<out>.tmp`, is fsynced and renamed. `build` refuses an existing output without `--force`. |
+| Missing inputs found hours in (B7) | `build` and `append` stat every input before encoding and list up to ten problems. |
+| A failed write did not stop the encoders (B6) | Any error in the writer loop sets the abort flag. With a 4 MB file-size limit a 360-genome build stopped after 14.7 CPU-s instead of 30.5. |
+| Nothing checked that a written pack decodes | `build --verify` / `append --verify` decode each pack after encoding it and compare every genome's size and MD5 with its input. |
+| Accessions used as file names unchecked (B5) | Rejected at `build` and at `extract -O` unless usable as one path component. |
+| Footer bit flip aborted with a 2^62-byte allocation (B14) | Covered by the footer validation: every flipped bit in the 36 meaningful footer bytes is now an error. |
+| Partial decode could index out of range on a corrupt exception list (B19) | Same residue-count check as full decode, and a checked slice. |
+| `--gzip 12`, `order --sketch 0`, `-k 32`, `--leaf-max 0` panicked (B15–B17) | Range-checked by the argument parser. |
+
+`extract -c --gzip N` now works (one gzip member per genome) instead of ignoring `--gzip`.
+
+### 14.2 Speed
+
+| Change | Effect |
+|---|---|
+| Symbols to ASCII by arithmetic instead of a table lookup, so the loop vectorises | That stage 1.98 s → 0.43 s on a 2 GB pack |
+| Genomes of a pack rendered, hashed, gzipped and written in parallel, when the query has fewer packs than threads | MD5 and gzip no longer run on one thread per pack in taxon and list queries |
+| `--stdout` served by one writer thread behind a bounded queue | Needed with the line above: rendering threads queueing on a stdout lock made piped output slower (25 s against 19 s) |
+| Symbol buffer zeroed by the allocator, not by `resize` | A partial decode no longer touches pages it does not reach |
+
+| Measurement | Before | After |
+|---|---|---|
+| Pack 592 of R232 (427 *E. coli*, 2.02 GB), extract, 1 thread | 4.13 s | 2.51 s |
+| Same pack, extract with MD5 check, 16 threads | 7.93 s | 2.61 s |
+| First genome of that pack (single-genome query) | 0.80 s, 2.11 GB resident | 0.59 s, 0.23 GB |
+| *E. coli* K-12 (genome 37 of 427) | 0.87 s, 2.11 GB | 0.68 s, 0.33 GB |
+| Last genome of that pack | 2.03 s, 2.11 GB | 1.91 s, 2.11 GB |
+| *Helicobacter* (2,903 genomes, 4.8 GB) to gzip-1 files, 32 threads | 13.39 s | 6.63 s |
+| Campylobacterales (14,392 genomes, 25.9 GB) into a pipe, 32 threads | 18.2–22.2 s over six runs | 14.9–16.4 s over two runs |
+| Campylobacterales verify (67 packs), 32 threads | 11.5–14.5 s over five runs | 12.8–14.6 s over four runs |
+| Full R232 verify (901,341 genomes), 48 threads | 1,046 s, 45,507 CPU-s, 26.8 GB peak | 1,030 s, 43,132 CPU-s, 32.3 GB peak |
+
+The whole-archive figure barely moves: wall time is within run-to-run noise and CPU time is 5% lower. Streaming
+everything is bound by literal decoding in the pooled packs (§13.4), which these changes do not touch. The gains are in
+taxon and single-genome queries on species packs and in gzip output.
+
+Parallel rendering is limited to queries with fewer packs than threads because a first version that always rendered in
+parallel raised the full-verify peak from 26.8 GB to 45.2 GB with no gain in time (1,085 s): a thread waiting on its
+pack's render starts decoding another pack. With the limit the peak is 32.3 GB. Whether the remaining 5.5 GB over the
+M5 run is scheduling variation or an effect of these changes was not established.
+
+Both full verifies passed for all 901,341 genomes with the changed decode path (`bench/review/r232_verify_after_fixes.log`
+for the final binary, `r232_verify_parallel_render_everywhere.log` for the first version).
