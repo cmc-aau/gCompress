@@ -92,14 +92,11 @@ fn decode_and_render(bytes: &[u8]) -> anyhow::Result<()> {
 /// A gseq stream header up to and including the block table.
 fn gseq_head(n_res: u64, n_sym: u64, blocks: &[(u64, u64)]) -> Writer {
     let mut w = Writer::new();
-    w.fixed(b"GSQ3");
+    w.fixed(b"GSQ5");
     w.uvar(n_res);
     w.uvar(n_sym);
     for min in [24u64, 12, 12] {
         w.uvar(min);
-    }
-    for lit in [8u8, 12, 18] {
-        w.u8(lit);
     }
     w.uvar(0); // anchor end
     w.uvar(blocks.len() as u64);
@@ -450,7 +447,7 @@ fn catalogue_pack_outside_archive() {
         };
         let cat = zstd::bulk::compress(&catalog.serialize(), 3).unwrap();
         let mut file = b"GCZARCH1".to_vec();
-        file.extend_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(&gcompress::archive::FORMAT_VERSION.to_le_bytes());
         file.extend_from_slice(&0u32.to_le_bytes());
         file.extend_from_slice(b"pack"); // four bytes of pack data at offset 16
         let cat_offset = file.len() as u64;
@@ -459,7 +456,7 @@ fn catalogue_pack_outside_archive() {
         file.extend_from_slice(&cat_offset.to_le_bytes());
         file.extend_from_slice(&(cat.len() as u64).to_le_bytes());
         file.extend_from_slice(&xxhash_rust::xxh3::xxh3_64(&cat).to_le_bytes());
-        file.extend_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(&gcompress::archive::FORMAT_VERSION.to_le_bytes());
         file.extend_from_slice(&0u32.to_le_bytes());
         let path = dir.path().join(format!("{name}.gcz"));
         std::fs::write(&path, file).unwrap();

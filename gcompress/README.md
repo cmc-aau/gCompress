@@ -4,14 +4,17 @@ A Rust CLI and library for compressing large collections of genome assemblies (G
 taxonomy-aware archive. The container, catalogue, taxonomy-driven packing, byte-exact FASTA round trip,
 parallel extraction and all query paths work. Sequence data is compressed by default with **gseq**: a
 reference matcher with spaced seeds (forward, reverse-complement, rep/near/far matches over everything earlier in the
-pack), *jumps* that align the literal predictor to divergent homologues, arithmetic-coded tokens and a context-mixing
-literal coder. It is 9–12% smaller than MBGC `-m 3` on pooled species representatives and on a single species, and
-decodes at about 38 MB/s per thread on pooled packs of species representatives, which are mostly literals, and at
-several hundred MB/s per thread on packs of one species. `--seq-codec zstd`
+pack), *jumps* that align the literal predictor to divergent homologues, range-coded tokens and a literal model
+that codes whether the base the alignment predicts is right, then the base from an order-6 table. It is 9–12%
+smaller than MBGC `-m 3` on pooled species representatives and on a single species, and
+decodes at about 110 MB/s per thread on a sample of R232's pooled packs, which are mostly literals (69 MB/s with the
+previous literal model), and at several hundred MB/s per thread on packs of one species. `--seq-codec zstd`
 keeps the fast zstd-long codec (≈ 45% larger). `extract` of a few genomes decodes only as far as needed. `build --anchors N`
 makes each genome decodable from the pack's first N genomes plus itself, which is faster for single genomes but much larger
-in species packs. The full GTDB R232 (901,341 genomes, 3.28 TB) compresses to 133.4 GB (24.6×) and
-decodes, with every genome's MD5 checked, at 4.3 GB/s on 48 threads. See `../docs/DESIGN.md` §4.4, §11–§13, §19.
+in species packs. The full GTDB R232 (901,341 genomes, 3.28 TB) compressed to 133.4 GB (24.6×) and
+decoded, with every genome's MD5 checked, at 4.3 GB/s on 48 threads, with the previous literal model; the current one
+decodes pooled packs 1.5–1.6× faster at about the same size (DESIGN §19.4), and R232 has not been rebuilt with it.
+See `../docs/DESIGN.md` §4.4, §11–§13, §19.
 
 ## Build
 
@@ -274,9 +277,9 @@ five separately compressed streams:
 | `seq` | residues with newlines removed (case and IUPAC kept); codec `gseq` (id 2) or zstd (id 1) |
 | `raw` | files that are not regular FASTA, stored verbatim |
 
-`gseq` payload: `"GSQ3"`, residue/symbol counts, minimum match lengths, literal-model sizes, anchor end,
-block table (symbols and coded bytes per block), zstd(exception runs + lowercase runs), then one arithmetic-coded
-token stream per block. Decoding needs no index. `"GSQ4"` adds the length and xxh3 of a reference prefix:
+`gseq` payload: `"GSQ5"`, residue/symbol counts, minimum match lengths, anchor end,
+block table (symbols and coded bytes per block), zstd(exception runs + lowercase runs), then one range-coded
+token stream per block. Decoding needs no index. `"GSQ6"` adds the length and xxh3 of a reference prefix:
 the symbols of another pack that matches may point into, used by packs added with `append`.
 `append` writes new packs, a new catalogue and footer after the old end of file.
 The dev command `gcompress codec-bench <list>` codes a list of FASTA files as one pack and prints
