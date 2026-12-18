@@ -6,16 +6,17 @@ parallel extraction and all query paths work. Sequence data is compressed by def
 reference matcher with spaced seeds (forward, reverse-complement, rep/near/far matches over everything earlier in the
 pack), *jumps* that align the literal predictor to divergent homologues, arithmetic-coded tokens and a context-mixing
 literal coder. It is 9–12% smaller than MBGC `-m 3` on pooled species representatives and on a single species, and
-decodes at ~20 MB/s/thread on all-literal packs and ~370 MB/s/thread on redundant species packs. `--seq-codec zstd`
+decodes at about 38 MB/s per thread on pooled packs of species representatives, which are mostly literals, and at
+several hundred MB/s per thread on packs of one species. `--seq-codec zstd`
 keeps the fast zstd-long codec (≈ 45% larger). `extract` of a few genomes decodes only as far as needed. `build --anchors N`
 makes each genome decodable from the pack's first N genomes plus itself, which is faster for single genomes but much larger
 in species packs. The full GTDB R232 (901,341 genomes, 3.28 TB) compresses to 133.4 GB (24.6×) and
-decodes at 3.1 GB/s on 48 threads. See `../docs/DESIGN.md` §4.4, §11–§13.
+decodes, with every genome's MD5 checked, at 4.3 GB/s on 48 threads. See `../docs/DESIGN.md` §4.4, §11–§13, §19.
 
 ## Build
 
 ```bash
-cargo build --release      # binary: target/release/gcompress
+cargo build --release      # binary: target/release/gcompress (Rust 1.89 or later)
 cargo test --release
 ```
 
@@ -28,14 +29,19 @@ gcompress order -g genomes.tsv -o order.txt --tree bac120_r232.tree.gz --tree ar
     --min-species-bases 2000000000
 gcompress -t 48 build -g genomes.tsv --order order.txt -o gtdb.gcz --verify   # --verify: decode each pack after encoding it
 gcompress build -g genomes.tsv --order order.txt --representatives reps.txt -o gtdb.gcz   # representatives at the front of their packs
+gcompress build -g genomes.tsv -o gtdb.gcz --meta release=R232 --meta source=GTDB   # free-form metadata, shown by info
 gcompress build -g genomes.tsv -o gtdb.gcz --dry-run          # print the packing plan only
+gcompress --max-memory 64G -t 48 build -g genomes.tsv -o gtdb.gcz   # plan for 64 GB: fewer packs at once if needed
 
 # update to a new release in place: add new genomes, take the new taxonomy, drop withdrawn genomes.
 # New packs reference the old pack of their nearest relatives (order.txt from `order` on the new
 # release); the result is within ~0.2% of a fresh build.
 gcompress -t 48 append gtdb.gcz -g r233_genomes.tsv --order order.txt --prune --verify
 gcompress append gtdb.gcz -g r233_genomes.tsv --prune --dry-run > changes.tsv  # list what would change; writes nothing
+gcompress append gtdb.gcz --meta release=R233                  # set metadata only (`KEY=` removes a key)
 gcompress repair gtdb.gcz                                      # only after a killed append: drop its unfinished tail
+gcompress compact gtdb.gcz -o gtdb.compact.gcz                 # new archive without the space appends left unused
+gcompress subset gtdb.gcz --taxon g__Escherichia -o esch.gcz   # new archive with a selection; packs are copied, not re-encoded
 
 gcompress -t 64 extract gtdb.gcz --all -O out/                 # one <accession>.fna per genome
 gcompress extract gtdb.gcz --all --gzip 6 -O out/              # ... as .fna.gz
@@ -49,13 +55,16 @@ gcompress extract gtdb.gcz --list accessions.txt -O out/ --verify
 gcompress extract gtdb.gcz --all --null                        # decode throughput test
 
 gcompress info  gtdb.gcz                                       # one-screen summary (below)
-gcompress list  gtdb.gcz --taxon "s__Escherichia coli" --long
+gcompress list  gtdb.gcz --taxon "s__Escherichia coli" --long  # table with a header row
+gcompress list  gtdb.gcz --columns accession,species,bases,md5 --no-header
 gcompress list  gtdb.gcz --genome GCF_000005845.2 --contigs    # accession, sequence name, length, description
 gcompress extract gtdb.gcz --region GCF_000005845.2:NC_000913.3:1000001-1001000   # part of a contig, as FASTA
 gcompress extract gtdb.gcz --region GCF_000005845.2:NC_000913.3 --regions more.txt --tag-headers
 gcompress taxa  gtdb.gcz -r g                                  # genomes and packs per genus
 gcompress stats gtdb.gcz                                       # key/value lines, per-stream sizes, full parameters
 gcompress verify gtdb.gcz                                      # decode everything, check MD5s
+gcompress verify gtdb.gcz --quick                              # checksums of packs and catalogue only; decodes nothing
+gcompress completions bash > ~/.local/share/bash-completion/completions/gcompress   # also zsh, fish, elvish, powershell
 ```
 
 Taxon queries match one rank exactly (`g__Escherichia`, `s__Escherichia coli`) or a `;`-separated
@@ -63,7 +72,7 @@ prefix of the full taxonomy string. Accessions may carry GTDB's `RS_`/`GB_` pref
 A requested accession that is missing, or a taxon with no genomes, gives a warning and exit code 1;
 whatever else was selected is still extracted. List files (`--list`, `--remove`, `--order`) hold
 one accession per line in the first tab-separated column; blank lines and lines starting with `#`
-are skipped. An `append` with nothing to add, remove or reclassify leaves the archive untouched.
+are skipped. An `append` with nothing to add, remove, reclassify or set leaves the archive untouched.
 
 Removing a genome only drops it from the catalogue; its bytes stay in its pack. If the genome is
 in a later `append` table again and its file still has the same content (length and MD5),
@@ -81,8 +90,49 @@ With `--tar`, `--nested` gives the members the same paths, so `tar -x` recreates
 `append --dry-run` plans the update and stops. It prints one tab-separated line per genome:
 `add` with its taxonomy, the pack it would go to and that pack's reference pack; `restore` with
 its taxonomy and the pack it is still in; `remove` with its taxonomy; `reclassify` with the old
-and the new taxonomy. The input files and pack sizes are
+and the new taxonomy; `metadata` with the key and its new value. The input files and pack sizes are
 checked as for a real run, and the archive is opened read-only.
+
+### Tables
+
+`list` prints accessions, one per line, which is the form `--list` takes. `--long` and `--columns`
+print a tab-separated table with a header row (`--no-header` leaves it out):
+
+| Column | Contents |
+|---|---|
+| `accession` | as in the genome table, without `RS_`/`GB_` |
+| `pack`, `index` | the pack that holds the genome and its position in it |
+| `fasta_bytes` | size of the FASTA file, decompressed |
+| `contigs`, `bases` | number of records and of residues |
+| `md5` | MD5 of the FASTA file as it was added (decompressed), as `md5sum` prints it |
+| `verbatim` | `yes` for a file that is not regular FASTA and is stored as it is |
+| `taxonomy` | the full GTDB string |
+| `domain` ... `species` | one rank, without its `d__` ... `s__` prefix |
+
+`--long` is `--columns accession,pack,fasta_bytes,contigs,bases,taxonomy`. `list --contigs` and
+`stats --packs` print header rows too.
+
+### Metadata
+
+`build --meta KEY=VALUE` (repeatable) records free-form values in the catalogue, such as the
+release an archive was built from. `info` shows them as `Metadata` lines and `stats` as
+`meta.KEY`. `append --meta KEY=VALUE` sets or replaces a value and `append --meta KEY=` removes
+one; `-g` may be left out when only metadata or `--remove` is given. Metadata needs the current
+catalogue layout, which any append writes.
+
+### Subset and compact
+
+`subset` writes a new archive with the selected genomes (`--taxon`, `--genome`, `--list`,
+`--all`). `compact` writes a new archive with every genome but without what appends left
+behind: earlier catalogues and packs whose genomes were all removed. Both copy packs as they are,
+checking each against its checksum, so nothing is decoded or encoded and the speed is that of
+the disk. The source is not changed; the output is written under a temporary name and renamed
+when complete.
+
+Packs are copied whole. A pack is taken when any of its genomes is selected, and so is the
+pack it references. A subset therefore also holds the unselected genomes of the packs it took;
+they are not listed and cannot be extracted, and `info` counts their space as unused. For the
+smallest possible archive of a selection, extract it and build anew.
 
 ### Contigs and regions
 
@@ -114,6 +164,26 @@ with packs of its own went from 0.13–5.5 s to 0.09–0.13 s. A representative 
 gains little (8% on average), because what is ahead of it is now the other representatives,
 which are the slow part of such a pack to decode. Extracting all 1,516 representatives took a
 quarter less CPU time and half the memory.
+
+### Memory
+
+A pack is encoded and decoded in memory, and one pack is in progress on every thread. Encoding
+takes about 2.3 bytes per base for a pack of one species and 3.5 for a pooled pack, so a
+2 Gbp pack needs 5 to 7 GB; decoding takes a little over the size of the pack's FASTA text.
+gCompress estimates this for each pack and starts a pack only while the estimates of the packs
+in progress fit in a budget: 80% of the memory available when it starts (the smaller of the
+kernel's `MemAvailable` and the limit of the process's control group), or `--max-memory SIZE`
+(`64G`, `800M`; `0` for no limit). A pack that exceeds the budget on its own still runs, alone.
+The budget is a plan, not an enforced limit: the estimates are measured averages.
+
+### Checking an archive
+
+`verify` decodes every genome and compares its size and MD5 with the catalogue. MD5 is hashed
+eight genomes at a time (AVX2), which makes it a small part of the work: 3.7 GB/s on one core
+against 0.54 GB/s one genome at a time. `extract --verify` checks the same way.
+`verify --quick` reads every pack and compares its xxh3 checksum with the catalogue, without
+decoding. It finds damaged bytes at the speed of the disk; it does not show that a genome
+decodes to what was put in, which is what `verify` and `build --verify` are for.
 
 ### What is in an archive
 
@@ -170,14 +240,27 @@ options keep them apart:
   `>GCF_000005845.2|NC_000913.3 ...`. It applies to `-c`, `--tar` and `-O` alike. The output is
   then no longer the stored file byte for byte (`--verify` still checks the stored bytes).
 
-## Format (v1)
+## Format (v2)
 
 ```
 superblock 16 B  "GCZARCH1" | u32 version | u32 reserved
 packs            decodable on their own, or after one reference pack; offsets in the catalogue
-catalogue        zstd(genome table, taxonomy strings, pack table [+ reference pack per pack: v2])
+catalogue        "GCZC" | u8 3 | section table | sections, each a zstd frame
 footer 40 B      "GCZFOOT1" | catalogue offset | length | xxh3 | u32 version | u32 reserved
 ```
+
+The **catalogue** (version 3) has a head (tool version, time, build parameters, metadata and the
+three counts), the pack table, the taxonomy strings in chunks of 16,384 and the genome table in
+chunks of 32,768. A genome chunk is laid out by column: accession lengths, accessions, taxon,
+pack, index in pack, FASTA bytes, bases, contigs, flags, MD5. Each section is compressed on its
+own, so the chunks are decompressed and parsed in parallel: the catalogue of GTDB R232
+(901,341 genomes, 27 MB) loads in 0.02 s on 96 threads and 0.03 s on 8, against 0.24 s for the
+layout before it, and is 13% smaller.
+
+Container version 1 has catalogue version 1 or 2: one zstd frame over a single record stream
+(version 2 adds each pack's reference pack). gCompress reads it, and an `append` or `compact`
+writes the current layout. Builds from before the change cannot read a version 2 archive and
+say so.
 
 A **pack** holds the genomes of one species, or of several small, taxonomically adjacent species
 (pooled until `--min-pack-bases`; large species are split at `--max-pack-bases`). Each pack stores
@@ -195,8 +278,7 @@ five separately compressed streams:
 block table (symbols and coded bytes per block), zstd(exception runs + lowercase runs), then one arithmetic-coded
 token stream per block. Decoding needs no index. `"GSQ4"` adds the length and xxh3 of a reference prefix:
 the symbols of another pack that matches may point into, used by packs added with `append`.
-`append` writes new packs, a new catalogue and footer after the old end of file; a catalogue that
-lists reference packs is version 2, otherwise version 1.
+`append` writes new packs, a new catalogue and footer after the old end of file.
 The dev command `gcompress codec-bench <list>` codes a list of FASTA files as one pack and prints
 size, speed and a bit budget.
 
@@ -232,9 +314,17 @@ Safety of the files themselves:
 
 ## Library
 
+The crate is a library as well as a tool; `cargo doc --open` has the overview. The API may
+change between 0.x releases.
+
 ```rust
-let ar = gcompress::archive::Archive::open(path)?;
-let ids = ar.catalog.genomes_in_taxon("g__Escherichia");
+let ar = std::sync::Arc::new(gcompress::archive::Archive::open(path)?);
+let fasta: Vec<u8> = ar.genome("GCF_000005845.2")?;           // one genome, byte for byte
+let ids = ar.ids_in_taxon("g__Escherichia");
+// an iterator: genomes are decoded on the thread pool and arrive in no particular order
+for genome in ar.stream(ids.clone(), /*verify=*/false) {
+    let genome = genome?;                                     // .accession, .taxonomy, .fasta
+}
 // the callback runs on many threads, in no particular order; `fasta_bytes` is a `&mut Vec<u8>`
 // that may be taken (`std::mem::take`) to pass it on without a copy
 ar.par_for_each(&ids, /*verify=*/false, |genome, fasta_bytes| { /* ... */ Ok(()) })?;
@@ -247,3 +337,23 @@ for contig in index.contigs(g.index as usize)?.unwrap_or_default() { /* contig.n
 let regions = ["GCF_000005845.2:NC_000913.3:1000001-1001000".parse()?];
 for r in ar.fetch_regions(&regions) { let seq = r?.seq; }
 ```
+
+### Python
+
+[`python/`](python/) is a Python module over the library (PyO3; Python 3.8 or later):
+
+```bash
+pip install ./gcompress/python
+```
+
+```python
+import gcompress
+ar = gcompress.Archive("gtdb.gcz")
+fasta = ar.get("GCF_000005845.2")                             # bytes
+for accession, taxonomy, fasta in ar.genomes(taxon="g__Escherichia"):
+    ...
+ar.contigs("GCF_000005845.2")                                 # [(name, length, description), ...]
+ar.fetch("GCF_000005845.2", "NC_000913.3", 1001, 2000)        # str
+```
+
+Decoding releases the interpreter lock. [`python/README.md`](python/README.md) lists the rest.

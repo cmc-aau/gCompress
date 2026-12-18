@@ -90,7 +90,7 @@ fn build_extract_roundtrip() {
 fn check_append(dir: &tempfile::TempDir, genomes: &[gcompress::plan::InputGenome], expected: &HashMap<String, Vec<u8>>) {
     use gcompress::archive::{append_archive, AppendOptions};
     let out = dir.path().join("append.gcz");
-    let opts = BuildOptions { codec: CodecOptions::default(), params: "test".into(), verbose: false, verify: true };
+    let opts = BuildOptions { codec: CodecOptions::default(), params: "test".into(), verbose: false, verify: true, ..Default::default() };
     let popts = PlanOptions { min_pack_bases: 150_000, max_pack_bases: 200_000, ..Default::default() };
     let first: Vec<_> = genomes[..16].to_vec();
     build_archive(&first, &plan_packs(&first, None, &popts), &out, &opts).unwrap();
@@ -163,7 +163,7 @@ fn check_archive(
     anchors: usize,
 ) {
     let out = dir.path().join(format!("test_{anchors}.gcz"));
-    let opts = BuildOptions { codec: CodecOptions { seq_level: 3, anchors, ..Default::default() }, params: "test".into(), verbose: false, verify: true };
+    let opts = BuildOptions { codec: CodecOptions { seq_level: 3, anchors, ..Default::default() }, params: "test".into(), verbose: false, verify: true, ..Default::default() };
     let summary = build_archive(genomes, packs, &out, &opts).unwrap();
     assert_eq!(summary.n_genomes, 24);
     assert_eq!(summary.raw_mode_genomes, 1);
@@ -217,7 +217,7 @@ fn rejects_corruption() {
     let genomes = read_genomes_tsv(&tsv).unwrap();
     let packs = plan_packs(&genomes, None, &PlanOptions::default());
     let out = dir.path().join("t.gcz");
-    build_archive(&genomes, &packs, &out, &BuildOptions { codec: CodecOptions::default(), params: String::new(), verbose: false, verify: true }).unwrap();
+    build_archive(&genomes, &packs, &out, &BuildOptions { codec: CodecOptions::default(), params: String::new(), verbose: false, verify: true, ..Default::default() }).unwrap();
     let mut bytes = std::fs::read(&out).unwrap();
     bytes[20] ^= 0xff; // inside the first pack
     std::fs::write(&out, &bytes).unwrap();
@@ -226,7 +226,7 @@ fn rejects_corruption() {
 }
 
 fn test_opts(anchors: usize) -> BuildOptions {
-    BuildOptions { codec: CodecOptions { anchors, ..Default::default() }, params: String::new(), verbose: false, verify: true }
+    BuildOptions { codec: CodecOptions { anchors, ..Default::default() }, params: String::new(), verbose: false, verify: true, ..Default::default() }
 }
 
 /// Write `files` (accession, content) plus a genome table; all one species.
@@ -381,4 +381,78 @@ fn rejects_unsafe_accessions() {
     let t = dir.path().join("ok.tsv");
     std::fs::write(&t, "RS_GCF_000005845.2\t/dev/null\ts__X\nmy-genome_1.v2\t/dev/null\ts__X\n").unwrap();
     assert_eq!(read_genomes_tsv(&t).unwrap().len(), 2);
+}
+
+/// The library's streaming iterator and single-genome read, and the memory-budgeted runner.
+#[test]
+fn stream_genome_and_budget() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = 11u64;
+    let base = random_seq(30_000, &mut seed);
+    let files: Vec<(String, Vec<u8>)> = (0..9)
+        .map(|i| {
+            let mut s = base.clone();
+            s[i * 100] = b'N';
+            (format!("GCF_{i:09}.1"), fasta(&[("c1", &s[..20_000]), ("c2 x", &s[20_000..])], 80))
+        })
+        .collect();
+    let named: Vec<(&str, Vec<u8>)> = files.iter().map(|(a, d)| (a.as_str(), d.clone())).collect();
+    let genomes = write_inputs(dir.path(), &named);
+    let out = dir.path().join("s.gcz");
+    let packs = plan_packs(&genomes, None, &PlanOptions { min_pack_bases: 50_000, max_pack_bases: 100_000, ..Default::default() });
+    assert!(packs.len() >= 3);
+    build_archive(&genomes, &packs, &out, &BuildOptions { max_memory: Some(1), ..test_opts(0) }).unwrap();
+
+    let mut ar = Archive::open(&out).unwrap();
+    assert_eq!(ar.genome("RS_GCF_000000004.1").unwrap(), files[4].1);
+    assert!(ar.genome("GCF_999999999.1").is_err());
+    ar.max_memory = Some(1);
+    let ar = Arc::new(ar);
+    for verify in [false, true] {
+        let mut got: Vec<(String, Vec<u8>)> = ar.stream((0..9).collect(), verify).map(|g| g.unwrap()).map(|g| (g.accession, g.fasta)).collect();
+        got.sort();
+        assert_eq!(got, files);
+    }
+    let all = ar.ids_in_taxon("s__G alpha");
+    assert_eq!(ar.stream(all.clone(), false).map(|g| g.unwrap().taxonomy).filter(|t| t.ends_with("s__G alpha")).count(), all.len());
+    // dropping the iterator early is fine, and an empty selection yields nothing
+    let mut it = ar.stream((0..9).collect(), false);
+    assert!(it.next().is_some());
+    drop(it);
+    assert_eq!(ar.stream(Vec::new(), true).count(), 0);
+
+    // the runner never lets the items in progress exceed the budget, except one oversized item alone
+    let costs: Vec<u64> = (0..200).map(|i| [10, 30, 70, 250, 5][i % 5]).collect();
+    for budget in [1u64, 100, 300, 10_000] {
+        let (now, peak, done) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+        gcompress::archive::par_budgeted(&costs, Some(budget), |&c| c, |&c| {
+            let c = c.min(budget);
+            let n = now.fetch_add(c, Ordering::SeqCst) + c;
+            peak.fetch_max(n, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            now.fetch_sub(c, Ordering::SeqCst);
+            done.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(done.load(Ordering::SeqCst), 200);
+        assert!(peak.load(Ordering::SeqCst) <= budget.max(100), "budget {budget}: peak {}", peak.load(Ordering::SeqCst));
+    }
+    // an error stops what has not started and is returned; no budget runs everything too
+    let started = AtomicU64::new(0);
+    let r = gcompress::archive::par_budgeted(&costs, Some(60), |&c| c, |&c| {
+        started.fetch_add(1, Ordering::SeqCst);
+        if c == 70 { anyhow::bail!("item failed") } else { Ok(()) }
+    });
+    assert_eq!(r.unwrap_err().to_string(), "item failed");
+    assert!(started.load(Ordering::SeqCst) < 200);
+    let done = AtomicU64::new(0);
+    gcompress::archive::par_budgeted(&costs, None, |&c| c, |_| {
+        done.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(done.load(Ordering::SeqCst), 200);
 }

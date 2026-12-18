@@ -1,13 +1,34 @@
 //! The catalogue: genome table, taxonomy strings and pack table. Always loaded on open.
+//!
+//! As stored in an archive (version 3) it is a table of sections followed by the sections,
+//! each its own zstd frame: a head, the pack table, and the taxonomy strings and the genome
+//! table in chunks. The chunks are decompressed and parsed in parallel, and a genome chunk is
+//! laid out by column. Versions 1 and 2 are one zstd frame over a single record stream;
+//! they are still read.
 
 use crate::varint::{Reader, Writer};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
 use std::collections::HashMap;
 
 pub const CATALOG_MAGIC: &[u8; 4] = b"GCZC";
-/// Version 1: no reference packs. Version 2 adds each pack's reference pack; it is written only
-/// when some pack has one, so archives without references stay readable by older builds.
-pub const CATALOG_VERSION: u8 = 2;
+/// Version 1: no reference packs. Version 2 adds each pack's reference pack. Version 3 is the
+/// sectioned layout and adds free-form metadata.
+pub const CATALOG_VERSION: u8 = 3;
+
+const SEC_HEAD: u8 = 1;
+const SEC_PACKS: u8 = 2;
+const SEC_TAXA: u8 = 3;
+const SEC_GENOMES: u8 = 4;
+/// Entries per taxonomy and per genome chunk.
+const TAXA_CHUNK: usize = 16_384;
+const GENOME_CHUNK: usize = 32_768;
+/// zstd level of the sections.
+const SECTION_LEVEL: i32 = 19;
+/// Upper bound on a decompressed section (a chunk is a few megabytes).
+const MAX_SECTION_BYTES: u64 = 1 << 31;
+/// Smallest genome entry in a version 3 chunk: accession length, six numbers, flags, MD5.
+const MIN_GENOME_BYTES: usize = 24;
 
 #[derive(Clone, Debug, Default)]
 pub struct PackEntry {
@@ -43,12 +64,307 @@ pub struct Catalog {
     pub tool_version: String,
     pub created: String,
     pub params: String,
+    /// Free-form key/value pairs given at build or append time (e.g. `release` = `R232`).
+    /// Stored from catalogue version 3 on.
+    pub meta: Vec<(String, String)>,
     pub taxa: Vec<String>,
     pub packs: Vec<PackEntry>,
     pub genomes: Vec<GenomeEntry>,
 }
 
+/// Compress sections and put the section table in front: the stored form of a catalogue.
+/// [`Catalog::to_stored`] is this over [`Catalog::sections`]; it is public so that tests can
+/// store sections no writer would produce.
+pub fn pack_sections(sections: &[(u8, u64, Vec<u8>)]) -> Result<Vec<u8>> {
+    let packed: Vec<Vec<u8>> = sections.par_iter().map(|(_, _, raw)| zstd::bulk::compress(raw, SECTION_LEVEL)).collect::<std::io::Result<_>>()?;
+    let mut w = Writer::new();
+    w.fixed(CATALOG_MAGIC);
+    w.u8(CATALOG_VERSION);
+    w.uvar(sections.len() as u64);
+    for ((kind, items, _), z) in sections.iter().zip(&packed) {
+        w.u8(*kind);
+        w.uvar(*items);
+        w.uvar(z.len() as u64);
+    }
+    for z in &packed {
+        w.fixed(z);
+    }
+    Ok(w.buf)
+}
+
+/// Decompress one zstd section, refusing one that grows beyond [`MAX_SECTION_BYTES`].
+fn unzstd(data: &[u8]) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    zstd::stream::read::Decoder::new(data)?.take(MAX_SECTION_BYTES + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > MAX_SECTION_BYTES {
+        bail!("catalogue section is too large");
+    }
+    Ok(out)
+}
+
 impl Catalog {
+    /// The catalogue as stored in an archive: version 3, sectioned and compressed.
+    pub fn to_stored(&self) -> Result<Vec<u8>> {
+        pack_sections(&self.sections())
+    }
+
+    /// The sections of the stored catalogue before compression, as (kind, entries, bytes).
+    pub fn sections(&self) -> Vec<(u8, u64, Vec<u8>)> {
+        let mut sections: Vec<(u8, u64, Vec<u8>)> = Vec::new();
+        let mut w = Writer::new();
+        w.str(&self.tool_version);
+        w.str(&self.created);
+        w.str(&self.params);
+        w.uvar(self.meta.len() as u64);
+        for (k, v) in &self.meta {
+            w.str(k);
+            w.str(v);
+        }
+        w.uvar(self.taxa.len() as u64);
+        w.uvar(self.packs.len() as u64);
+        w.uvar(self.genomes.len() as u64);
+        sections.push((SEC_HEAD, 0, w.buf));
+        let mut w = Writer::new();
+        for p in &self.packs {
+            w.uvar(p.offset);
+            w.uvar(p.len);
+            w.uvar(p.n_genomes as u64);
+            w.uvar(p.raw_bytes);
+            w.u64le(p.xxh3);
+            w.uvar(p.ref_pack.map_or(0, |r| r as u64 + 1));
+        }
+        sections.push((SEC_PACKS, self.packs.len() as u64, w.buf));
+        for chunk in self.taxa.chunks(TAXA_CHUNK) {
+            let mut w = Writer::new();
+            for t in chunk {
+                w.str(t);
+            }
+            sections.push((SEC_TAXA, chunk.len() as u64, w.buf));
+        }
+        for chunk in self.genomes.chunks(GENOME_CHUNK) {
+            let mut w = Writer::new();
+            for g in chunk {
+                w.uvar(g.accession.len() as u64);
+            }
+            for g in chunk {
+                w.fixed(g.accession.as_bytes());
+            }
+            for g in chunk {
+                w.uvar(g.taxon as u64);
+            }
+            for g in chunk {
+                w.uvar(g.pack as u64);
+            }
+            for g in chunk {
+                w.uvar(g.index as u64);
+            }
+            for g in chunk {
+                w.uvar(g.raw_size);
+            }
+            for g in chunk {
+                w.uvar(g.seq_len);
+            }
+            for g in chunk {
+                w.uvar(g.n_records as u64);
+            }
+            for g in chunk {
+                w.u8(g.raw_mode as u8);
+            }
+            for g in chunk {
+                w.fixed(&g.md5);
+            }
+            sections.push((SEC_GENOMES, chunk.len() as u64, w.buf));
+        }
+        sections
+    }
+
+    /// Read a catalogue as stored in an archive, in any version.
+    pub fn from_stored(data: &[u8]) -> Result<Catalog> {
+        if !data.starts_with(CATALOG_MAGIC) {
+            // versions 1 and 2: one zstd frame over the record stream
+            return Catalog::deserialize(&zstd::stream::decode_all(data).context("decompressing the catalogue")?);
+        }
+        let mut r = Reader::new(data);
+        r.fixed(4)?;
+        let v = r.u8()?;
+        if v != CATALOG_VERSION {
+            bail!("unsupported catalogue version {v}");
+        }
+        // the section table: kind, items, stored length (3 bytes at least per section)
+        let n = r.count(3)?;
+        let mut table = Vec::with_capacity(n);
+        for _ in 0..n {
+            let kind = r.u8()?;
+            let items = r.uvar()?;
+            let len = r.uvar()?;
+            table.push((kind, items, len));
+        }
+        let mut sections: Vec<(u8, u64, &[u8])> = Vec::with_capacity(n);
+        for (kind, items, len) in table {
+            if len > r.remaining() as u64 {
+                bail!("catalogue section runs past the end");
+            }
+            sections.push((kind, items, r.fixed(len as usize)?));
+        }
+        if !r.is_empty() {
+            bail!("trailing bytes in catalogue");
+        }
+        let kinds: Vec<u8> = sections.iter().map(|s| s.0).collect();
+        let n_taxa_sec = kinds.iter().filter(|&&k| k == SEC_TAXA).count();
+        let n_gen_sec = kinds.iter().filter(|&&k| k == SEC_GENOMES).count();
+        // head, packs, then the taxonomy chunks, then the genome chunks
+        let ordered = kinds.len() == 2 + n_taxa_sec + n_gen_sec
+            && kinds.first() == Some(&SEC_HEAD)
+            && kinds.get(1) == Some(&SEC_PACKS)
+            && kinds[2..2 + n_taxa_sec].iter().all(|&k| k == SEC_TAXA)
+            && kinds[2 + n_taxa_sec..].iter().all(|&k| k == SEC_GENOMES);
+        if !ordered {
+            bail!("unexpected catalogue sections");
+        }
+        let raw: Vec<Vec<u8>> = sections.par_iter().map(|(_, _, z)| unzstd(z)).collect::<Result<_>>()?;
+
+        let mut r = Reader::new(&raw[0]);
+        let mut c = Catalog { version: v, tool_version: r.str()?, created: r.str()?, params: r.str()?, ..Default::default() };
+        let n_meta = r.count(2)?;
+        for _ in 0..n_meta {
+            c.meta.push((r.str()?, r.str()?));
+        }
+        let (nt, np, ng) = (r.uvar()?, r.uvar()?, r.uvar()?);
+        if !r.is_empty() {
+            bail!("trailing bytes in catalogue head");
+        }
+        // every count is checked against the bytes that hold its entries before anything is
+        // allocated for it: a taxon takes 1 byte at least, a pack 13, a genome 24
+        let items = |from: usize, to: usize, min: usize| -> Result<(Vec<usize>, u64)> {
+            let mut starts = Vec::with_capacity(to - from);
+            let mut total = 0u64;
+            for i in from..to {
+                if sections[i].1 > (raw[i].len() / min) as u64 {
+                    bail!("catalogue section holds fewer entries than it claims");
+                }
+                starts.push(total as usize);
+                total += sections[i].1;
+            }
+            Ok((starts, total))
+        };
+        let (_, packs_total) = items(1, 2, 13)?;
+        let (_, taxa_total) = items(2, 2 + n_taxa_sec, 1)?;
+        let (genome_starts, genomes_total) = items(2 + n_taxa_sec, sections.len(), MIN_GENOME_BYTES)?;
+        if (packs_total, taxa_total, genomes_total) != (np, nt, ng) {
+            bail!("catalogue sections do not add up to the counts in its head");
+        }
+
+        let mut r = Reader::new(&raw[1]);
+        c.packs.reserve(np as usize);
+        for _ in 0..np {
+            c.packs.push(PackEntry { offset: r.uvar()?, len: r.uvar()?, n_genomes: r.u32()?, raw_bytes: r.uvar()?, xxh3: r.u64le()?, ref_pack: r.u32()?.checked_sub(1) });
+        }
+        if !r.is_empty() {
+            bail!("trailing bytes in catalogue pack table");
+        }
+        c.check_references()?;
+
+        // The chunks are parsed by a dozen tasks at most. Every string is an allocation, and
+        // on a machine with many cores, spreading them over all the threads costs more in the
+        // allocator than it saves.
+        const TASKS: usize = 12;
+        let taxa: Vec<Vec<String>> = (2..2 + n_taxa_sec)
+            .into_par_iter()
+            .with_min_len(n_taxa_sec.div_ceil(TASKS).max(1))
+            .map(|i| {
+                let mut r = Reader::new(&raw[i]);
+                let v = (0..sections[i].1).map(|_| r.str()).collect::<Result<Vec<String>>>()?;
+                if !r.is_empty() {
+                    bail!("trailing bytes in catalogue taxonomy");
+                }
+                Ok(v)
+            })
+            .collect::<Result<_>>()?;
+        c.taxa = taxa.into_iter().flatten().collect();
+
+        // Each chunk fills its own stretch of the genome table. The table is written in place
+        // by the threads that parse it: on a large archive, touching its memory for the first
+        // time on one thread costs more than everything else here.
+        let mut genomes: Vec<GenomeEntry> = Vec::with_capacity(ng as usize);
+        let mut slices: Vec<&mut [std::mem::MaybeUninit<GenomeEntry>]> = Vec::with_capacity(n_gen_sec);
+        let mut rest = &mut genomes.spare_capacity_mut()[..ng as usize];
+        for k in 0..n_gen_sec {
+            let end = genome_starts.get(k + 1).copied().unwrap_or(ng as usize);
+            let (head, tail) = rest.split_at_mut(end - genome_starts[k]);
+            slices.push(head);
+            rest = tail;
+        }
+        let (n_taxa, n_packs) = (c.taxa.len(), c.packs.len());
+        slices.into_par_iter().enumerate().with_min_len(n_gen_sec.div_ceil(TASKS).max(1)).try_for_each(|(k, out)| -> Result<()> {
+            for slot in out.iter_mut() {
+                slot.write(GenomeEntry::default());
+            }
+            // SAFETY: every element of `out` was initialised just above, and `MaybeUninit<T>`
+            // has the layout of `T`.
+            let out = unsafe { &mut *(out as *mut [std::mem::MaybeUninit<GenomeEntry>] as *mut [GenomeEntry]) };
+            let mut r = Reader::new(&raw[2 + n_taxa_sec + k]);
+            let n = out.len();
+            let lens: Vec<usize> = (0..n).map(|_| r.count(1)).collect::<Result<_>>()?;
+            for (g, &len) in out.iter_mut().zip(&lens) {
+                g.accession = String::from_utf8(r.fixed(len)?.to_vec())?;
+            }
+            for g in out.iter_mut() {
+                g.taxon = r.u32()?;
+            }
+            for g in out.iter_mut() {
+                g.pack = r.u32()?;
+            }
+            for g in out.iter_mut() {
+                g.index = r.u32()?;
+            }
+            for g in out.iter_mut() {
+                g.raw_size = r.uvar()?;
+            }
+            for g in out.iter_mut() {
+                g.seq_len = r.uvar()?;
+            }
+            for g in out.iter_mut() {
+                g.n_records = r.u32()?;
+            }
+            let flags = r.fixed(n)?;
+            let md5 = r.fixed(16 * n)?;
+            if !r.is_empty() {
+                bail!("trailing bytes in catalogue genome table");
+            }
+            for (i, g) in out.iter_mut().enumerate() {
+                g.raw_mode = flags[i] != 0;
+                g.md5.copy_from_slice(&md5[16 * i..16 * i + 16]);
+                if g.taxon as usize >= n_taxa || g.pack as usize >= n_packs {
+                    bail!("catalogue entry out of range for {}", g.accession);
+                }
+            }
+            Ok(())
+        })?;
+        // SAFETY: the slices cover the first `ng` elements exactly and every one was
+        // initialised. (After an error above the vector keeps length 0: the entries already
+        // written are not dropped, which leaks their accessions but is sound.)
+        unsafe { genomes.set_len(ng as usize) };
+        c.genomes = genomes;
+        Ok(c)
+    }
+
+    fn check_references(&self) -> Result<()> {
+        let np = self.packs.len();
+        for (i, p) in self.packs.iter().enumerate() {
+            if let Some(rp) = p.ref_pack {
+                if rp as usize >= np || rp as usize == i || self.packs[rp as usize].ref_pack.is_some() {
+                    bail!("bad reference pack for pack {i}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The record stream of catalogue versions 1 and 2 (before compression), as builds before
+    /// the sectioned layout wrote it: version 2 when a pack has a reference pack. It does not
+    /// hold `meta`. Nothing writes it into archives any more; it is kept so that reading old
+    /// archives stays tested.
     pub fn serialize(&self) -> Vec<u8> {
         let mut w = Writer::new();
         let v2 = self.packs.iter().any(|p| p.ref_pack.is_some());
@@ -93,7 +409,7 @@ impl Catalog {
             bail!("bad catalogue magic");
         }
         let v = r.u8()?;
-        if v == 0 || v > CATALOG_VERSION {
+        if v == 0 || v > 2 {
             bail!("unsupported catalogue version {v}");
         }
         let mut c = Catalog { version: v, tool_version: r.str()?, created: r.str()?, params: r.str()?, ..Default::default() };
@@ -113,13 +429,7 @@ impl Catalog {
                 ref_pack: if v >= 2 { r.u32()?.checked_sub(1) } else { None },
             });
         }
-        for (i, p) in c.packs.iter().enumerate() {
-            if let Some(rp) = p.ref_pack {
-                if rp as usize >= np || rp as usize == i || c.packs[rp as usize].ref_pack.is_some() {
-                    bail!("bad reference pack for pack {i}");
-                }
-            }
-        }
+        c.check_references()?;
         let ng = r.count(24)?;
         c.genomes.reserve(ng);
         for _ in 0..ng {
@@ -148,6 +458,31 @@ impl Catalog {
 
     pub fn accession_index(&self) -> HashMap<&str, u32> {
         self.genomes.iter().enumerate().map(|(i, g)| (g.accession.as_str(), i as u32)).collect()
+    }
+
+    /// The genome id of each accession (RS_/GB_ prefixes allowed), `None` where the archive
+    /// does not hold it. One pass over the genome table, which for a handful of accessions is
+    /// several times cheaper than building [`Self::accession_index`].
+    pub fn lookup(&self, accessions: &[&str]) -> Vec<Option<u32>> {
+        let mut found = vec![None; accessions.len()];
+        let mut wanted: HashMap<&str, Vec<usize>> = HashMap::with_capacity(accessions.len());
+        for (i, a) in accessions.iter().enumerate() {
+            wanted.entry(normalize_accession(a)).or_default().push(i);
+        }
+        if wanted.len() <= 4 {
+            for (a, at) in &wanted {
+                if let Some(id) = self.genomes.iter().position(|g| g.accession == *a) {
+                    at.iter().for_each(|&i| found[i] = Some(id as u32));
+                }
+            }
+            return found;
+        }
+        for (id, g) in self.genomes.iter().enumerate() {
+            if let Some(at) = wanted.get(g.accession.as_str()) {
+                at.iter().for_each(|&i| found[i] = Some(id as u32));
+            }
+        }
+        found
     }
 
     /// Genome ids whose taxonomy matches `query`.
@@ -214,6 +549,7 @@ mod tests {
             tool_version: "t".into(),
             created: "now".into(),
             params: "p".into(),
+            meta: vec![],
             taxa: vec![
                 "d__Bacteria;p__P;c__C;o__O;f__F;g__Escherichia;s__Escherichia coli".into(),
                 "d__Bacteria;p__P;c__C;o__O;f__F;g__Escherichia_A;s__Escherichia_A sp1".into(),
@@ -250,5 +586,63 @@ mod tests {
         assert_eq!((d2.packs[0].ref_pack, d2.packs[1].ref_pack), (None, Some(0)));
         c2.packs[0].ref_pack = Some(1); // chains are not allowed
         assert!(Catalog::deserialize(&c2.serialize()).is_err());
+        assert!(Catalog::from_stored(&c2.to_stored().unwrap()).is_err());
+    }
+
+    /// A catalogue of `n` genomes with every field varied.
+    fn sample(n: usize) -> Catalog {
+        let taxa: Vec<String> = (0..n / 3 + 1).map(|i| format!("d__Bacteria;p__P{};s__Species number {i}", i % 7)).collect();
+        let packs: Vec<PackEntry> =
+            (0..n / 50 + 2).map(|i| PackEntry { offset: 16 + 1000 * i as u64, len: 999, n_genomes: 50, raw_bytes: 1 << 33, xxh3: i as u64 * 0x9e37_79b9_7f4a_7c15, ref_pack: (i % 3 == 2).then_some(i as u32 - 1) }).collect();
+        let genomes: Vec<GenomeEntry> = (0..n)
+            .map(|i| GenomeEntry {
+                accession: if i == 5 { "ü-not-ascii".into() } else { format!("GCF_{:09}.{}", i * 7919 % 1_000_003, i % 3 + 1) },
+                taxon: (i / 3) as u32,
+                pack: (i / 50) as u32,
+                index: (i % 50) as u32,
+                raw_size: 1_000_000 + (i as u64) * (1 << 30),
+                seq_len: 900_000 + i as u64,
+                n_records: (i % 400) as u32,
+                md5: std::array::from_fn(|k| (i * 31 + k * 7) as u8),
+                raw_mode: i % 11 == 0,
+            })
+            .collect();
+        Catalog { version: 0, tool_version: "gcompress 9".into(), created: "2026".into(), params: "p=1".into(), meta: vec![("release".into(), "R232".into()), ("note".into(), "a b = c".into())], taxa, packs, genomes }
+    }
+
+    #[test]
+    fn stored_roundtrip_and_old_versions() {
+        // sizes around the chunk boundaries, and an empty catalogue
+        for n in [0, 1, 49, GENOME_CHUNK - 1, GENOME_CHUNK, GENOME_CHUNK + 1, 3 * TAXA_CHUNK + 5, 2 * GENOME_CHUNK + 77] {
+            let c = sample(n);
+            let stored = c.to_stored().unwrap();
+            let d = Catalog::from_stored(&stored).unwrap();
+            assert_eq!(d.version, 3);
+            assert_eq!(format!("{:?}", (&d.tool_version, &d.created, &d.params, &d.meta, &d.taxa, &d.packs, &d.genomes)), format!("{:?}", (&c.tool_version, &c.created, &c.params, &c.meta, &c.taxa, &c.packs, &c.genomes)), "{n} genomes");
+            // the layout older builds wrote reads back the same, without the metadata
+            let old = Catalog::from_stored(&zstd::bulk::compress(&c.serialize(), 3).unwrap()).unwrap();
+            assert_eq!(old.version, if c.packs.iter().any(|p| p.ref_pack.is_some()) { 2 } else { 1 });
+            assert!(old.meta.is_empty());
+            assert_eq!(format!("{:?}", (&old.taxa, &old.packs, &old.genomes)), format!("{:?}", (&c.taxa, &c.packs, &c.genomes)));
+            // cut short anywhere, it is an error
+            for cut in [0, 3, 4, 5, 9, stored.len() / 2, stored.len() - 1] {
+                assert!(Catalog::from_stored(&stored[..cut.min(stored.len() - 1)]).is_err(), "{n} genomes cut at {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_matches_the_index() {
+        let c = sample(5000);
+        let idx = c.accession_index();
+        let mut asked: Vec<String> = c.genomes.iter().step_by(97).map(|g| g.accession.clone()).collect();
+        asked.push("GCF_missing.1".into());
+        asked.push(format!("RS_{}", c.genomes[1234].accession));
+        asked.push(c.genomes[97].accession.clone()); // asked for twice
+        for n in [0, 1, 2, 4, 5, asked.len()] {
+            let q: Vec<&str> = asked[asked.len() - n..].iter().map(|s| s.as_str()).collect();
+            let expect: Vec<Option<u32>> = q.iter().map(|a| idx.get(normalize_accession(a)).copied()).collect();
+            assert_eq!(c.lookup(&q), expect, "{n} accessions");
+        }
     }
 }

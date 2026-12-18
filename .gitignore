@@ -1,6 +1,7 @@
 # Rust build output
 /gcompress/target/
 /gcompress/target-dev/
+/gcompress/python/target/
 
 # Third-party tools are fetched and built locally; only the build notes are tracked
 /third_party/*

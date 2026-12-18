@@ -442,12 +442,9 @@ fn decode_symbols(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize, 
         if lits > (n - pos) as u64 {
             bail!("corrupt gseq stream: literal run beyond end");
         }
-        for _ in 0..lits {
-            let pr = if m.lit.wants_pred() { predict(s, &cache, pos) } else { 4 };
-            let sym = m.lit.code(&mut c, hist, pr, 0);
-            s[pos] = sym;
-            hist = (hist << 2) | sym as u64;
-            pos += 1;
+        if lits > 0 {
+            hist = m.lit.decode_run(&mut c, s, pos, lits as usize, hist, &cache);
+            pos += lits as usize;
         }
         if pos == n {
             break;

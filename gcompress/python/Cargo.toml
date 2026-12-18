@@ -1,0 +1,23 @@
+[package]
+name = "gcompress-python"
+version = "0.1.0"
+edition = "2021"
+description = "Python module for reading gCompress archives"
+publish = false
+
+[lib]
+name = "gcompress"
+crate-type = ["cdylib"]
+
+[dependencies]
+gcompress_core = { package = "gcompress", path = ".." }
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py38"] }
+rayon = "1"
+anyhow = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+# not part of a workspace: the command-line tool builds without Python
+[workspace]

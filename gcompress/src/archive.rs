@@ -3,7 +3,7 @@
 //! ```text
 //! superblock (16 B): "GCZARCH1" | u32le format version | u32le reserved
 //! pack payloads (any order; offsets in the catalogue)
-//! catalogue: zstd-compressed `Catalog::serialize()`
+//! catalogue: `Catalog::to_stored()` (sections, each zstd-compressed)
 //! footer (40 B): "GCZFOOT1" | u64le catalogue offset | u64le catalogue length
 //!                | u64le xxh3 of compressed catalogue | u32le format version | u32le reserved
 //! ```
@@ -30,9 +30,14 @@ use xxhash_rust::xxh3::xxh3_64;
 
 pub const SUPER_MAGIC: &[u8; 8] = b"GCZARCH1";
 pub const FOOT_MAGIC: &[u8; 8] = b"GCZFOOT1";
-pub const FORMAT_VERSION: u32 = 1;
+/// Version 2: the catalogue is sectioned (catalogue version 3). Version 1 archives are read,
+/// and an append to one writes a version 2 footer.
+pub const FORMAT_VERSION: u32 = 2;
 pub const SUPERBLOCK_LEN: u64 = 16;
 pub const FOOTER_LEN: u64 = 40;
+/// Genomes whose MD5 is checked together: up to this many, or this many bytes of FASTA.
+const VERIFY_BATCH_GENOMES: usize = 64;
+const VERIFY_BATCH_BYTES: u64 = 64 << 20;
 
 /// Read a genome file, transparently decompressing gzip (including multi-member).
 pub fn read_genome_file(path: &str) -> Result<Vec<u8>> {
@@ -48,6 +53,7 @@ pub fn read_genome_file(path: &str) -> Result<Vec<u8>> {
     }
 }
 
+#[derive(Default)]
 pub struct BuildOptions {
     pub codec: CodecOptions,
     pub params: String,
@@ -55,6 +61,118 @@ pub struct BuildOptions {
     /// Decode every pack right after encoding it and check each genome's size and MD5 against
     /// the input, so a pack that cannot be read back is never written.
     pub verify: bool,
+    /// Free-form key/value pairs for the catalogue. On append a pair replaces the value of its
+    /// key, and a pair with an empty value removes the key.
+    pub meta: Vec<(String, String)>,
+    /// Memory budget in bytes: a pack is started only while the estimated memory of the packs
+    /// being encoded stays within it. `None` starts a pack on every thread.
+    pub max_memory: Option<u64>,
+}
+
+/// Estimated peak memory of encoding a pack of `bases` residues with `reference` reference
+/// symbols: the FASTA text, the symbols, the matcher's index and the encoded pack. Measured
+/// on one thread: 2.3 bytes per base for packs of one species (0.42 and 1.64 Gbp) and 3.5 for
+/// a pack pooled from 600 species (1.20 Gbp); the larger figure is used. The share of a
+/// reference is not measured and is taken to be the same.
+pub fn build_memory(bases: u64, reference: u64) -> u64 {
+    BUILD_MEMORY_BASE + (bases.saturating_add(reference)).saturating_mul(7) / 2
+}
+const BUILD_MEMORY_BASE: u64 = 64 << 20;
+
+/// Apply `set` to catalogue metadata: a pair replaces the value of its key, in place, and an
+/// empty value removes the key.
+fn merge_meta(meta: &mut Vec<(String, String)>, set: &[(String, String)]) {
+    for (k, v) in set {
+        match (meta.iter().position(|(mk, _)| mk == k), v.is_empty()) {
+            (Some(i), true) => {
+                meta.remove(i);
+            }
+            (Some(i), false) => meta[i].1 = v.clone(),
+            (None, true) => {}
+            (None, false) => meta.push((k.clone(), v.clone())),
+        }
+    }
+}
+
+/// Run `f` on every item in parallel. With a `budget`, an item is started only while the
+/// estimated memory (`cost`) of the items in progress, itself included, stays within the
+/// budget; an item that exceeds the budget by itself runs alone. Items start in order. After
+/// an error no further item is started, and the first error is returned.
+pub fn par_budgeted<T, C, F>(items: &[T], budget: Option<u64>, cost: C, f: F) -> Result<()>
+where
+    T: Sync,
+    C: Fn(&T) -> u64,
+    F: Fn(&T) -> Result<()> + Sync,
+{
+    use std::sync::{Condvar, Mutex};
+    let Some(budget) = budget else {
+        return items.par_iter().try_for_each(&f);
+    };
+    // Where the budget cannot hold anything back, the pool schedules the items itself. It
+    // spreads its threads over the list, where the loop below takes the items in order: when
+    // the large items sit together (the pooled packs of an archive do), taking them in order
+    // has every thread on a large one at the same time.
+    if largest_together(items, &cost) <= budget {
+        return items.par_iter().try_for_each(&f);
+    }
+    type State = (u64, Option<anyhow::Error>);
+    struct Release<'a>(&'a Mutex<State>, &'a Condvar, u64);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).0 -= self.2;
+            self.1.notify_all();
+        }
+    }
+    let state: Mutex<State> = Mutex::new((0, None));
+    let cv = Condvar::new();
+    rayon::in_place_scope(|s| {
+        for item in items {
+            let c = cost(item).clamp(1, budget.max(1));
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if st.1.is_some() {
+                    return;
+                }
+                if st.0 == 0 || st.0 + c <= budget {
+                    break;
+                }
+                if rayon::current_thread_index().is_some() {
+                    // a pool thread must not sleep on work that only the pool can finish:
+                    // it runs queued tasks while it waits
+                    drop(st);
+                    if !matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    st = state.lock().unwrap_or_else(|e| e.into_inner());
+                } else {
+                    st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            st.0 += c;
+            drop(st);
+            let (state, cv, f) = (&state, &cv, &f);
+            s.spawn(move |_| {
+                let _release = Release(state, cv, c);
+                if state.lock().unwrap_or_else(|e| e.into_inner()).1.is_some() {
+                    return;
+                }
+                if let Err(e) = f(item) {
+                    state.lock().unwrap_or_else(|e| e.into_inner()).1.get_or_insert(e);
+                }
+            });
+        }
+    });
+    match state.into_inner().unwrap_or_else(|e| e.into_inner()).1 {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// The estimated memory of the largest items when every thread of the pool has one of them.
+fn largest_together<T>(items: &[T], cost: impl Fn(&T) -> u64) -> u64 {
+    let mut costs: Vec<u64> = items.iter().map(cost).collect();
+    costs.sort_unstable_by(|a, b| b.cmp(a));
+    costs.iter().take(rayon::current_num_threads()).fold(0, |sum, &c| sum.saturating_add(c))
 }
 
 #[derive(Default, Debug)]
@@ -110,6 +228,7 @@ fn build_archive_at(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, o
         tool_version: format!("gcompress {}", env!("CARGO_PKG_VERSION")),
         created: crate::timestamp::now_iso(),
         params: opts.params.clone(),
+        meta: opts.meta.iter().filter(|(_, v)| !v.is_empty()).cloned().collect(),
         taxa,
         packs: pack_entries,
         genomes: genome_entries,
@@ -132,7 +251,7 @@ fn intern_taxon(taxa: &mut Vec<String>, ids: &mut HashMap<String, u32>, t: &str)
 
 /// Write the catalogue and footer at `pos`; returns the end offset.
 fn write_catalog<W: Write>(w: &mut W, pos: u64, catalog: &Catalog) -> Result<u64> {
-    let cat = zstd::bulk::compress(&catalog.serialize(), 19)?;
+    let cat = catalog.to_stored()?;
     w.write_all(&cat)?;
     w.write_all(FOOT_MAGIC)?;
     w.write_all(&pos.to_le_bytes())?;
@@ -171,9 +290,26 @@ fn write_packs<W: Write>(
         let abort = &abort;
         let done_bases = &done_bases;
         s.spawn(move || {
-            packs.par_iter().enumerate().for_each_with(tx, |tx, (pack_id, members)| {
+            let items: Vec<(usize, &Vec<usize>)> = packs.iter().enumerate().collect();
+            let cost = |&(pack_id, members): &(usize, &Vec<usize>)| {
+                let bases: u64 = members.iter().map(|&gi| genomes[gi].est_bases).sum();
+                let reference = refs.and_then(|(rs, ar)| rs[pack_id].map(|p| ar.catalog.packs[p as usize].raw_bytes)).unwrap_or(0);
+                build_memory(bases, reference)
+            };
+            if let (Some(budget), true) = (opts.max_memory, opts.verbose) {
+                let wanted = largest_together(&items, cost);
+                if wanted > budget {
+                    eprintln!(
+                        "[build] the {} largest packs need an estimated {:.1} GB at once and the memory budget is {:.1} GB: fewer packs than threads will be encoded at a time (see --max-memory)",
+                        threads.min(items.len()),
+                        wanted as f64 / 1e9,
+                        budget as f64 / 1e9
+                    );
+                }
+            }
+            let _ = par_budgeted(&items, opts.max_memory, cost, |&(pack_id, members)| {
                 if abort.load(Ordering::Relaxed) {
-                    return;
+                    return Ok(());
                 }
                 let r = (|| -> Result<PackResult> {
                     let hint: u64 = members.iter().map(|&gi| genomes[gi].est_bases).sum();
@@ -207,6 +343,7 @@ fn write_packs<W: Write>(
                     abort.store(true, Ordering::Relaxed);
                 }
                 let _ = tx.send(r);
+                Ok(())
             });
         });
 
@@ -636,7 +773,9 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
 
     // catalogue edits: removals and reclassification
     let mut taxon_id = edit_catalog(&mut cat, aopts, &mut sum, false);
-    if genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0 && sum.restored == 0 {
+    let old_meta = cat.meta.clone();
+    merge_meta(&mut cat.meta, &opts.meta);
+    if genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0 && sum.restored == 0 && cat.meta == old_meta {
         // a new catalogue would only add dead space (31 MB each time on GTDB R232)
         sum.unchanged = true;
         sum.build.archive_bytes = old_len;
@@ -708,8 +847,46 @@ pub struct Archive {
     pub trailing_bytes: u64,
     /// Size of the compressed catalogue (it ends where the footer begins).
     pub catalog_bytes: u64,
-    /// Container format version from the superblock.
+    /// Container format version, from the footer in use.
     pub format_version: u32,
+    /// Memory budget in bytes for [`Self::par_for_each`]: a pack is decoded only while the
+    /// estimated memory of the packs being decoded stays within it. `None` (the default)
+    /// decodes a pack on every thread.
+    pub max_memory: Option<u64>,
+}
+
+/// A genome from [`Archive::stream`].
+pub struct Genome {
+    pub accession: String,
+    /// GTDB taxonomy string, `d__...;s__...`.
+    pub taxonomy: String,
+    /// The FASTA file as it was given to `build`, byte for byte (decompressed).
+    pub fasta: Vec<u8>,
+}
+
+/// Iterator over genomes decoded in the background; see [`Archive::stream`].
+pub struct GenomeStream {
+    rx: std::sync::mpsc::Receiver<Result<Genome>>,
+}
+
+impl Iterator for GenomeStream {
+    type Item = Result<Genome>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.rx.recv().ok()
+    }
+}
+
+/// What [`Archive::copy_to`] wrote.
+#[derive(Default, Debug)]
+pub struct CopySummary {
+    pub genomes: usize,
+    pub packs: usize,
+    /// Packs of the source that were not copied.
+    pub packs_dropped: usize,
+    /// Genomes that are in the copied packs but not in the new catalogue.
+    pub unlisted_genomes: u64,
+    pub source_bytes: u64,
+    pub archive_bytes: u64,
 }
 
 
@@ -743,7 +920,7 @@ fn catalog_at(file: &File, pos: u64, strict: bool) -> Result<Option<Vec<u8>>> {
         }
         return Ok(None);
     }
-    if ver != FORMAT_VERSION {
+    if ver == 0 || ver > FORMAT_VERSION {
         if strict {
             bail!("unsupported archive format version {ver}");
         }
@@ -828,8 +1005,7 @@ impl Archive {
             Some(cat) => (real_len - FOOTER_LEN, cat),
             None => find_last_footer(&file, real_len)?.context("archive footer missing (incomplete write?)")?,
         };
-        let raw = zstd::stream::decode_all(&cat[..])?;
-        let catalog = Catalog::deserialize(&raw)?;
+        let catalog = Catalog::from_stored(&cat)?;
         // every pack lies between the superblock and the catalogue, so a pack's length is safe
         // to allocate and read
         let packs_end = foot - cat.len() as u64;
@@ -837,8 +1013,12 @@ impl Archive {
             bail!("catalogue places pack {i} outside the archive");
         }
         let file_len = foot + FOOTER_LEN;
-        let format_version = u32::from_le_bytes(sb[8..12].try_into().unwrap());
-        Ok(Archive { file, catalog, file_len, trailing_bytes: real_len - file_len, catalog_bytes: cat.len() as u64, format_version })
+        // the footer in use says how the archive is laid out now: an append to an older
+        // archive leaves the superblock as it was
+        let mut ver = [0u8; 4];
+        file.read_exact_at(&mut ver, foot + 32)?;
+        let format_version = u32::from_le_bytes(ver);
+        Ok(Archive { file, catalog, file_len, trailing_bytes: real_len - file_len, catalog_bytes: cat.len() as u64, format_version, max_memory: None })
     }
 
     /// The subset of `genomes` whose accessions are not yet in the archive.
@@ -878,7 +1058,7 @@ impl Archive {
             }
             let Some(z) = catalog_at(&self.file, end - FOOTER_LEN, false)? else { break };
             end -= FOOTER_LEN + z.len() as u64;
-            let Ok(old) = zstd::stream::decode_all(&z[..]).map_err(anyhow::Error::from).and_then(|raw| Catalog::deserialize(&raw)) else { break };
+            let Ok(old) = Catalog::from_stored(&z) else { break };
             for g in old.genomes {
                 let in_pack = cat.packs.get(g.pack as usize).is_some_and(|p| g.index < p.n_genomes);
                 if in_pack && known.insert((g.pack, g.index)) {
@@ -977,13 +1157,13 @@ impl Archive {
     /// Regions in one pack share one decode, which reads no more of the pack's sequence than
     /// the last of them needs.
     pub fn fetch_regions(&self, regions: &[Region]) -> Vec<Result<RegionSeq>> {
-        let idx = self.catalog.accession_index();
+        let ids = self.catalog.lookup(&regions.iter().map(|r| r.accession.as_str()).collect::<Vec<_>>());
         let mut out: Vec<Option<Result<RegionSeq>>> = regions.iter().map(|_| None).collect();
         // pack -> (region, genome index in the pack)
         let mut by_pack: BTreeMap<u32, Vec<(usize, usize)>> = BTreeMap::new();
         for (i, r) in regions.iter().enumerate() {
-            match idx.get(crate::catalog::normalize_accession(&r.accession)) {
-                Some(&id) => {
+            match ids[i] {
+                Some(id) => {
                     let g = &self.catalog.genomes[id as usize];
                     by_pack.entry(g.pack).or_default().push((i, g.index as usize));
                 }
@@ -1074,17 +1254,154 @@ impl Archive {
         pack::decode_pack_ref(&self.read_pack_bytes(pack)?, want, &reference)
     }
 
+    /// Check every pack against its checksum in the catalogue, without decoding anything.
+    /// (The catalogue's own checksum is checked when the archive is opened.) Returns the
+    /// number of packs and their bytes.
+    pub fn check_packs(&self) -> Result<(usize, u64)> {
+        let ids: Vec<u32> = (0..self.catalog.packs.len() as u32).collect();
+        ids.par_iter().try_for_each(|&p| self.read_pack_bytes(p).map(drop))?;
+        Ok((ids.len(), self.catalog.packs.iter().map(|p| p.len).sum()))
+    }
+
+    /// Write a new archive at `out` that holds the genomes `ids` of this one. Packs are copied
+    /// as they are, checked against their checksums, so nothing is decoded or encoded: a pack
+    /// is copied whole when any of its genomes is wanted or when a wanted pack references it.
+    /// Earlier catalogues and packs with no wanted genome are left behind. `note` is added to
+    /// the build parameters (e.g. `subset 2026-12-18T09:30:00Z: 12 of 500 genomes`).
+    ///
+    /// The archive is written to `<out>.tmp` and renamed when complete.
+    pub fn copy_to(&self, ids: &[u32], out: &Path, note: &str) -> Result<CopySummary> {
+        let cat = &self.catalog;
+        let mut ids = ids.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.last().is_some_and(|&i| i as usize >= cat.genomes.len()) {
+            bail!("genome id out of range");
+        }
+        let mut keep = vec![false; cat.packs.len()];
+        for &id in &ids {
+            keep[cat.genomes[id as usize].pack as usize] = true;
+        }
+        for p in 0..cat.packs.len() {
+            if let (true, Some(r)) = (keep[p], cat.packs[p].ref_pack) {
+                keep[r as usize] = true;
+            }
+        }
+        let mut new_id = vec![u32::MAX; cat.packs.len()];
+        let kept: Vec<u32> = (0..cat.packs.len() as u32).filter(|&p| keep[p as usize]).collect();
+        for (n, &p) in kept.iter().enumerate() {
+            new_id[p as usize] = n as u32;
+        }
+        let mut tmp = out.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp);
+        let write = || -> Result<CopySummary> {
+            let file = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+            let mut w = BufWriter::with_capacity(8 << 20, file);
+            w.write_all(SUPER_MAGIC)?;
+            w.write_all(&FORMAT_VERSION.to_le_bytes())?;
+            w.write_all(&0u32.to_le_bytes())?;
+            let mut pos = SUPERBLOCK_LEN;
+            let mut packs = Vec::with_capacity(kept.len());
+            // read a few packs at a time in parallel; write them in order
+            for chunk in kept.chunks(rayon::current_num_threads().clamp(1, 16)) {
+                let bytes: Vec<Vec<u8>> = chunk.par_iter().map(|&p| self.read_pack_bytes(p)).collect::<Result<_>>()?;
+                for (&p, b) in chunk.iter().zip(&bytes) {
+                    w.write_all(b).context("writing pack")?;
+                    let old = &cat.packs[p as usize];
+                    packs.push(PackEntry { offset: pos, ref_pack: old.ref_pack.map(|r| new_id[r as usize]), ..old.clone() });
+                    pos += b.len() as u64;
+                }
+            }
+            let mut taxon_new = vec![u32::MAX; cat.taxa.len()];
+            let mut taxa = Vec::new();
+            let mut genomes = Vec::with_capacity(ids.len());
+            for &id in &ids {
+                let g = &cat.genomes[id as usize];
+                if taxon_new[g.taxon as usize] == u32::MAX {
+                    taxon_new[g.taxon as usize] = taxa.len() as u32;
+                    taxa.push(cat.taxa[g.taxon as usize].clone());
+                }
+                genomes.push(GenomeEntry { taxon: taxon_new[g.taxon as usize], pack: new_id[g.pack as usize], ..g.clone() });
+            }
+            genomes.sort_by_key(|g| (g.pack, g.index));
+            let stored: u64 = packs.iter().map(|p| p.n_genomes as u64).sum();
+            let summary = CopySummary {
+                genomes: genomes.len(),
+                packs: packs.len(),
+                packs_dropped: cat.packs.len() - packs.len(),
+                unlisted_genomes: stored.saturating_sub(genomes.len() as u64),
+                source_bytes: self.file_len,
+                archive_bytes: 0,
+            };
+            let new = Catalog {
+                version: 0,
+                tool_version: format!("gcompress {}", env!("CARGO_PKG_VERSION")),
+                created: cat.created.clone(),
+                params: format!("{} | {note}", cat.params),
+                meta: cat.meta.clone(),
+                taxa,
+                packs,
+                genomes,
+            };
+            let end = write_catalog(&mut w, pos, &new)?;
+            w.flush()?;
+            w.get_ref().sync_all()?;
+            Ok(CopySummary { archive_bytes: end, ..summary })
+        };
+        let r = write().and_then(|s| std::fs::rename(&tmp, out).with_context(|| format!("renaming {} to {}", tmp.display(), out.display())).map(|_| s));
+        if r.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        r
+    }
+
+    /// Genome ids of the taxon `query` (see [`Catalog::genomes_in_taxon`]).
+    pub fn ids_in_taxon(&self, query: &str) -> Vec<u32> {
+        self.catalog.genomes_in_taxon(query)
+    }
+
+    /// The FASTA file of one genome, as given to `build`.
+    pub fn genome(&self, accession: &str) -> Result<Vec<u8>> {
+        let Some(id) = self.catalog.lookup(&[accession])[0] else { bail!("accession not in archive: {accession}") };
+        let out = std::sync::Mutex::new(Vec::new());
+        self.par_for_each(&[id], false, |_, buf| {
+            *out.lock().unwrap() = std::mem::take(buf);
+            Ok(())
+        })?;
+        Ok(out.into_inner().unwrap())
+    }
+
+    /// Decode the genomes `ids` on the thread pool and hand them over one at a time, in no
+    /// particular order. At most `2 x threads` decoded genomes wait for the caller, so memory
+    /// stays bounded however slowly they are consumed. Dropping the iterator stops the work.
+    /// An error ends the stream after it is returned.
+    pub fn stream(self: &std::sync::Arc<Self>, ids: Vec<u32>, verify: bool) -> GenomeStream {
+        let (tx, rx) = sync_channel::<Result<Genome>>(2 * rayon::current_num_threads().max(1));
+        let ar = std::sync::Arc::clone(self);
+        std::thread::spawn(move || {
+            let gone = AtomicBool::new(false);
+            let r = ar.par_for_each(&ids, verify, |g, buf| {
+                let item = Genome { accession: g.accession.clone(), taxonomy: ar.catalog.taxa[g.taxon as usize].clone(), fasta: std::mem::take(buf) };
+                tx.send(Ok(item)).map_err(|_| {
+                    gone.store(true, Ordering::Relaxed);
+                    anyhow::anyhow!("the genome stream was dropped")
+                })
+            });
+            if let (Err(e), false) = (r, gone.load(Ordering::Relaxed)) {
+                let _ = tx.send(Err(e));
+            }
+        });
+        GenomeStream { rx }
+    }
+
     /// Resolve accessions (RS_/GB_ prefixes allowed) to genome ids.
     pub fn resolve_accessions<'a>(&self, accs: impl Iterator<Item = &'a str>) -> (Vec<u32>, Vec<String>) {
-        let idx = self.catalog.accession_index();
+        let accs: Vec<&str> = accs.map(crate::catalog::normalize_accession).filter(|a| !a.is_empty()).collect();
         let (mut found, mut missing) = (Vec::new(), Vec::new());
-        for a in accs {
-            let a = crate::catalog::normalize_accession(a);
-            if a.is_empty() {
-                continue;
-            }
-            match idx.get(a) {
-                Some(&i) => found.push(i),
+        for (a, id) in accs.iter().zip(self.catalog.lookup(&accs)) {
+            match id {
+                Some(i) => found.push(i),
                 None => missing.push(a.to_string()),
             }
         }
@@ -1119,8 +1436,25 @@ impl Archive {
         // more packs every thread already has a pack to decode, and a thread waiting on a
         // parallel render starts decoding another pack while its own is still in memory: on all
         // of R232 at 48 threads that raised peak memory from 27 GB to 45 GB for no gain in speed.
-        let par = groups.len() < rayon::current_num_threads();
-        groups.par_iter().try_for_each(|(root, items)| -> Result<()> {
+        // a group holds its packs' decoded sequence, their bytes, and the root's symbols while
+        // packs that reference it are decoded
+        let cost = |(root, items): &(u32, Vec<PackMembers>)| -> u64 {
+            let packs: u64 = items.iter().map(|(pack, members)| self.decode_memory(*pack, members, *pack == *root && items.len() > 1)).sum();
+            let root_only = if items.iter().any(|(p, _)| p == root) { 0 } else { self.catalog.packs[*root as usize].raw_bytes };
+            packs + root_only
+        };
+        // When the memory budget holds packs back, threads are idle as well, and a pack is
+        // only ever started within the budget: its genomes are rendered in parallel then too.
+        let held_back = self.max_memory.is_some_and(|budget| largest_together(&groups, cost) > budget);
+        // Rendering in parallel holds a buffer per thread (a batch of genomes when verifying),
+        // which comes out of the budget; where that would take more than a quarter of it, the
+        // genomes of a pack are rendered one after another.
+        let render = rayon::current_num_threads() as u64 * if verify { VERIFY_BATCH_BYTES } else { 16 << 20 };
+        let (par, budget) = match self.max_memory {
+            Some(b) if held_back && render <= b / 4 => (true, Some(b - render)),
+            budget => (groups.len() < rayon::current_num_threads(), budget),
+        };
+        par_budgeted(&groups, budget, cost, |(root, items)| -> Result<()> {
             let deps: Vec<&(u32, Vec<u32>)> = items.iter().filter(|(p, _)| p != root).collect();
             let mut root_syms: Option<Vec<u8>> = None;
             if let Some((_, members)) = items.iter().find(|(p, _)| p == root) {
@@ -1144,6 +1478,15 @@ impl Archive {
         })
     }
 
+    /// Estimated memory of decoding `pack` for `members`: its bytes and its sequence up to
+    /// the last wanted genome (all of it when `full`), plus a share for rendered genomes.
+    fn decode_memory(&self, pack: u32, members: &[u32], full: bool) -> u64 {
+        let p = &self.catalog.packs[pack as usize];
+        let last = members.iter().map(|&id| self.catalog.genomes[id as usize].index as u64 + 1).max().unwrap_or(0);
+        let share = if full || p.n_genomes == 0 { p.raw_bytes } else { (p.raw_bytes as u128 * last as u128 / p.n_genomes as u128) as u64 };
+        p.len + share + share / 8 + (64 << 20)
+    }
+
     /// Decode a pack for `members`: only up to the last of them, unless they are the whole
     /// pack or `full` is requested. `reference` must be the pack's reference symbols, if any.
     fn decode_for(&self, pack: u32, members: &[u32], full: bool, reference: &[u8]) -> Result<DecodedPack> {
@@ -1163,13 +1506,50 @@ impl Archive {
         F: Fn(&GenomeEntry, &mut Vec<u8>) -> Result<()> + Sync,
     {
         // rendering, MD5 and the sink (gzip, file write) are per genome and independent
+        if verify {
+            // MD5 is checked a batch of genomes at a time: eight buffers hash together several
+            // times faster than one after another (see `md5mb`)
+            let mut batches: Vec<&[u32]> = Vec::new();
+            let (mut start, mut bytes) = (0, 0u64);
+            for (i, &id) in members.iter().enumerate() {
+                bytes += self.catalog.genomes[id as usize].raw_size;
+                if bytes >= VERIFY_BATCH_BYTES || i + 1 - start == VERIFY_BATCH_GENOMES {
+                    batches.push(&members[start..=i]);
+                    (start, bytes) = (i + 1, 0);
+                }
+            }
+            if start < members.len() {
+                batches.push(&members[start..]);
+            }
+            let one = |bufs: &mut Vec<Vec<u8>>, ids: &[u32]| -> Result<()> {
+                if bufs.len() < ids.len() {
+                    bufs.resize_with(ids.len(), Vec::new);
+                }
+                for (buf, &id) in bufs.iter_mut().zip(ids) {
+                    buf.clear();
+                    d.render_genome(self.catalog.genomes[id as usize].index as usize, buf)?;
+                }
+                let digests = crate::md5mb::md5_many(&bufs[..ids.len()].iter().map(|b| &b[..]).collect::<Vec<_>>());
+                for ((buf, &id), md5) in bufs.iter_mut().zip(ids).zip(digests) {
+                    let g = &self.catalog.genomes[id as usize];
+                    if buf.len() as u64 != g.raw_size || md5 != g.md5 {
+                        bail!("verification failed for {}", g.accession);
+                    }
+                    f(g, buf)?;
+                }
+                Ok(())
+            };
+            return if par {
+                batches.par_iter().try_for_each_init(Vec::new, |bufs, ids| one(bufs, ids))
+            } else {
+                let mut bufs = Vec::new();
+                batches.iter().try_for_each(|ids| one(&mut bufs, ids))
+            };
+        }
         let one = |buf: &mut Vec<u8>, id: u32| -> Result<()> {
             let g = &self.catalog.genomes[id as usize];
             buf.clear();
             d.render_genome(g.index as usize, buf)?;
-            if verify && (buf.len() as u64 != g.raw_size || pack::md5_of(buf) != g.md5) {
-                bail!("verification failed for {}", g.accession);
-            }
             f(g, buf)
         };
         if par {
