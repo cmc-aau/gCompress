@@ -201,9 +201,33 @@ pub fn parse_checked(data: &[u8]) -> Parsed<'_> {
     p
 }
 
+/// `data` with `tag` inserted after the `>` of every header line, so that
+/// `>contig1 desc` of genome `GCF_1.1` becomes `>GCF_1.1|contig1 desc` for the tag `GCF_1.1|`.
+pub fn tag_headers(tag: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + data.len() / 64);
+    let mut pos = 0;
+    for i in memchr::memchr_iter(b'>', data) {
+        if i == 0 || data[i - 1] == b'\n' {
+            out.extend_from_slice(&data[pos..=i]);
+            out.extend_from_slice(tag);
+            pos = i + 1;
+        }
+    }
+    out.extend_from_slice(&data[pos..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tags_only_header_lines() {
+        assert_eq!(tag_headers(b"G1|", b">a x>y\nAC\nGT\n>b\nAC"), b">G1|a x>y\nAC\nGT\n>G1|b\nAC");
+        assert_eq!(tag_headers(b"G1|", b">\n"), b">G1|\n");
+        assert_eq!(tag_headers(b"G1|", b""), b"");
+        assert_eq!(tag_headers(b"G1|", b"ACGT\n"), b"ACGT\n");
+    }
 
     fn roundtrip(s: &[u8]) -> bool {
         let p = parse(s);

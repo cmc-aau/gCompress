@@ -88,17 +88,28 @@ pub fn read_genomes_tsv(path: &Path) -> Result<Vec<InputGenome>> {
 
 /// Read an optional ordering file (one accession per line; extra columns ignored).
 pub fn read_order(path: &Path) -> Result<HashMap<String, usize>> {
-    let f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut m = HashMap::new();
-    for line in BufReader::new(f).lines() {
-        let line = line?;
-        let a = line.split('\t').next().unwrap_or("").trim();
-        if !a.is_empty() {
-            let n = m.len();
-            m.entry(crate::catalog::normalize_accession(a).to_string()).or_insert(n);
-        }
+    for a in read_accessions(path)? {
+        let n = m.len();
+        m.entry(a).or_insert(n);
     }
     Ok(m)
+}
+
+/// Accessions from a list file (`extract --list`, `append --remove`, `--order`): the first
+/// tab-separated field of each line, without GTDB's `RS_`/`GB_` prefix. Blank lines and lines
+/// that start with `#` are skipped.
+pub fn read_accessions(path: &Path) -> Result<Vec<String>> {
+    let f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut out = Vec::new();
+    for line in BufReader::new(f).lines() {
+        let line = line.with_context(|| format!("reading {}", path.display()))?;
+        let a = line.split('\t').next().unwrap_or("").trim();
+        if !a.is_empty() && !a.starts_with('#') {
+            out.push(crate::catalog::normalize_accession(a).to_string());
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Debug)]

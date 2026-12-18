@@ -31,7 +31,8 @@ use xxhash_rust::xxh3::xxh3_64;
 pub const SUPER_MAGIC: &[u8; 8] = b"GCZARCH1";
 pub const FOOT_MAGIC: &[u8; 8] = b"GCZFOOT1";
 pub const FORMAT_VERSION: u32 = 1;
-const FOOTER_LEN: u64 = 40;
+pub const SUPERBLOCK_LEN: u64 = 16;
+pub const FOOTER_LEN: u64 = 40;
 
 /// Read a genome file, transparently decompressing gzip (including multi-member).
 pub fn read_genome_file(path: &str) -> Result<Vec<u8>> {
@@ -105,8 +106,9 @@ fn build_archive_at(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, o
     genome_entries.sort_by_key(|g| (g.pack, g.index));
     summary.n_genomes = genome_entries.len();
     let catalog = Catalog {
+        version: 0,
         tool_version: format!("gcompress {}", env!("CARGO_PKG_VERSION")),
-        created: format!("{:?}", std::time::SystemTime::now()),
+        created: crate::timestamp::now_iso(),
         params: opts.params.clone(),
         taxa,
         packs: pack_entries,
@@ -295,6 +297,10 @@ pub struct AppendSummary {
     pub retaxonomized: usize,
     pub old_bytes: u64,
     pub with_reference: usize,
+    /// Accessions asked to be removed that are not in the archive.
+    pub not_found: Vec<String>,
+    /// Nothing was added, removed or reclassified, so nothing was written.
+    pub unchanged: bool,
 }
 
 /// Plan the packs of genomes being appended and the reference pack of each.
@@ -479,6 +485,11 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
     // catalogue edits: removals and reclassification
     let remove: std::collections::HashSet<&str> = aopts.remove.iter().map(|a| crate::catalog::normalize_accession(a)).collect();
     let before = cat.genomes.len();
+    {
+        let idx = cat.accession_index();
+        sum.not_found = remove.iter().filter(|a| !idx.contains_key(**a)).map(|a| a.to_string()).collect();
+        sum.not_found.sort();
+    }
     cat.genomes.retain(|g| !remove.contains(g.accession.as_str()));
     sum.removed = before - cat.genomes.len();
     let mut taxon_id: HashMap<String, u32> = cat.taxa.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
@@ -490,6 +501,12 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
                 sum.retaxonomized += 1;
             }
         }
+    }
+    if genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0 {
+        // a new catalogue would only add dead space (31 MB each time on GTDB R232)
+        sum.unchanged = true;
+        sum.build.archive_bytes = old_len;
+        return Ok(sum);
     }
     for g in genomes {
         intern_taxon(&mut cat.taxa, &mut taxon_id, &g.taxonomy);
@@ -530,7 +547,7 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
         sum.build.n_genomes = ge.len();
         cat.packs.extend(pe);
         cat.genomes.extend(ge);
-        cat.params = format!("{} | append {:?}: {}", cat.params, std::time::SystemTime::now(), opts.params);
+        cat.params = format!("{} | append {}: {}", cat.params, crate::timestamp::now_iso(), opts.params);
         let end = write_catalog(&mut w, pos, &cat)?;
         w.flush()?;
         w.get_ref().sync_all()?;
@@ -555,7 +572,12 @@ pub struct Archive {
     pub file_len: u64,
     /// Bytes in the file after `file_len` (an interrupted append); 0 normally.
     pub trailing_bytes: u64,
+    /// Size of the compressed catalogue (it ends where the footer begins).
+    pub catalog_bytes: u64,
+    /// Container format version from the superblock.
+    pub format_version: u32,
 }
+
 
 /// Take an exclusive advisory lock on an archive being modified (released when `file` closes).
 fn lock_exclusive(file: &File, path: &Path) -> Result<()> {
@@ -675,7 +697,8 @@ impl Archive {
         let raw = zstd::stream::decode_all(&cat[..])?;
         let catalog = Catalog::deserialize(&raw)?;
         let file_len = foot + FOOTER_LEN;
-        Ok(Archive { file, catalog, file_len, trailing_bytes: real_len - file_len })
+        let format_version = u32::from_le_bytes(sb[8..12].try_into().unwrap());
+        Ok(Archive { file, catalog, file_len, trailing_bytes: real_len - file_len, catalog_bytes: cat.len() as u64, format_version })
     }
 
     /// The subset of `genomes` whose accessions are not yet in the archive.

@@ -1,0 +1,219 @@
+//! End-to-end tests of the command line: `info`, `extract --tar` and `extract --tag-headers`.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Output};
+
+const TAXA: [&str; 3] = [
+    "d__Bacteria;p__P1;c__C1;o__O1;f__F1;g__G1;s__G1 alpha",
+    "d__Bacteria;p__P1;c__C1;o__O1;f__F1;g__G1;s__G1 beta",
+    "d__Archaea;p__A1;c__C9;o__O9;f__F9;g__G9;s__G9 delta",
+];
+
+fn gcompress(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_gcompress")).args(args).output().expect("running gcompress")
+}
+
+fn ok(args: &[&str]) -> Vec<u8> {
+    let out = gcompress(args);
+    assert!(out.status.success(), "gcompress {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    out.stdout
+}
+
+fn random_seq(n: usize, seed: &mut u64) -> Vec<u8> {
+    (0..n)
+        .map(|_| {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            b"ACGT"[(*seed % 4) as usize]
+        })
+        .collect()
+}
+
+/// Write genomes `range` (two contigs each, related within a species) and a genome table.
+fn write_genomes(dir: &Path, range: std::ops::Range<usize>, tsv: &str) -> BTreeMap<String, Vec<u8>> {
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let base = random_seq(40_000, &mut seed);
+    let mut table = String::new();
+    let mut expected = BTreeMap::new();
+    for i in range {
+        let mut s = base.clone();
+        for k in 0..40 {
+            let p = (i * 997 + k * 1013) % s.len();
+            s[p] = b"ACGT"[(i + k) % 4];
+        }
+        let mut data = Vec::new();
+        for (name, part) in [(format!("ctg1 genome {i} a>b"), &s[..25_000]), ("ctg2".to_string(), &s[25_000..])] {
+            data.extend_from_slice(format!(">{name}\n").as_bytes());
+            for line in part.chunks(80) {
+                data.extend_from_slice(line);
+                data.push(b'\n');
+            }
+        }
+        let acc = format!("GCF_{i:09}.1");
+        let path = dir.join(format!("{acc}.fna"));
+        std::fs::write(&path, &data).unwrap();
+        table.push_str(&format!("{acc}\t{}\t{}\n", path.display(), TAXA[i % TAXA.len()]));
+        expected.insert(acc, data);
+    }
+    std::fs::write(dir.join(tsv), table).unwrap();
+    expected
+}
+
+/// Members of a tar stream, checking header checksums, padding and the end of the stream.
+fn untar(data: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    fn field(b: &[u8]) -> &str {
+        std::str::from_utf8(b).unwrap().trim_end_matches(['\0', ' '])
+    }
+    let mut out = BTreeMap::new();
+    let mut pos = 0;
+    loop {
+        let h = &data[pos..pos + 512];
+        if h.iter().all(|&b| b == 0) {
+            break;
+        }
+        let mut blank = h.to_vec();
+        blank[148..156].fill(b' ');
+        let sum: u32 = blank.iter().map(|&b| u32::from(b)).sum();
+        assert_eq!(u32::from_str_radix(field(&h[148..156]), 8).unwrap(), sum, "header checksum");
+        assert_eq!(&h[257..263], b"ustar\0");
+        assert_eq!(h[156], b'0');
+        let size = usize::from_str_radix(field(&h[124..136]), 8).unwrap();
+        pos += 512;
+        assert!(out.insert(field(&h[..100]).to_string(), data[pos..pos + size].to_vec()).is_none(), "member written twice");
+        let padded = size.div_ceil(512) * 512;
+        assert!(data[pos + size..pos + padded].iter().all(|&b| b == 0), "member padding");
+        pos += padded;
+    }
+    assert!(data.len() - pos >= 1024, "two zero blocks end a tar stream");
+    assert!(data[pos..].iter().all(|&b| b == 0));
+    assert_eq!(data.len() % 10_240, 0, "stream is padded to whole records");
+    out
+}
+
+fn line<'a>(info: &'a str, label: &str) -> &'a str {
+    info.lines().find(|l| l.trim_start().starts_with(label)).unwrap_or_else(|| panic!("no '{label}' line in:\n{info}"))
+}
+
+#[test]
+fn info_tar_and_tagged_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let expected = write_genomes(d, 0..12, "genomes.tsv");
+    let archive = d.join("a.gcz");
+    let (archive, tsv) = (archive.to_str().unwrap(), d.join("genomes.tsv"));
+    ok(&["build", "-g", tsv.to_str().unwrap(), "-o", archive, "--min-pack-bases", "100000", "--max-pack-bases", "200000", "--verify", "-q"]);
+
+    // info: one screen from the catalogue
+    let info = String::from_utf8(ok(&["info", archive])).unwrap();
+    assert!(line(&info, "Created").contains("Z, by gcompress "), "{info}");
+    assert!(line(&info, "Genomes").contains("12 (Archaea 4, Bacteria 8)"), "{info}");
+    assert!(line(&info, "Taxa").contains("2 domains, 2 phyla, 2 classes, 2 orders, 2 families, 2 genera, 3 species"), "{info}");
+    assert!(line(&info, "Largest").contains("s__G1 alpha (4)"), "{info}");
+    assert!(line(&info, "Sequence").contains("480.00 kbp (24 contigs)"), "{info}");
+    assert!(line(&info, "Unused").ends_with("none"), "{info}");
+    assert!(!info.contains("SystemTime"), "{info}");
+
+    // tar: every genome once, byte for byte
+    let members = untar(&ok(&["extract", archive, "--all", "--tar", "--verify"]));
+    assert_eq!(members.len(), 12);
+    for (acc, data) in &expected {
+        assert_eq!(&members[&format!("{acc}.fna")], data, "{acc}");
+    }
+    let members = untar(&ok(&["extract", archive, "--taxon", "d__Archaea", "--tar", "--gzip", "1"]));
+    assert_eq!(members.len(), 4);
+    for (name, gz) in &members {
+        let mut data = Vec::new();
+        flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut data).unwrap();
+        assert_eq!(&data, &expected[name.strip_suffix(".fna.gz").unwrap()], "{name}");
+    }
+
+    // tagged headers: the stream can be split back into the genomes
+    let tagged = ok(&["extract", archive, "--all", "-c", "--tag-headers"]);
+    let mut split: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut current = String::new();
+    for l in tagged.split_inclusive(|&b| b == b'\n') {
+        if l[0] == b'>' {
+            let bar = l.iter().position(|&b| b == b'|').expect("tag separator");
+            current = String::from_utf8(l[1..bar].to_vec()).unwrap();
+            let g = split.entry(current.clone()).or_default();
+            g.push(b'>');
+            g.extend_from_slice(&l[bar + 1..]);
+        } else {
+            split.get_mut(&current).unwrap().extend_from_slice(l);
+        }
+    }
+    assert_eq!(split, expected);
+    let out = gcompress(&["extract", archive, "--all", "-c", "--tag-headers= "]);
+    assert!(!out.status.success() && out.stdout.is_empty());
+
+    // append with a removal: info reports the space that is no longer used
+    write_genomes(d, 12..15, "more.tsv");
+    std::fs::write(d.join("remove.txt"), "GCF_000000002.1\n").unwrap();
+    ok(&["append", archive, "-g", d.join("more.tsv").to_str().unwrap(), "--remove", d.join("remove.txt").to_str().unwrap(), "--verify", "-q"]);
+    let info = String::from_utf8(ok(&["info", archive])).unwrap();
+    assert!(line(&info, "Genomes").contains("14 (Archaea 4, Bacteria 10)"), "{info}");
+    assert!(line(&info, "Append").starts_with("Append         20"), "{info}");
+    assert!(line(&info, "Unused").contains("only a rebuild reclaims it"), "{info}");
+    assert!(line(&info, "removed").contains("1 genome:"), "{info}");
+    assert!(line(&info, "catalogues").contains("from 1 append"), "{info}");
+    assert_eq!(untar(&ok(&["extract", archive, "--all", "--tar"])).len(), 14);
+
+    // a stream cut short by an error must fail in the reader as well
+    let mut bytes = std::fs::read(archive).unwrap();
+    bytes[100] ^= 0xff; // inside the first pack
+    let bad = d.join("bad.gcz");
+    std::fs::write(&bad, bytes).unwrap();
+    let out = gcompress(&["extract", bad.to_str().unwrap(), "--all", "--tar"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("checksum mismatch"));
+    let last = &out.stdout[out.stdout.len() - 512..];
+    assert!(last.starts_with(b"EXTRACT_FAILED\0"), "the stream ends in a member with no bytes");
+}
+
+/// B8: a taxon that matches nothing is an error. B9: list files take comments.
+/// B11: an append that changes nothing writes nothing, and unknown removals are reported.
+#[test]
+fn empty_matches_list_comments_and_noop_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    write_genomes(d, 0..6, "genomes.tsv");
+    let archive = d.join("a.gcz");
+    let (archive, tsv) = (archive.to_str().unwrap(), d.join("genomes.tsv"));
+    let tsv = tsv.to_str().unwrap();
+    ok(&["build", "-g", tsv, "-o", archive, "--min-pack-bases", "100000", "--max-pack-bases", "200000", "-q"]);
+    let err = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+
+    // B8
+    for args in [&["list", archive, "--taxon", "g__Nope"][..], &["extract", archive, "--taxon", "g__Nope", "--null"], &["extract", archive, "--taxon", "g__Nope", "--taxon", "g__G1", "--null"]] {
+        let out = gcompress(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(err(&out).contains("no genomes in taxon 'g__Nope'"), "{}", err(&out));
+    }
+    assert_eq!(ok(&["list", archive, "--taxon", "g__G1"]).split(|&b| b == b'\n').filter(|l| !l.is_empty()).count(), 4);
+
+    // B9
+    let list = d.join("list.txt");
+    std::fs::write(&list, "# accession\tnote\n\nRS_GCF_000000001.1\tfirst\n  # indented comment\nGCF_000000004.1\n").unwrap();
+    assert_eq!(ok(&["list", archive, "--list", list.to_str().unwrap()]), b"GCF_000000001.1\nGCF_000000004.1\n");
+
+    // B11: nothing new, an unknown removal and a comment: the file must not change
+    let before = std::fs::read(archive).unwrap();
+    let remove = d.join("remove.txt");
+    std::fs::write(&remove, "# withdrawn\nGCF_999999999.1\n").unwrap();
+    let out = gcompress(&["append", archive, "-g", tsv, "--remove", remove.to_str().unwrap(), "-q"]);
+    assert!(out.status.success(), "{}", err(&out));
+    assert!(err(&out).contains("1 accession(s) to remove are not in the archive: GCF_999999999.1"), "{}", err(&out));
+    assert!(err(&out).contains("is unchanged"), "{}", err(&out));
+    assert!(std::fs::read(archive).unwrap() == before, "a no-op append rewrote the archive");
+
+    // a real removal still goes through, and the unknown one is still reported
+    std::fs::write(&remove, "GCF_999999999.1\nGCF_000000004.1\n").unwrap();
+    let out = gcompress(&["append", archive, "-g", tsv, "--remove", remove.to_str().unwrap(), "-q"]);
+    assert!(out.status.success(), "{}", err(&out));
+    assert!(err(&out).contains("1 accession(s) to remove are not in the archive") && err(&out).contains("1 removed"), "{}", err(&out));
+    assert_eq!(ok(&["list", archive]).split(|&b| b == b'\n').filter(|l| !l.is_empty()).count(), 5);
+    ok(&["verify", archive]);
+}
