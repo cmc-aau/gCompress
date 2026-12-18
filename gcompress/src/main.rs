@@ -83,7 +83,7 @@ struct AppendArgs {
     #[arg(long)]
     verify: bool,
     /// Change nothing: list on stdout what would be added (with its new pack and reference
-    /// pack), removed and reclassified
+    /// pack), restored, removed and reclassified
     #[arg(long)]
     dry_run: bool,
     #[arg(short, long)]
@@ -546,17 +546,26 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
                 };
                 return tx.send((head, body)).map_err(|_| anyhow::anyhow!("stdout closed"));
             }
-            let path = dir_of(&g.accession).join(format!("{}.{ext}", g.accession));
-            match a.gzip {
-                Some(level) => {
-                    let f = std::fs::File::create(path)?;
-                    let mut e = flate2::write::GzEncoder::new(std::io::BufWriter::new(f), flate2::Compression::new(level));
-                    e.write_all(data)?;
-                    e.finish()?.flush()?;
+            // Written under a temporary name and renamed when complete: a file that has its
+            // final name is never partial, whatever stops the run.
+            let (dir, name) = (dir_of(&g.accession), format!("{}.{ext}", g.accession));
+            let (path, tmp) = (dir.join(&name), dir.join(format!(".{name}.{}.tmp", std::process::id())));
+            let write = || -> std::io::Result<()> {
+                match a.gzip {
+                    Some(level) => {
+                        let f = std::fs::File::create(&tmp)?;
+                        let mut e = flate2::write::GzEncoder::new(std::io::BufWriter::new(f), flate2::Compression::new(level));
+                        e.write_all(data)?;
+                        e.finish()?.flush()?;
+                    }
+                    None => std::fs::write(&tmp, &data[..])?,
                 }
-                None => std::fs::write(path, &data[..])?,
-            }
-            Ok(())
+                std::fs::rename(&tmp, &path)
+            };
+            write().map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                anyhow::Error::from(e).context(format!("writing {}", path.display()))
+            })
         });
         complete.store(decoded.is_ok(), Ordering::Relaxed);
         drop(tx);
@@ -1170,6 +1179,10 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     let removed: HashSet<&str> = remove.iter().map(|r| gcompress::catalog::normalize_accession(r)).collect();
     let (fresh, skipped) = ar.new_genomes(all);
     let fresh: Vec<_> = fresh.into_iter().filter(|g| !removed.contains(gcompress::catalog::normalize_accession(&g.accession))).collect();
+    check_inputs(&fresh)?;
+    // a genome that an earlier append removed is still in its pack: if the input has the same
+    // content it is listed again and not encoded a second time
+    let (restore, fresh) = ar.restorable(fresh)?;
     let order = a.order.as_ref().map(|p| read_order(p)).transpose()?;
     let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases };
     let (packs, mut refs) = if a.no_reference || a.anchors > 0 {
@@ -1193,11 +1206,12 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     drop(ar);
     let est: u64 = fresh.iter().map(|g| g.est_bases).sum();
     eprintln!(
-        "[append] {} new genomes (~{:.2} Gbp) in {} packs ({} with a reference pack); {} already present; {} to remove",
+        "[append] {} new genomes (~{:.2} Gbp) in {} packs ({} with a reference pack); {} to restore from packs already in the archive; {} already present; {} to remove",
         fresh.len(),
         est as f64 / 1e9,
         packs.len(),
         refs.iter().filter(|r| r.is_some()).count(),
+        restore.len(),
         skipped,
         remove.len()
     );
@@ -1206,9 +1220,8 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     }
     let codec = CodecOptions { anchors: a.anchors, ..Default::default() };
     let params = format!("min_pack_bases={} max_pack_bases={} seq_codec=gseq anchors={} {:?}", a.min_pack_bases, a.max_pack_bases, a.anchors, codec.gseq);
-    check_inputs(&fresh)?;
     check_pack_sizes(&fresh, &packs, &[])?;
-    let aopts = AppendOptions { remove, retaxonomy };
+    let aopts = AppendOptions { remove, retaxonomy, restore };
     let warn_not_found = |s: &gcompress::archive::AppendSummary| {
         if !s.not_found.is_empty() {
             let shown: Vec<&str> = s.not_found.iter().take(10).map(|a| a.as_str()).collect();
@@ -1227,6 +1240,9 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
                 writeln!(out, "add\t{}\t{}\t{}\t{r}", fresh[g].accession, fresh[g].taxonomy, first_new_pack + i)?;
             }
         }
+        for (acc, taxonomy, pack) in &s.restored_genomes {
+            writeln!(out, "restore\t{acc}\t{taxonomy}\t{pack}\t-")?;
+        }
         for (acc, taxonomy) in &s.removed_genomes {
             writeln!(out, "remove\t{acc}\t{taxonomy}\t-\t-")?;
         }
@@ -1235,10 +1251,11 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         }
         out.flush()?;
         eprintln!(
-            "[append] dry run: would add {} genomes in {} packs ({} with a reference pack), remove {} and reclassify {}; {} was not changed",
+            "[append] dry run: would add {} genomes in {} packs ({} with a reference pack), restore {}, remove {} and reclassify {}; {} was not changed",
             s.build.n_genomes,
             s.build.n_packs,
             s.with_reference,
+            s.restored,
             s.removed,
             s.retaxonomized,
             a.archive.display()
@@ -1248,15 +1265,16 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     let s = append_archive(&a.archive, &fresh, &packs, &refs, &BuildOptions { codec, params, verbose: !a.quiet, verify: a.verify }, &aopts)?;
     warn_not_found(&s);
     if s.unchanged {
-        eprintln!("[append] nothing to add, remove or reclassify: {} is unchanged", a.archive.display());
+        eprintln!("[append] nothing to add, restore, remove or reclassify: {} is unchanged", a.archive.display());
         return Ok(());
     }
     eprintln!(
-        "[append] done: +{} genomes in {} packs ({} with a reference pack; {:.3} GB raw), {} removed, {} reclassified; archive {:.3} -> {:.3} GB in {:.1} s",
+        "[append] done: +{} genomes in {} packs ({} with a reference pack; {:.3} GB raw), {} restored, {} removed, {} reclassified; archive {:.3} -> {:.3} GB in {:.1} s",
         s.build.n_genomes,
         s.build.n_packs,
         s.with_reference,
         s.build.raw_bytes as f64 / 1e9,
+        s.restored,
         s.removed,
         s.retaxonomized,
         s.old_bytes as f64 / 1e9,

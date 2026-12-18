@@ -28,15 +28,15 @@ reviewed.
 
 | Section | Addressed | Open |
 |---|---|---|
-| 2. Bugs (19) | 18: B1–B11, B13–B19. All four data-loss cases are among them. | 1: B12 |
+| 2. Bugs (19) | 19: B1–B19. All four data-loss cases are among them. | none |
 | 3. Compression | none | all of it |
 | 4. Queries (7) | 3: Q1, Q2, Q3 | 4: Q4, Q5, Q6, Q7 |
 | 5. Streaming (5) | S3; S2 in part | S4, S5 (S1 is advice on usage, not a change) |
-| 6. Features (24) | 13: `info`, readable timestamp, framing for `--stdout` (`--tar` and `--tag-headers`), nested output directories, `--gzip` with `--stdout`, non-zero exit for an empty taxon, `#` comments in `--list`, `append --dry-run`, `build --verify`, safe overwrite (`.tmp` and rename), `--force`, input pre-flight, `repair` | 11, listed in section 6 |
+| 6. Features (24) | 14: `info`, readable timestamp, framing for `--stdout` (`--tar` and `--tag-headers`), nested output directories, `--gzip` with `--stdout`, non-zero exit for an empty taxon, `#` comments in `--list`, `append --dry-run`, temp-and-rename for `extract`, `build --verify`, safe overwrite (`.tmp` and rename), `--force`, input pre-flight, `repair` | 10, listed in section 6 |
 
 How far the addressed items were taken:
 
-- **Bug fixes, Q1–Q3 and S3** are finished: 5 regression tests added, 48 tests pass, clippy is
+- **Bug fixes, Q1–Q3 and S3** are finished: 5 regression tests added, 49 tests pass, clippy is
   clean, and the full R232 archive verified with the fixed binary (901,341 genomes). Before
   and after timings are in [DESIGN.md](DESIGN.md) §14 and the README is up to date.
 - **`info`, `--tar`, `--tag-headers` and the timestamp** were added later the same day. They
@@ -48,6 +48,8 @@ How far the addressed items were taken:
 - **B13, B18, the B19 fuzz rerun, `--nested` and `append --dry-run`** followed. The hardened
   readers were checked on the full R232 archive and on archives with reference packs, anchors
   and the zstd codec; details and the fuzz runs are in [DESIGN.md](DESIGN.md) §16.
+- **B12 and temp-and-rename for `extract`** came last ([DESIGN.md](DESIGN.md) §17). Every bug in
+  section 2 is now fixed.
 
 ## 1. Summary
 
@@ -98,7 +100,7 @@ Suggested fixes, all of which are now in:
 | B9 | `--list` treats `#` lines as accessions, so a header line fails the run; `--remove` skips them. | confirmed | **fixed**. `--list`, `--remove` and `--order` share one reader: first tab-separated field, `RS_`/`GB_` prefix dropped, blank lines and lines starting with `#` skipped. A header line without `#` is still read as an accession. Same test. |
 | B10 | `--gzip` is silently ignored with `--stdout`. | agent | **fixed**. `--stdout --gzip` writes one gzip member per genome; the decompressed stream equals the plain one. |
 | B11 | `--remove` of an unknown accession is silent. A no-op `append` still writes a new catalogue, which is 31 MB of dead space each time on R232. | agent | **fixed**. `append` warns with the accessions to remove that are not in the archive (first ten named) and still exits 0, since a withdrawn genome that was never added is not an error. An append that adds, removes and reclassifies nothing writes nothing: a copy of the 12,233-genome archive stayed byte-identical. Same test. `info` reports the space held by earlier catalogues. |
-| B12 | A genome removed with `--prune` and later re-added is compressed again although its bytes are still in the old pack. | agent | open |
+| B12 | A genome removed with `--prune` and later re-added is compressed again although its bytes are still in the old pack. | agent | **fixed**, with no format change. `append` finds removed genomes in the earlier catalogues that are still in the file and restores any whose input has the same length and MD5: the old entry goes back into the catalogue and nothing is encoded. 1,000 pruned Campylobacterales genomes come back in 5 s and 0.44 MB, against 86 s and 16.8 MB before. [DESIGN.md](DESIGN.md) §17.1. |
 | B13 | Pack limits surface late: a pack of 2^32 residues or more fails only when it is encoded. Sizes are a 3.4x guess for `.gz` inputs when the TSV has no size column. | reading | **fixed**. `--max-pack-bases` is capped at 4,000,000,000. `build` and `append` check every planned pack against the limit (4,294,967,294 residues, reference pack included) before reading any input, and `append` drops a reference that would not fit. A `.gz` input without a size column is sized from its gzip trailer. A size that is still wrong (several gzip members and no size column) can fail late as before. Tests `pack_size_limit`, `gzip_length_from_trailer`, `nested_dirs_dry_run_and_size_limits`. |
 
 ### 2.3 Panics and aborts instead of errors
@@ -263,7 +265,7 @@ cost nothing in compression or decode speed.
 | A non-zero exit when a taxon matches nothing. | **done** (B8) |
 | `#` comments in `--list`. | **done** (B9) |
 | Contig and range extraction (`ACCESSION:contig:from-to`); the range decoder already exists. | open |
-| Write to a temporary name and rename, so a killed extract leaves no truncated FASTA. | open |
+| Write to a temporary name and rename, so a killed extract leaves no truncated FASTA. | **done**: `extract -O` writes `.<name>.<pid>.tmp` and renames. Killed part-way, no file with a final name was incomplete (1 or 2 were before); no measurable cost. [DESIGN.md](DESIGN.md) §17.2. |
 
 **Building and maintaining**
 
@@ -300,11 +302,10 @@ cost nothing in compression or decode speed.
 
 What is left, smallest first:
 
-1. Temp-and-rename for `extract`.
-2. Q4 and Q7, then `list --contigs` and range extraction.
-3. The format revision in step 5 (header transform, Q5), which could also carry S5.
-4. B12, Q6 and the rest of section 6.
-5. The compression research in step 6, and S4.
+1. Q4 and Q7, then `list --contigs` and range extraction.
+2. The format revision in step 5 (header transform, Q5), which could also carry S5.
+3. Q6 and the rest of section 6.
+4. The compression research in step 6, and S4.
 
 ## 8. Reproducing
 

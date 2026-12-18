@@ -120,7 +120,7 @@ fn check_append(dir: &tempfile::TempDir, genomes: &[gcompress::plan::InputGenome
         gcompress::archive::plan_append(&ar.catalog, &retaxonomy, &fresh, None, &popts)
     };
     assert_eq!(packs.iter().map(|p| p.len()).sum::<usize>(), 8);
-    let aopts = AppendOptions { remove: vec!["RS_GCF_000000003.1".into()], retaxonomy };
+    let aopts = AppendOptions { remove: vec!["RS_GCF_000000003.1".into()], retaxonomy, ..Default::default() };
     let s = append_archive(&out, &fresh, &packs, &refs, &opts, &aopts).unwrap();
     assert_eq!((s.build.n_genomes, s.removed), (8, 1));
     assert!(s.with_reference > 0, "new packs of existing taxa reference old packs");
@@ -319,11 +319,11 @@ fn interrupted_append_is_recoverable() {
     let rest = genomes[2..].to_vec();
     let packs = plan_packs(&rest, None, &PlanOptions::default());
     let refs = vec![None; packs.len()];
-    append_archive(&out, &rest, &packs, &refs, &test_opts(0), &AppendOptions { remove: vec![], retaxonomy: HashMap::new() }).unwrap();
+    append_archive(&out, &rest, &packs, &refs, &test_opts(0), &AppendOptions::default()).unwrap();
     assert_eq!(Archive::open_quiet(&out).unwrap().trailing_bytes, 0);
     verify_all(&out, &files);
     // the same genomes cannot be appended twice
-    assert!(append_archive(&out, &rest, &packs, &refs, &test_opts(0), &AppendOptions { remove: vec![], retaxonomy: HashMap::new() }).is_err());
+    assert!(append_archive(&out, &rest, &packs, &refs, &test_opts(0), &AppendOptions::default()).is_err());
     verify_all(&out, &files);
 }
 
