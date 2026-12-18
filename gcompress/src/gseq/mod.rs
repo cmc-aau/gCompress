@@ -163,6 +163,31 @@ fn join_in_place(buf: &mut [u8], n_sym: usize, exc: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// As [`join_in_place`] for the first `buf.len()` residues only: `buf` starts with their
+/// `n_sym` symbols, and `runs` and `case` are the parsed lists of the whole stream.
+fn join_prefix(buf: &mut [u8], n_sym: usize, runs: &[(usize, usize, u8)], case: &[(usize, usize)]) {
+    let end = buf.len();
+    let (mut src, mut dst) = (n_sym, end);
+    let n_runs = runs.partition_point(|r| r.0 < end);
+    for &(start, len, b) in runs[..n_runs].iter().rev() {
+        // the last run may reach beyond the prefix
+        let run_end = (start + len).min(end);
+        let tail = dst - run_end;
+        buf.copy_within(src - tail..src, run_end);
+        to_ascii(&mut buf[run_end..run_end + tail]);
+        src -= tail;
+        buf[start..run_end].fill(b);
+        dst = start;
+    }
+    debug_assert_eq!(src, dst);
+    to_ascii(&mut buf[..dst]);
+    for &(start, len) in case.iter().take_while(|c| c.0 < end) {
+        for x in &mut buf[start..(start + len).min(end)] {
+            *x |= 0x20;
+        }
+    }
+}
+
 /// The next run of a delta-coded run list (gap from the end of the previous run, length - 1):
 /// `(start, len)` with `*pos <= start` and `start + len <= limit`. Advances `*pos` to its end.
 fn next_run(r: &mut Reader, pos: &mut usize, limit: usize, what: &str) -> Result<(usize, usize)> {
@@ -758,6 +783,40 @@ impl<'a> GseqStream<'a> {
         Ok(buf)
     }
 
+    /// Whether the stream is in anchor mode, where a block can be decoded without the blocks
+    /// between it and the anchors.
+    pub fn anchored(&self) -> bool {
+        self.blocks.anchor_end > 0
+    }
+
+    /// Decode residues `[0, end)` only: decoding stops at the symbol that `end` falls on, and
+    /// the prefix is expanded in place, so the cost is that of a stream of `end` residues.
+    pub fn decode_prefix_ref(&self, reference: &[u8], end: usize) -> Result<Vec<u8>> {
+        if end >= self.n_res {
+            if end > self.n_res {
+                bail!("residue range out of bounds");
+            }
+            return self.decode_all_ref(reference);
+        }
+        let (runs, cum, case) = parse_exc(&self.exc, self.n_res)?;
+        if self.n_sym + cum.last().copied().unwrap_or(0) != self.n_res {
+            bail!("residue count mismatch in gseq stream");
+        }
+        let runs2: Vec<(usize, usize)> = runs.iter().map(|&(a, l, _)| (a, l)).collect();
+        let n_sym = sym_of(&runs2, &cum, end);
+        let stop = self.prefix + n_sym;
+        let mut buf = self.sym_buf(reference, end)?;
+        for b in (0..self.n_blocks()).take_while(|&b| self.blocks.starts[b] < stop) {
+            self.decode_block(b, &mut buf, stop)?;
+        }
+        if self.prefix > 0 {
+            buf.copy_within(self.prefix..stop, 0);
+        }
+        buf.truncate(end);
+        join_prefix(&mut buf, n_sym, &runs, &case);
+        Ok(buf)
+    }
+
     /// Decode only the residue ranges `[a, b)`, decoding the blocks they need (plus the anchors
     /// in anchor mode, or every earlier block otherwise). Returns the residues of each range.
     pub fn decode_ranges(&self, ranges: &[(usize, usize)]) -> Result<Vec<Vec<u8>>> {
@@ -1010,6 +1069,42 @@ mod tests {
             // a partial range across a boundary
             let r = gs.decode_ranges(&[(1990, 2100), (all.len() - 70_000, all.len() - 50_000)]).unwrap();
             assert!(r[0] == all[1990..2100] && r[1] == all[all.len() - 70_000..all.len() - 50_000]);
+        }
+    }
+
+    #[test]
+    fn prefix_decode_matches_full_decode() {
+        let mut seed = 0x5eed_1234_abcd_ef01u64;
+        let base = random_dna(30_000, &mut seed);
+        let mut all = Vec::new();
+        for _ in 0..6 {
+            all.extend_from_slice(&mutate(&base, 20, &mut seed));
+        }
+        // exception runs and lower-case runs, some touching each other and both ends
+        let n = all.len();
+        for (a, len, b) in [(0, 7, b'N'), (5_000, 300, b'N'), (5_300, 2, b'R'), (61_000, 1, b'Y'), (n - 50, 50, b'N')] {
+            all[a..a + len].fill(b);
+        }
+        for (a, len) in [(3, 20), (5_250, 100), (90_000, 5_000), (n - 60, 30)] {
+            all[a..a + len].make_ascii_lowercase();
+        }
+        let reference = symbols_of(mutate(&base, 10, &mut seed));
+        let lens = vec![(n / 6) as u64; 6];
+        let streams = [
+            (encode_owned(all.clone(), &MatchParams::default(), &[], 0).unwrap().0, Vec::new()),
+            (encode_owned(all.clone(), &MatchParams::default(), &lens, 2).unwrap().0, Vec::new()),
+            (encode_owned_ref(all.clone(), &MatchParams::default(), &[], 0, reference.clone()).unwrap().0, reference),
+        ];
+        for (i, (enc, reference)) in streams.iter().enumerate() {
+            let gs = GseqStream::open(enc, n).unwrap();
+            assert_eq!(gs.anchored(), i == 1);
+            assert_eq!(gs.decode_all_ref(reference).unwrap(), all);
+            let mut ends = vec![0, 1, 6, 7, 8, 5_000, 5_001, 5_299, 5_300, 5_301, 5_302, 5_350, 61_000, 61_001, n / 6, n / 3, 92_000, n - 60, n - 50, n - 49, n - 1, n];
+            ends.extend((0..40).map(|_| rng(&mut seed) as usize % (n + 1)));
+            for end in ends {
+                assert!(gs.decode_prefix_ref(reference, end).unwrap() == all[..end], "stream {i}, prefix {end}");
+            }
+            assert!(gs.decode_prefix_ref(reference, n + 1).is_err());
         }
     }
 

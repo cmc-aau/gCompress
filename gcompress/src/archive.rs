@@ -293,6 +293,51 @@ pub struct AppendOptions {
     pub restore: Vec<RemovedGenome>,
 }
 
+/// A contig of one genome, or part of one: `ACCESSION:CONTIG` or `ACCESSION:CONTIG:FROM-TO`,
+/// with positions counted from 1 and both ends included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub accession: String,
+    /// The sequence name: the header line up to its first space or tab.
+    pub contig: String,
+    pub range: Option<(u64, u64)>,
+}
+
+impl std::str::FromStr for Region {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Region> {
+        let (accession, rest) = s.split_once(':').filter(|(a, c)| !a.is_empty() && !c.is_empty()).with_context(|| format!("'{s}' is not ACCESSION:CONTIG or ACCESSION:CONTIG:FROM-TO"))?;
+        let accession = crate::catalog::normalize_accession(accession).to_string();
+        // a trailing FROM-TO is a range; a contig name may itself contain colons
+        if let Some((contig, range)) = rest.rsplit_once(':') {
+            let ends = range.split_once('-').filter(|(a, b)| !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit()));
+            if let (Some((a, b)), false) = (ends, contig.is_empty()) {
+                let (a, b): (u64, u64) = (a.parse().with_context(|| format!("'{s}': bad position"))?, b.parse().with_context(|| format!("'{s}': bad position"))?);
+                if a == 0 || a > b {
+                    bail!("'{s}': positions start at 1 and FROM must not exceed TO");
+                }
+                return Ok(Region { accession, contig: contig.to_string(), range: Some((a, b)) });
+            }
+        }
+        Ok(Region { accession, contig: rest.to_string(), range: None })
+    }
+}
+
+/// What [`Archive::fetch_regions`] returns for one region.
+#[derive(Clone, Debug)]
+pub struct RegionSeq {
+    /// The contig's header line, without `>`.
+    pub header: Vec<u8>,
+    /// First and last position returned, counted from 1 (the whole contig if no range was given).
+    pub from: u64,
+    pub to: u64,
+    pub contig_len: u64,
+    /// Line width of the contig in the original file.
+    pub width: u32,
+    pub seq: Vec<u8>,
+}
+
 /// A genome an append removed from the catalogue. Its bytes are still in its pack.
 #[derive(Clone, Debug)]
 pub struct RemovedGenome {
@@ -910,6 +955,94 @@ impl Archive {
         Ok(buf)
     }
 
+    /// A pack's directory, headers and record lengths. Only the start of the pack is read: the
+    /// sequence, which is nearly all of it, is not.
+    pub fn read_pack_index(&self, pack: u32) -> Result<pack::PackIndex> {
+        let p = &self.catalog.packs[pack as usize];
+        let mut buf = vec![0u8; p.len.min(64 << 10) as usize];
+        self.file.read_exact_at(&mut buf, p.offset)?;
+        let need = pack::index_len(&pack::read_pack_header(&buf)?)?;
+        if need as u64 > p.len {
+            bail!("pack {pack}: streams longer than the pack");
+        }
+        if need > buf.len() {
+            let have = buf.len();
+            buf.resize(need, 0);
+            self.file.read_exact_at(&mut buf[have..], p.offset + have as u64)?;
+        }
+        pack::read_pack_index(&buf).with_context(|| format!("reading the index of pack {pack}"))
+    }
+
+    /// Fetch contigs or parts of contigs, one result per region and in the same order.
+    /// Regions in one pack share one decode, which reads no more of the pack's sequence than
+    /// the last of them needs.
+    pub fn fetch_regions(&self, regions: &[Region]) -> Vec<Result<RegionSeq>> {
+        let idx = self.catalog.accession_index();
+        let mut out: Vec<Option<Result<RegionSeq>>> = regions.iter().map(|_| None).collect();
+        // pack -> (region, genome index in the pack)
+        let mut by_pack: BTreeMap<u32, Vec<(usize, usize)>> = BTreeMap::new();
+        for (i, r) in regions.iter().enumerate() {
+            match idx.get(crate::catalog::normalize_accession(&r.accession)) {
+                Some(&id) => {
+                    let g = &self.catalog.genomes[id as usize];
+                    by_pack.entry(g.pack).or_default().push((i, g.index as usize));
+                }
+                None => out[i] = Some(Err(anyhow::anyhow!("accession not in archive: {}", r.accession))),
+            }
+        }
+        let fetched: Vec<Vec<(usize, Result<RegionSeq>)>> = by_pack
+            .par_iter()
+            .map(|(&p, items)| match self.fetch_in_pack(p, items, regions) {
+                Ok(v) => v,
+                // a pack that cannot be read fails every region in it
+                Err(e) => items.iter().map(|&(i, _)| (i, Err(anyhow::anyhow!("{e:#}")))).collect(),
+            })
+            .collect();
+        for (i, r) in fetched.into_iter().flatten() {
+            out[i] = Some(r);
+        }
+        out.into_iter().map(|r| r.expect("every region is answered")).collect()
+    }
+
+    fn fetch_in_pack(&self, p: u32, items: &[(usize, usize)], regions: &[Region]) -> Result<Vec<(usize, Result<RegionSeq>)>> {
+        let index = self.read_pack_index(p)?;
+        let mut out = Vec::with_capacity(items.len());
+        // regions that were found, with their residue range in the pack's sequence
+        let mut found: Vec<(usize, RegionSeq)> = Vec::new();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for &(i, genome) in items {
+            let r = &regions[i];
+            let locate = || -> Result<(RegionSeq, (usize, usize))> {
+                let contigs = index.contigs(genome)?.with_context(|| format!("{} is stored verbatim (its file is not FASTA), so it has no contigs", r.accession))?;
+                let c = contigs.iter().find(|c| c.name() == r.contig.as_bytes()).with_context(|| format!("{} has no contig named '{}'", r.accession, r.contig))?;
+                let (from, to) = r.range.unwrap_or((1, c.len));
+                if r.range.is_some() && (from == 0 || from > to) {
+                    bail!("{from}-{to} is not a range: positions start at 1 and FROM must not exceed TO");
+                }
+                if to > c.len {
+                    bail!("contig '{}' of {} has {} residues; {from}-{to} is outside it", r.contig, r.accession, c.len);
+                }
+                let a = c.start + (from - 1) as usize;
+                Ok((RegionSeq { header: c.header.to_vec(), from, to, contig_len: c.len, width: c.width, seq: Vec::new() }, (a, c.start + to as usize)))
+            };
+            match locate() {
+                Ok((seq, range)) => {
+                    found.push((i, seq));
+                    ranges.push(range);
+                }
+                Err(e) => out.push((i, Err(e))),
+            }
+        }
+        if !found.is_empty() {
+            let seqs = pack::decode_residue_ranges(&self.read_pack_bytes(p)?, &self.reference_of(p)?, &ranges).with_context(|| format!("decoding pack {p}"))?;
+            for ((i, mut r), seq) in found.into_iter().zip(seqs) {
+                r.seq = seq;
+                out.push((i, Ok(r)));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn read_pack_header(&self, pack: u32) -> Result<pack::PackHeader> {
         let p = &self.catalog.packs[pack as usize];
         let n = p.len.min(512) as usize;
@@ -1011,12 +1144,12 @@ impl Archive {
         })
     }
 
-    /// Decode a pack for `members`: only what they need when they are a minority of the pack
-    /// (and `full` is not requested). `reference` must be the pack's reference symbols, if any.
+    /// Decode a pack for `members`: only up to the last of them, unless they are the whole
+    /// pack or `full` is requested. `reference` must be the pack's reference symbols, if any.
     fn decode_for(&self, pack: u32, members: &[u32], full: bool, reference: &[u8]) -> Result<DecodedPack> {
         let n_in_pack = self.catalog.packs[pack as usize].n_genomes as usize;
         let want: Vec<usize>;
-        let w = if !full && members.len() * 2 < n_in_pack {
+        let w = if !full && members.len() < n_in_pack {
             want = members.iter().map(|&id| self.catalog.genomes[id as usize].index as usize).collect();
             Some(&want[..])
         } else {

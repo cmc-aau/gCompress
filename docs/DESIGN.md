@@ -822,3 +822,134 @@ in `tests/cli.rs` runs removals over two appends (one of which adds packs), then
 reclassified one and re-encodes a changed one, through `--dry-run`, `--verify` and `verify`; it also checks that
 extraction leaves no temporary file, including after a write that fails.
 
+## 18. Q4, Q7, `list --contigs` and region extraction (2026-12-19)
+
+No format change. Q7 changes the order in which a new archive is packed; existing archives are read as before.
+
+### 18.1 Stop decoding at the last wanted genome (REVIEW Q4)
+
+A pack's sequence is decoded from its start (§12), so everything after the last wanted genome is wasted work. A
+partial decode existed, but only for queries that wanted fewer than half of a pack's genomes: it returns each
+wanted range as its own copy, which costs two extra copies of the residues and was not worth it for larger
+requests, so those decoded the whole pack.
+
+`GseqStream::decode_prefix_ref` decodes residues `[0, end)` in one piece: tokens up to the symbol that `end` falls
+on, then the same in-place expansion as a full decode, with exception and case runs clipped at `end`. It needs no
+second copy. `decode_pack_ref` now takes the wanted genomes for every query that does not want the whole pack and
+picks by what is wanted:
+
+| Wanted, as a share of the residues up to the last wanted genome | Path |
+|---|---|
+| under half | ranges: only the wanted residues are produced; in anchor mode the other genomes' blocks are skipped too |
+| half or more | prefix: that stretch is decoded and expanded in place |
+| the whole pack | full decode, as before |
+
+One thread, old against new binary:
+
+| Query | Before | After |
+|---|---|---|
+| R232, first 60% of pack 592 (427 *E. coli*) | 2.45 s, 2.10 GB | 1.49 s, 1.32 GB |
+| R232, `--taxon "s__Serratia quinivorans"` (first 31 of 61 genomes of a pooled pack) | 2.07 s, 483 MB | 1.46 s, 326 MB |
+| Campylobacterales, first 60% of a 1,031-genome pack | 2.13 s, 1.75 GB | 1.54 s, 1.07 GB |
+| Campylobacterales, first 60% of a 740-genome pack | 6.03 s, 1.20 GB | 3.75 s, 0.74 GB |
+| Campylobacterales, all but the last genome of the 1,031-genome pack | 2.19 s | 2.19 s |
+
+On R232, 153 pooled packs start with a species that holds between half and 80% of the pack's genomes; a taxon query
+for such a species is the second row. Tests: `prefix_decode_matches_full_decode` (62 prefix lengths on plain,
+anchor-mode and reference streams, with exception and case runs at both ends) and `any_subset_decodes` (all 128
+subsets of a 7-genome pack on the same three kinds of stream).
+
+### 18.2 Representatives first (REVIEW Q7)
+
+`build --representatives FILE` and `append --representatives FILE` take a list of accessions
+(`PlanOptions::representatives`). The rule is the same for every pack: its representatives come first, in their
+order, and the other genomes follow in theirs. The planner sorts each species with its representative ahead of
+the `--order` rank, so the representative of a species with packs of its own is the first genome of the species'
+first pack, and once the packs are formed it moves the representatives of each pack to the front, which in a
+pooled pack is one per species.
+
+Where the representatives are in the R232 archive as built (from `r232_list.tsv` and GTDB's list), as the sequence
+that must be decoded to reach the end of the representative:
+
+| Packs | Representatives | Now, mean (median, 90th percentile) | Representatives first |
+|---|---|---|---|
+| one species | 1,463 | 207 Mbp (79, 589) | 4.5 Mbp (4.2, 7.5) |
+| pooled | 198,460 | 99 Mbp (98, 183) | 62 Mbp (54, 125) |
+
+Only 252 of the 1,463 are first in their pack today. Campylobacterales (14,392 genomes, 1,516 species), built
+with and without the list:
+
+| | Without | With `--representatives` |
+|---|---|---|
+| Archive | 724,894,030 bytes | 725,389,757 bytes (+0.07%) |
+| One-species packs (18) | 157.18 MB | 157.24 MB |
+| Pooled packs (49) | 567.27 MB | 567.71 MB (+0.08%) |
+| The 14 representatives of species with their own packs, one thread | 0.13–5.48 s each, 15.5 s together; 36–1,158 MB | 0.09–0.13 s each, 1.5 s together; 14–51 MB |
+| 80 random representatives (nearly all in pooled packs), one thread | 196 s | 180 s |
+| All 1,516 representatives, 32 threads | 180 s CPU, 9.7–10.6 s, 4.2–4.7 GB | 134 s CPU, 8.6–8.9 s, 1.9–2.0 GB |
+
+The archive verifies, and in none of its 67 packs is a representative behind another genome.
+
+The two kinds of pack gain differently. In a pack of one species the representative costs what a first genome
+costs, and the archive does not grow: with the representative first only within its species, and the pooled packs
+left alone, the archive was 9 kB smaller than without the list. In a pooled pack a representative gains 8% on
+average for 38% less sequence ahead of it, because that sequence is now the other representatives: mostly
+literals, which are the slow part to decode, where the genomes moved behind them were mostly cheap copies. The
+pooled packs also pay the 0.08%. The pooled packs were first left out for that reason and then included, so that
+the option does one thing in every pack: representatives first. Making a single genome of a pooled pack fast
+needs random access within the pack (anchor mode, at its size cost, §12), not a different order.
+
+The R232 archive was built without the list. It gains from Q7 only when it is rebuilt; by the pooled-pack figure
+above that would add about 0.1 GB to its 133 GB.
+
+### 18.3 `list --contigs`
+
+A pack stores its directory, header and length streams before its sequence. `Archive::read_pack_index` reads the
+pack header and those three streams only and returns a `PackIndex`, from which `contigs(i)` gives each record's
+header line, length, line width and position in the sequence stream. `list --contigs` prints accession, sequence
+name, length and description for the selected genomes, pack by pack in parallel and in catalogue order. A genome
+stored verbatim has no records; the command says how many there were.
+
+| R232 | Time | Peak memory |
+|---|---|---|
+| one genome | 0.36 s (the catalogue is 0.34 s of it) | 230 MB |
+| `g__Escherichia`, 6,759,310 contigs | 1.29 s | 2.19 GB |
+| all 901,341 genomes, 128,195,961 contigs, 19.4 GB of text | 14.9 s | 4.47 GB |
+
+The count equals the contig count `info` reports. The directory parser is now one function shared with the full
+decoder (`parse_index`), with the checks of §16.1.
+
+### 18.4 `extract --region`
+
+`ACCESSION:CONTIG` or `ACCESSION:CONTIG:FROM-TO`, positions from 1, both ends included (as `samtools faidx`).
+`Archive::fetch_regions` groups the regions by pack, finds each contig in the pack index, and decodes the residue
+ranges with `decode_ranges_ref`, which stops at the last range and in anchor mode skips the blocks of other
+genomes. A whole contig is written with its original header and line width, so it equals the record in the file;
+a range goes under `>CONTIG:FROM-TO`. Results keep the order of the request. A contig name may contain colons: only
+a trailing `:digits-digits` is taken as a range.
+
+| R232, one thread | Time | Peak memory |
+|---|---|---|
+| `GCF_000005845.2:NC_000913.3:1000001-1001000` | 0.68 s | 335 MB |
+| `GCF_000005845.2:NC_000913.3` (the whole chromosome) | 0.69 s | 343 MB |
+| the genome, `--genome GCF_000005845.2` | 0.68 s | 328 MB |
+| 500 bp of the third contig of the first genome of a pooled pack | 0.42 s | 231 MB |
+| that genome | 0.69 s | 232 MB |
+
+A region costs what reaching it costs: the catalogue (0.34 s) and the sequence ahead of it in the pack. It saves
+output, not decoding, except where the region is early in a genome that is early in its pack. Both regions were
+compared with the same positions of the extracted genome.
+
+### 18.5 Checks
+
+54 tests pass (38 unit, 16 integration) and clippy is clean. `representatives_lead_their_packs` builds pooled and
+one-species packs with the list, appends with one, and checks the order of every pack. `contigs_and_regions` in `tests/cli.rs` runs both
+commands on gseq, anchor-mode and zstd archives and on packs with a reference: whole contigs against the file's
+records, ranges at both ends of a contig, lower case and N runs, two line widths, an empty contig, a contig name
+with a colon, a regions file, and eight kinds of bad region. The mutation fuzz now also reads the pack index and
+decodes residue ranges from it: no panic in 24,000 mutated packs in a debug build. Full R232 verify with the final
+binary: OK, 901,341 genomes in 1,191 s (`bench/review/r232_verify_q4_index.log`). That is slower than the 1,039 s
+of §16.4, on a host that was carrying other load (load average about 60 without this job). The whole-pack path
+is not changed by this work, and the previous commit and this binary alternated on the Campylobacterales archive
+(verify, 16 threads) overlap: 19.4, 22.7 and 23.2 s against 20.7, 21.5 and 19.7 s.
+
