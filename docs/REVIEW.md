@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-18 13:37, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-18 15:39, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -56,6 +56,10 @@ How far the addressed items were taken:
   `subset`, `compact`, the memory budget, the library overview, the Python module and shell
   completions. 64 tests pass, clippy is
   clean, and the full R232 verify passes with the final binary.
+- **Safe code**: the `unsafe` that this work brought in (the literal decoder's raw pointers,
+  the catalogue's uninitialised fill, the MD5's pointer loads) was replaced by safe code, for
+  2–3% on pooled-pack decoding. Two one-line exceptions remain, a cache prefetch and the call
+  into the AVX2 MD5 ([DESIGN.md](DESIGN.md) §19.8).
 
 ## 1. Summary
 

@@ -300,13 +300,7 @@ impl Index {
     }
     #[inline]
     fn prefetch(&self, kmer: u64) {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            let (b, _) = self.hash(kmer);
-            std::arch::x86_64::_mm_prefetch(self.table.as_ptr().add(b) as *const i8, std::arch::x86_64::_MM_HINT_T0);
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = kmer;
+        crate::hint::prefetch(&self.table, self.hash(kmer).0);
     }
     /// Candidate positions whose fingerprint matches.
     #[inline]

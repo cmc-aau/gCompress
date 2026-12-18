@@ -283,12 +283,13 @@ impl Catalog {
             .collect::<Result<_>>()?;
         c.taxa = taxa.into_iter().flatten().collect();
 
-        // Each chunk fills its own stretch of the genome table. The table is written in place
-        // by the threads that parse it: on a large archive, touching its memory for the first
-        // time on one thread costs more than everything else here.
-        let mut genomes: Vec<GenomeEntry> = Vec::with_capacity(ng as usize);
-        let mut slices: Vec<&mut [std::mem::MaybeUninit<GenomeEntry>]> = Vec::with_capacity(n_gen_sec);
-        let mut rest = &mut genomes.spare_capacity_mut()[..ng as usize];
+        // Each chunk fills its own stretch of the genome table. On a large archive, touching
+        // the table's memory for the first time on one thread costs more than everything else
+        // here, so it is allocated by a parallel collect, which writes each element from the
+        // thread that produces it, and then filled in place by the threads that parse it.
+        let mut genomes: Vec<GenomeEntry> = (0..ng as usize).into_par_iter().map(|_| GenomeEntry::default()).collect();
+        let mut slices: Vec<&mut [GenomeEntry]> = Vec::with_capacity(n_gen_sec);
+        let mut rest = &mut genomes[..];
         for k in 0..n_gen_sec {
             let end = genome_starts.get(k + 1).copied().unwrap_or(ng as usize);
             let (head, tail) = rest.split_at_mut(end - genome_starts[k]);
@@ -297,12 +298,6 @@ impl Catalog {
         }
         let (n_taxa, n_packs) = (c.taxa.len(), c.packs.len());
         slices.into_par_iter().enumerate().with_min_len(n_gen_sec.div_ceil(TASKS).max(1)).try_for_each(|(k, out)| -> Result<()> {
-            for slot in out.iter_mut() {
-                slot.write(GenomeEntry::default());
-            }
-            // SAFETY: every element of `out` was initialised just above, and `MaybeUninit<T>`
-            // has the layout of `T`.
-            let out = unsafe { &mut *(out as *mut [std::mem::MaybeUninit<GenomeEntry>] as *mut [GenomeEntry]) };
             let mut r = Reader::new(&raw[2 + n_taxa_sec + k]);
             let n = out.len();
             let lens: Vec<usize> = (0..n).map(|_| r.count(1)).collect::<Result<_>>()?;
@@ -341,10 +336,6 @@ impl Catalog {
             }
             Ok(())
         })?;
-        // SAFETY: the slices cover the first `ng` elements exactly and every one was
-        // initialised. (After an error above the vector keeps length 0: the entries already
-        // written are not dropped, which leaks their accessions but is sound.)
-        unsafe { genomes.set_len(ng as usize) };
         c.genomes = genomes;
         Ok(c)
     }
@@ -593,7 +584,7 @@ mod tests {
     fn sample(n: usize) -> Catalog {
         let taxa: Vec<String> = (0..n / 3 + 1).map(|i| format!("d__Bacteria;p__P{};s__Species number {i}", i % 7)).collect();
         let packs: Vec<PackEntry> =
-            (0..n / 50 + 2).map(|i| PackEntry { offset: 16 + 1000 * i as u64, len: 999, n_genomes: 50, raw_bytes: 1 << 33, xxh3: i as u64 * 0x9e37_79b9_7f4a_7c15, ref_pack: (i % 3 == 2).then_some(i as u32 - 1) }).collect();
+            (0..n / 50 + 2).map(|i| PackEntry { offset: 16 + 1000 * i as u64, len: 999, n_genomes: 50, raw_bytes: 1 << 33, xxh3: (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15), ref_pack: (i % 3 == 2).then(|| i as u32 - 1) }).collect();
         let genomes: Vec<GenomeEntry> = (0..n)
             .map(|i| GenomeEntry {
                 accession: if i == 5 { "ü-not-ascii".into() } else { format!("GCF_{:09}.{}", i * 7919 % 1_000_003, i % 3 + 1) },

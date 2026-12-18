@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use gcompress::archive::{build_archive, Archive, BuildOptions};
