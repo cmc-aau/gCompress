@@ -217,3 +217,102 @@ fn empty_matches_list_comments_and_noop_append() {
     assert_eq!(ok(&["list", archive]).split(|&b| b == b'\n').filter(|l| !l.is_empty()).count(), 5);
     ok(&["verify", archive]);
 }
+
+/// `extract --nested`, `append --dry-run`, and pack limits checked before encoding (B13).
+#[test]
+fn nested_dirs_dry_run_and_size_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let expected = write_genomes(d, 0..6, "genomes.tsv");
+    // one accession that is not in the NCBI form
+    let tsv = d.join("genomes.tsv");
+    let mut table = std::fs::read_to_string(&tsv).unwrap();
+    table.push_str(&format!("custom7\t{}\t{}\n", d.join("GCF_000000000.1.fna").display(), TAXA[0]));
+    std::fs::write(&tsv, &table).unwrap();
+    let archive = d.join("a.gcz");
+    let (archive, tsv) = (archive.to_str().unwrap(), tsv.to_str().unwrap());
+    ok(&["build", "-g", tsv, "-o", archive, "--min-pack-bases", "100000", "--max-pack-bases", "200000", "-q"]);
+    let err = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+
+    // nested output
+    let out = d.join("out");
+    ok(&["extract", archive, "--all", "-O", out.to_str().unwrap(), "--nested", "--verify"]);
+    for (acc, data) in &expected {
+        let n = &acc[10..13];
+        assert_eq!(&std::fs::read(out.join(format!("GCF/000/000/{n}/{acc}.fna"))).unwrap(), data, "{acc}");
+        assert!(!out.join(format!("{acc}.fna")).exists());
+    }
+    assert_eq!(std::fs::read(out.join("custom7.fna")).unwrap(), expected["GCF_000000000.1"]);
+    let gz = d.join("gz");
+    ok(&["extract", archive, "--genome", "GCF_000000003.1", "-O", gz.to_str().unwrap(), "--nested", "--gzip", "1"]);
+    assert!(gz.join("GCF/000/000/003/GCF_000000003.1.fna.gz").is_file());
+    let no_dir = gcompress(&["extract", archive, "--all", "-c", "--nested"]);
+    assert!(no_dir.status.code() == Some(1) && no_dir.stdout.is_empty() && err(&no_dir).contains("--nested arranges the files written by -O"), "{}", err(&no_dir));
+    // the same layout as tar member names
+    let tar = ok(&["extract", archive, "--all", "--tar", "--nested"]);
+    let mut names: Vec<String> = Vec::new();
+    let mut at = 0;
+    while tar[at] != 0 {
+        let h = &tar[at..at + 512];
+        names.push(String::from_utf8(h[..100].split(|&b| b == 0).next().unwrap().to_vec()).unwrap());
+        let size = usize::from_str_radix(std::str::from_utf8(&h[124..135]).unwrap(), 8).unwrap();
+        at += 512 + size.div_ceil(512) * 512;
+    }
+    names.sort();
+    assert_eq!(names.len(), 7);
+    assert_eq!(names[0], "GCF/000/000/000/GCF_000000000.1.fna");
+    assert_eq!(names[6], "custom7.fna");
+
+    // dry run of an update: three new genomes, one removal, one reclassification
+    write_genomes(d, 6..9, "more.tsv");
+    let more = d.join("more.tsv");
+    let new_taxonomy = "d__Bacteria;p__P1;c__C1;o__O1;f__F1;g__G1;s__G1 renamed";
+    let mut table = std::fs::read_to_string(&more).unwrap();
+    table.push_str(&format!("GCF_000000001.1\t{}\t{new_taxonomy}\n", d.join("GCF_000000001.1.fna").display()));
+    std::fs::write(&more, table).unwrap();
+    let remove = d.join("remove.txt");
+    std::fs::write(&remove, "GCF_000000002.1\nGCF_999999999.1\n").unwrap();
+    let before = std::fs::read(archive).unwrap();
+    let args = ["append", archive, "-g", more.to_str().unwrap(), "--remove", remove.to_str().unwrap(), "-q"];
+    let dry = gcompress(&[&args[..], &["--dry-run"]].concat());
+    assert!(dry.status.success(), "{}", err(&dry));
+    assert!(std::fs::read(archive).unwrap() == before, "a dry run changed the archive");
+    let listing = String::from_utf8(dry.stdout.clone()).unwrap();
+    let rows: Vec<Vec<&str>> = listing.lines().skip(1).map(|l| l.split('\t').collect()).collect();
+    assert!(listing.starts_with("action\taccession\t"), "{listing}");
+    let of = |action: &str| {
+        let mut v = rows.iter().filter(|r| r[0] == action).map(|r| r[1]).collect::<Vec<_>>();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(of("add"), ["GCF_000000006.1", "GCF_000000007.1", "GCF_000000008.1"], "{listing}");
+    assert_eq!(of("remove"), ["GCF_000000002.1"], "{listing}");
+    assert_eq!(of("reclassify"), ["GCF_000000001.1"], "{listing}");
+    let re = rows.iter().find(|r| r[0] == "reclassify").unwrap();
+    assert_eq!((re[2], re[3]), (TAXA[1], new_taxonomy));
+    assert!(rows.iter().all(|r| r.len() == 5), "{listing}");
+    assert!(err(&dry).contains("would add 3 genomes") && err(&dry).contains("remove 1 and reclassify 1"), "{}", err(&dry));
+    assert!(err(&dry).contains("1 accession(s) to remove are not in the archive: GCF_999999999.1"), "{}", err(&dry));
+    // the real run does what the dry run said
+    let real = gcompress(&args);
+    assert!(real.status.success(), "{}", err(&real));
+    assert!(err(&real).contains("+3 genomes") && err(&real).contains("1 removed, 1 reclassified"), "{}", err(&real));
+    let listed = String::from_utf8(ok(&["list", archive, "--long"])).unwrap();
+    assert_eq!(listed.lines().count(), 7 + 3 - 1);
+    assert!(listed.lines().any(|l| l.starts_with("GCF_000000001.1\t") && l.ends_with(new_taxonomy)), "{listed}");
+    // the packs the dry run named are the packs the genomes went to
+    for r in rows.iter().filter(|r| r[0] == "add") {
+        assert!(listed.lines().any(|l| l.starts_with(&format!("{}\t{}\t", r[1], r[3]))), "{} not in pack {}:\n{listed}", r[1], r[3]);
+    }
+
+    // B13: a pack that cannot fit is refused before any input is read
+    let big = d.join("big.tsv");
+    std::fs::write(&big, format!("GCF_000000050.1\t{}\t{}\t5000000000\n", d.join("GCF_000000000.1.fna").display(), TAXA[0])).unwrap();
+    let out_path = d.join("big.gcz");
+    let build = gcompress(&["build", "-g", big.to_str().unwrap(), "-o", out_path.to_str().unwrap(), "-q"]);
+    assert_eq!(build.status.code(), Some(1));
+    assert!(err(&build).contains("exceed the 4294967294 bases one pack can hold") && err(&build).contains("genome GCF_000000050.1"), "{}", err(&build));
+    assert!(!out_path.exists() && !d.join("big.gcz.tmp").exists());
+    let build = gcompress(&["build", "-g", tsv, "-o", out_path.to_str().unwrap(), "--max-pack-bases", "5000000000"]);
+    assert_eq!(build.status.code(), Some(2), "--max-pack-bases is capped");
+}
