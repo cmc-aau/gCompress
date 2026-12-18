@@ -77,7 +77,7 @@ fn build_extract_roundtrip() {
 
     let genomes = read_genomes_tsv(&tsv_path).unwrap();
     // small packs so the test exercises pooling and splitting
-    let packs = plan_packs(&genomes, None, &PlanOptions { min_pack_bases: 150_000, max_pack_bases: 200_000 });
+    let packs = plan_packs(&genomes, None, &PlanOptions { min_pack_bases: 150_000, max_pack_bases: 200_000, ..Default::default() });
     assert!(packs.len() > 2);
     for anchors in [0usize, 2] {
         check_archive(&dir, &genomes, &packs, &expected, anchors);
@@ -91,7 +91,7 @@ fn check_append(dir: &tempfile::TempDir, genomes: &[gcompress::plan::InputGenome
     use gcompress::archive::{append_archive, AppendOptions};
     let out = dir.path().join("append.gcz");
     let opts = BuildOptions { codec: CodecOptions::default(), params: "test".into(), verbose: false, verify: true };
-    let popts = PlanOptions { min_pack_bases: 150_000, max_pack_bases: 200_000 };
+    let popts = PlanOptions { min_pack_bases: 150_000, max_pack_bases: 200_000, ..Default::default() };
     let first: Vec<_> = genomes[..16].to_vec();
     build_archive(&first, &plan_packs(&first, None, &popts), &out, &opts).unwrap();
     let len0 = std::fs::metadata(&out).unwrap().len();

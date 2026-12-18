@@ -426,3 +426,208 @@ fn removed_genomes_are_restored_and_extract_renames() {
     ok(&["extract", archive, "--genome", "GCF_000000001.1", "-O", out_dir.to_str().unwrap()]);
     assert_eq!(std::fs::read(out_dir.join("GCF_000000001.1.fna")).unwrap(), expected["GCF_000000001.1"]);
 }
+
+/// `list --contigs` and `extract --region`, on gseq, anchor-mode and zstd packs and on a pack
+/// with a reference.
+#[test]
+fn contigs_and_regions() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |name: &str| d.join(name).to_str().unwrap().to_string();
+    let err = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    let mut expected = write_genomes(d, 0..6, "genomes.tsv");
+    // a genome with lower case, N runs and two line widths, and a file that is not FASTA
+    let mut seed = 77u64;
+    let mut s1 = random_seq(1000, &mut seed);
+    s1[..30].fill(b'N');
+    s1[100..180].make_ascii_lowercase();
+    s1[500..520].fill(b'n');
+    s1[995..].fill(b'N');
+    let s2 = random_seq(333, &mut seed);
+    let mut odd = b">c:1 first one\n".to_vec();
+    for l in s1.chunks(60) {
+        odd.extend_from_slice(l);
+        odd.push(b'\n');
+    }
+    odd.extend_from_slice(b">second\tdescribed after a tab\n");
+    for l in s2.chunks(70) {
+        odd.extend_from_slice(l);
+        odd.push(b'\n');
+    }
+    odd.extend_from_slice(b">empty\n");
+    std::fs::write(p("odd.fna"), &odd).unwrap();
+    std::fs::write(p("text.fna"), "not a FASTA file\r\n").unwrap();
+    let mut table = std::fs::read_to_string(p("genomes.tsv")).unwrap();
+    table.push_str(&format!("GCF_000000100.1\t{}\t{}\nGCF_000000101.1\t{}\t{}\n", p("odd.fna"), TAXA[0], p("text.fna"), TAXA[0]));
+    std::fs::write(p("genomes.tsv"), &table).unwrap();
+    expected.extend(write_genomes(d, 6..9, "more.tsv"));
+    let records = |data: &[u8]| -> Vec<(String, Vec<u8>)> {
+        let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+        for l in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            match l[0] {
+                b'>' => out.push((String::from_utf8(l[1..].to_vec()).unwrap(), Vec::new())),
+                _ => out.last_mut().unwrap().1.extend_from_slice(l),
+            }
+        }
+        out
+    };
+
+    for (variant, extra) in [("gseq", vec![]), ("anchors", vec!["--anchors", "2"]), ("zstd", vec!["--seq-codec", "zstd"])] {
+        let archive = p(&format!("{variant}.gcz"));
+        let archive = archive.as_str();
+        ok(&[&["build", "-g", &p("genomes.tsv"), "-o", archive, "--min-pack-bases", "100000", "--max-pack-bases", "200000", "-q"][..], &extra[..]].concat());
+        if variant == "gseq" {
+            // new packs of existing species, which reference old packs
+            let out = gcompress(&["append", archive, "-g", &p("more.tsv"), "-q"]);
+            assert!(out.status.success() && err(&out).contains("+3 genomes") && !err(&out).contains("(0 with a reference pack"), "{}", err(&out));
+        }
+        let n_fasta = if variant == "gseq" { 9 } else { 6 };
+
+        // contigs
+        let listed = gcompress(&["list", archive, "--contigs"]);
+        assert!(listed.status.success() && err(&listed).contains("1 genome(s) are stored verbatim"), "{variant}: {}", err(&listed));
+        let text = String::from_utf8(listed.stdout).unwrap();
+        let rows: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect()).collect();
+        assert_eq!(rows.len(), 2 * n_fasta + 3, "{variant}");
+        assert!(rows.iter().all(|r| r.len() == 4), "{text}");
+        for i in 0..n_fasta {
+            let acc = format!("GCF_{i:09}.1");
+            let mine: Vec<&Vec<&str>> = rows.iter().filter(|r| r[0] == acc).collect();
+            assert_eq!(mine.len(), 2);
+            assert_eq!(mine[0][1..], ["ctg1", "25000", format!("genome {i} a>b").as_str()]);
+            assert_eq!(mine[1][1..], ["ctg2", "15000", ""]);
+        }
+        let mine: Vec<&Vec<&str>> = rows.iter().filter(|r| r[0] == "GCF_000000100.1").collect();
+        assert_eq!(mine[0][1..], ["c:1", "1000", "first one"]);
+        assert_eq!(mine[1][1..], ["second", "333", "described after a tab"]);
+        assert_eq!(mine[2][1..], ["empty", "0", ""]);
+        let one = String::from_utf8(ok(&["list", archive, "--contigs", "--genome", "GCF_000000003.1"])).unwrap();
+        assert_eq!(one.lines().count(), 2);
+        assert_eq!(gcompress(&["list", archive, "--contigs", "--long"]).status.code(), Some(2));
+
+        // whole contigs come out as they are in the file; ranges under NAME:FROM-TO
+        let last = if variant == "gseq" { "GCF_000000008.1" } else { "GCF_000000005.1" };
+        let last_ctg2 = records(&expected[last])[1].1.clone();
+        let ctg1_3 = records(&expected["GCF_000000003.1"])[0].1.clone();
+        let regions = [
+            format!("{last}:ctg2"),
+            "GCF_000000003.1:ctg1:1-1".to_string(),
+            "RS_GCF_000000003.1:ctg1:24990-25000".to_string(),
+            "GCF_000000003.1:ctg1:101-350".to_string(),
+            "GCF_000000100.1:c:1".to_string(),
+            "GCF_000000100.1:c:1:25-125".to_string(),
+            "GCF_000000100.1:c:1:495-1000".to_string(),
+            "GCF_000000100.1:second:300-333".to_string(),
+            "GCF_000000100.1:empty".to_string(),
+            format!("{last}:ctg2:14000-15000"),
+        ];
+        let args: Vec<&str> = ["extract", archive].into_iter().chain(regions.iter().flat_map(|r| ["--region", r.as_str()])).collect();
+        let out = ok(&args);
+        let got = records(&out);
+        let want: Vec<(String, Vec<u8>)> = vec![
+            ("ctg2".into(), last_ctg2.clone()),
+            ("ctg1:1-1".into(), ctg1_3[..1].to_vec()),
+            ("ctg1:24990-25000".into(), ctg1_3[24989..].to_vec()),
+            ("ctg1:101-350".into(), ctg1_3[100..350].to_vec()),
+            ("c:1 first one".into(), s1.clone()),
+            ("c:1:25-125".into(), s1[24..125].to_vec()),
+            ("c:1:495-1000".into(), s1[494..].to_vec()),
+            ("second:300-333".into(), s2[299..].to_vec()),
+            ("empty".into(), Vec::new()),
+            ("ctg2:14000-15000".into(), last_ctg2[13999..].to_vec()),
+        ];
+        assert_eq!(got.len(), want.len(), "{variant}");
+        for (g, w) in got.iter().zip(&want) {
+            assert!(g == w, "{variant}: region {} differs", w.0);
+        }
+        // line widths follow the file: 80 for the generated genomes, 60 and 70 for the odd one
+        let text = String::from_utf8(out).unwrap();
+        let after = |h: &str| text.split_once(&format!(">{h}\n")).unwrap().1.lines().next().unwrap().len();
+        assert_eq!((after("ctg1:101-350"), after("c:1 first one"), after("second:300-333")), (80, 60, 34));
+        let whole = ok(&["extract", archive, "--region", &format!("{last}:ctg2"), "--region", &format!("{last}:ctg1")]);
+        let file = &expected[last];
+        let cut = file.windows(6).position(|w| w == b"\n>ctg2").unwrap() + 1;
+        assert!(whole == [&file[cut..], &file[..cut]].concat(), "{variant}: whole contigs are the file's records");
+
+        // a file of regions, and the accession in front of each name
+        std::fs::write(p("regions.txt"), "# two regions\nGCF_000000100.1:second:1-10\tnote\n\nGCF_000000001.1:ctg2\n").unwrap();
+        let tagged = records(&ok(&["extract", archive, "--regions", &p("regions.txt"), "--region", "GCF_000000002.1:ctg2:5-6", "--tag-headers=/"]));
+        let names: Vec<&str> = tagged.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(names, ["GCF_000000002.1/ctg2:5-6", "GCF_000000100.1/second:1-10", "GCF_000000001.1/ctg2"]);
+        assert_eq!(tagged[1].1, s2[..10]);
+
+        // what cannot be found is reported, the rest is still written, and the exit code says so
+        let bad = ["GCF_000000001.1:ctg9", "GCF_000000001.1:ctg2:15000-15001", "GCF_999999999.1:ctg1", "GCF_000000101.1:x", "GCF_000000001.1:ctg2:0-5", "GCF_000000001.1:ctg2:9-5", "nocolon", "GCF_000000100.1:empty:1-1"];
+        let args: Vec<&str> = ["extract", archive, "--region", "GCF_000000001.1:ctg2:1-80"].into_iter().chain(bad.iter().flat_map(|r| ["--region", *r])).collect();
+        let out = gcompress(&args);
+        assert_eq!(out.status.code(), Some(1), "{variant}");
+        assert_eq!(records(&out.stdout).len(), 1);
+        let e = err(&out);
+        for needle in [
+            "no contig named 'ctg9'",
+            "has 15000 residues; 15000-15001 is outside it",
+            "accession not in archive: GCF_999999999.1",
+            "stored verbatim",
+            "positions start at 1",
+            "'nocolon' is not ACCESSION:CONTIG",
+            "has 0 residues",
+            "8 of 9 regions could not be extracted",
+        ] {
+            assert!(e.contains(needle), "{variant}: no '{needle}' in:\n{e}");
+        }
+        assert_eq!(e.matches("positions start at 1").count(), 2, "0-5 and 9-5: {e}");
+        for conflict in [vec!["--all"], vec!["-O", "x"], vec!["--tar"], vec!["--gzip", "1"]] {
+            let args: Vec<&str> = ["extract", archive, "--region", "GCF_000000001.1:ctg2"].into_iter().chain(conflict).collect();
+            assert_eq!(gcompress(&args).status.code(), Some(2), "{args:?}");
+        }
+    }
+}
+
+/// `--representatives`: the listed genomes lead their pack, in a pack of one species and in
+/// a pooled pack alike, on `build` and on `append`.
+#[test]
+fn representatives_lead_their_packs() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |name: &str| d.join(name).to_str().unwrap().to_string();
+    let expected = write_genomes(d, 0..9, "genomes.tsv");
+    // one representative per species (genome i has species i % 3), none of them the first by accession
+    std::fs::write(p("reps.txt"), "# accession\tspecies\nGCF_000000006.1\talpha\nRS_GCF_000000004.1\tbeta\nGCF_000000005.1\tdelta\nGCF_000000099.1\tnot in the table\n").unwrap();
+    let order = |archive: &str| -> Vec<(String, String)> {
+        String::from_utf8(ok(&["list", archive, "--long"])).unwrap().lines().map(|l| l.split('\t').collect::<Vec<_>>()).map(|f| (f[1].to_string(), f[0][10..13].to_string())).collect()
+    };
+    let by_pack = |archive: &str| -> Vec<String> {
+        let mut packs: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+        for (pack, genome) in order(archive) {
+            packs.entry(pack.parse().unwrap()).or_default().push(genome);
+        }
+        packs.into_values().map(|g| g.join(" ")).collect()
+    };
+
+    // everything pooled into one pack: Archaea sort first, then the two Bacteria species
+    let pooled = p("pooled.gcz");
+    ok(&["build", "-g", &p("genomes.tsv"), "-o", &pooled, "-q"]);
+    assert_eq!(by_pack(&pooled), ["002 005 008 000 003 006 001 004 007"]);
+    ok(&["build", "-g", &p("genomes.tsv"), "-o", &pooled, "--representatives", &p("reps.txt"), "--force", "-q"]);
+    assert_eq!(by_pack(&pooled), ["005 006 004 002 008 000 003 001 007"], "the three representatives, then the rest in order");
+    assert!(String::from_utf8(ok(&["info", &pooled])).unwrap().contains("representatives=first"));
+
+    // a pack per species: each representative is its pack's first genome
+    let split = p("split.gcz");
+    ok(&["build", "-g", &p("genomes.tsv"), "-o", &split, "--min-pack-bases", "100000", "--reps", &p("reps.txt"), "-q"]);
+    assert_eq!(by_pack(&split), ["005 002 008", "006 000 003", "004 001 007"]);
+
+    // appended genomes follow the same rule within their new packs
+    write_genomes(d, 9..15, "more.tsv");
+    std::fs::write(p("reps2.txt"), "GCF_000000013.1\nGCF_000000011.1\n").unwrap();
+    ok(&["append", &pooled, "-g", &p("more.tsv"), "--representatives", &p("reps2.txt"), "--no-reference", "-q"]);
+    assert_eq!(by_pack(&pooled)[1..], ["011 013 014 009 012 010"]);
+    for archive in [&pooled, &split] {
+        ok(&["verify", archive]);
+    }
+    let out = d.join("out");
+    ok(&["extract", &split, "--all", "-O", out.to_str().unwrap(), "--verify"]);
+    for (acc, data) in &expected {
+        assert_eq!(&std::fs::read(out.join(format!("{acc}.fna"))).unwrap(), data, "{acc}");
+    }
+}

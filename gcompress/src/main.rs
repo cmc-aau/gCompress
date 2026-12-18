@@ -69,6 +69,10 @@ struct AppendArgs {
     /// Optional genome order for the new genomes (see `order`)
     #[arg(long)]
     order: Option<PathBuf>,
+    /// Accessions of the species representatives: they go to the front of their pack, so
+    /// the genomes asked for most often need the least decoding
+    #[arg(long, visible_alias = "reps")]
+    representatives: Option<PathBuf>,
     #[arg(long, default_value_t = 200_000_000)]
     min_pack_bases: u64,
     /// Split packs larger than this many bases (at most 4,000,000,000)
@@ -179,6 +183,10 @@ struct BuildArgs {
     /// Optional genome order (one accession per line), applied within species
     #[arg(long)]
     order: Option<PathBuf>,
+    /// Accessions of the species representatives: they go to the front of their pack, so
+    /// the genomes asked for most often need the least decoding
+    #[arg(long, visible_alias = "reps")]
+    representatives: Option<PathBuf>,
     /// Pool species smaller than this many bases with taxonomic neighbours
     #[arg(long, default_value_t = 200_000_000)]
     min_pack_bases: u64,
@@ -239,6 +247,13 @@ struct ExtractArgs {
     /// NCBI FTP site: GCF_000005845.2 goes to GCF/000/005/845/ (at most 1,000 assemblies each)
     #[arg(long)]
     nested: bool,
+    /// Write a contig, or part of one, to stdout as FASTA: ACCESSION:CONTIG or
+    /// ACCESSION:CONTIG:FROM-TO, counted from 1 with both ends included. May be repeated
+    #[arg(long, value_name = "REGION", conflicts_with_all = ["all", "taxon", "genome", "list", "outdir", "tar", "gzip", "nested", "verify", "null"])]
+    region: Vec<String>,
+    /// File of regions, one per line (see --region)
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "taxon", "genome", "list", "outdir", "tar", "gzip", "nested", "verify", "null"])]
+    regions: Option<PathBuf>,
     /// Write all selected genomes, concatenated, to stdout (see --tar and --tag-headers for
     /// ways to keep the genomes apart)
     #[arg(short = 'c', long)]
@@ -269,6 +284,10 @@ struct ListArgs {
     /// Also print pack, size, records and taxonomy
     #[arg(short, long)]
     long: bool,
+    /// Print one line per contig: accession, sequence name, length and the rest of its header
+    /// line. Reads the start of each pack; no sequence is decoded
+    #[arg(long, conflicts_with = "long")]
+    contigs: bool,
 }
 
 #[derive(Args)]
@@ -348,7 +367,8 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
     let t0 = Instant::now();
     let genomes = read_genomes_tsv(&a.genomes)?;
     let order = a.order.as_ref().map(|p| read_order(p)).transpose()?;
-    let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases };
+    let representatives = a.representatives.as_ref().map(|p| read_accessions(p)).transpose()?.unwrap_or_default().into_iter().collect();
+    let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases, representatives };
     let packs = plan_packs(&genomes, order.as_ref(), &popts);
     let est: u64 = genomes.iter().map(|g| g.est_bases).sum();
     eprintln!(
@@ -383,11 +403,12 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
         SeqCodec::Gseq => format!("gseq anchors={} {:?}", codec.anchors, codec.gseq),
     };
     let params = format!(
-        "min_pack_bases={} max_pack_bases={} seq_codec={} order={}",
+        "min_pack_bases={} max_pack_bases={} seq_codec={} order={}{}",
         a.min_pack_bases,
         a.max_pack_bases,
         seq_desc,
-        a.order.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "taxonomy+accession".into())
+        a.order.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "taxonomy+accession".into()),
+        if a.representatives.is_some() { " representatives=first" } else { "" }
     );
     let s = build_archive(&genomes, &packs, &a.output, &BuildOptions { codec, params, verbose: !a.quiet, verify: a.verify })?;
     let el = t0.elapsed().as_secs_f64();
@@ -445,9 +466,67 @@ fn select(ar: &Archive, sel: &Selection, default_all: bool) -> Result<(Vec<u32>,
 /// genome's bytes.
 type StdoutItem = (Option<Box<[u8; tar::BLOCK]>>, Vec<u8>);
 
+/// `extract --region`: contigs and parts of contigs as FASTA on stdout, in the order asked for.
+fn extract_regions(ar: &Archive, a: &ExtractArgs) -> Result<()> {
+    use gcompress::archive::Region;
+    let mut specs = a.region.clone();
+    if let Some(p) = &a.regions {
+        specs.extend(read_accessions(p)?);
+    }
+    let (mut regions, mut failed) = (Vec::new(), 0usize);
+    for s in &specs {
+        match s.parse::<Region>() {
+            Ok(r) => regions.push((s, r)),
+            Err(e) => {
+                eprintln!("warning: {e:#}");
+                failed += 1;
+            }
+        }
+    }
+    let wanted: Vec<Region> = regions.iter().map(|(_, r)| r.clone()).collect();
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    for ((spec, region), fetched) in regions.iter().zip(ar.fetch_regions(&wanted)) {
+        let r = match fetched {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("warning: {spec}: {e:#}");
+                failed += 1;
+                continue;
+            }
+        };
+        out.write_all(b">")?;
+        if let Some(sep) = &a.tag_headers {
+            write!(out, "{}{sep}", region.accession)?;
+        }
+        match region.range {
+            // the contig as it is in the genome's file
+            None => out.write_all(&r.header)?,
+            Some(_) => write!(out, "{}:{}-{}", region.contig, r.from, r.to)?,
+        }
+        out.write_all(b"\n")?;
+        for line in r.seq.chunks(r.width.max(1) as usize) {
+            out.write_all(line)?;
+            out.write_all(b"\n")?;
+        }
+    }
+    out.flush()?;
+    if failed > 0 {
+        bail!("{failed} of {} regions could not be extracted", specs.len());
+    }
+    Ok(())
+}
+
 fn cmd_extract(a: ExtractArgs) -> Result<()> {
     let t0 = Instant::now();
     let ar = Archive::open(&a.archive)?;
+    if !a.region.is_empty() || a.regions.is_some() {
+        if let Some(sep) = &a.tag_headers {
+            if sep.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                bail!("--tag-headers: the separator must not contain whitespace (the accession would no longer be part of the sequence name)");
+            }
+        }
+        return extract_regions(&ar, &a);
+    }
     let (ids, n_missing) = select(&ar, &a.sel, false)?;
     let to_stdout = a.stdout || a.tar;
     if a.outdir.is_none() && !to_stdout && !a.null {
@@ -583,6 +662,53 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
     Ok(())
 }
 
+/// One line per contig of the genomes `ids`, in catalogue order.
+fn list_contigs(ar: &Archive, ids: &[u32], out: &mut impl Write) -> Result<()> {
+    use rayon::prelude::*;
+    let mut by_pack: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+    for &id in ids {
+        by_pack.entry(ar.catalog.genomes[id as usize].pack).or_default().push(id);
+    }
+    let packs: Vec<(u32, Vec<u32>)> = by_pack.into_iter().collect();
+    let mut verbatim = 0usize;
+    // a few packs per thread at a time, so the output is written in order without holding
+    // the list for the whole archive
+    for chunk in packs.chunks(4 * rayon::current_num_threads()) {
+        let texts: Vec<(Vec<u8>, usize)> = chunk
+            .par_iter()
+            .map(|(pack, members)| -> Result<(Vec<u8>, usize)> {
+                let index = ar.read_pack_index(*pack)?;
+                let (mut text, mut verbatim) = (Vec::new(), 0);
+                for &id in members {
+                    let g = &ar.catalog.genomes[id as usize];
+                    let Some(contigs) = index.contigs(g.index as usize)? else {
+                        verbatim += 1;
+                        continue;
+                    };
+                    for c in contigs {
+                        text.extend_from_slice(g.accession.as_bytes());
+                        text.push(b'\t');
+                        text.extend_from_slice(c.name());
+                        write!(text, "\t{}\t", c.len)?;
+                        text.extend_from_slice(c.description());
+                        text.push(b'\n');
+                    }
+                }
+                Ok((text, verbatim))
+            })
+            .collect::<Result<_>>()?;
+        for (text, n) in texts {
+            out.write_all(&text)?;
+            verbatim += n;
+        }
+    }
+    out.flush()?;
+    if verbatim > 0 {
+        eprintln!("note: {verbatim} genome(s) are stored verbatim (their files are not FASTA) and have no contigs to list");
+    }
+    Ok(())
+}
+
 fn cmd_list(a: ListArgs) -> Result<()> {
     let ar = Archive::open(&a.archive)?;
     let (ids, n_missing) = select(&ar, &a.sel, true)?;
@@ -590,6 +716,9 @@ fn cmd_list(a: ListArgs) -> Result<()> {
         bail!("{n_missing} requested taxa or accessions not found in the archive");
     }
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    if a.contigs {
+        return list_contigs(&ar, &ids, &mut out);
+    }
     for id in ids {
         let g = &ar.catalog.genomes[id as usize];
         if a.long {
@@ -1184,7 +1313,8 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     // content it is listed again and not encoded a second time
     let (restore, fresh) = ar.restorable(fresh)?;
     let order = a.order.as_ref().map(|p| read_order(p)).transpose()?;
-    let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases };
+    let representatives = a.representatives.as_ref().map(|p| read_accessions(p)).transpose()?.unwrap_or_default().into_iter().collect();
+    let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases, representatives };
     let (packs, mut refs) = if a.no_reference || a.anchors > 0 {
         let p = plan_packs(&fresh, order.as_ref(), &popts);
         let n = p.len();
@@ -1219,7 +1349,8 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         eprintln!("[append] {too_big} pack(s) are too large to share a position space with their reference pack and are stored without one");
     }
     let codec = CodecOptions { anchors: a.anchors, ..Default::default() };
-    let params = format!("min_pack_bases={} max_pack_bases={} seq_codec=gseq anchors={} {:?}", a.min_pack_bases, a.max_pack_bases, a.anchors, codec.gseq);
+    let reps = if a.representatives.is_some() { " representatives=first" } else { "" };
+    let params = format!("min_pack_bases={} max_pack_bases={} seq_codec=gseq anchors={} {:?}{reps}", a.min_pack_bases, a.max_pack_bases, a.anchors, codec.gseq);
     check_pack_sizes(&fresh, &packs, &[])?;
     let aopts = AppendOptions { remove, retaxonomy, restore };
     let warn_not_found = |s: &gcompress::archive::AppendSummary| {

@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
@@ -164,18 +164,24 @@ pub struct PlanOptions {
     pub min_pack_bases: u64,
     /// Packs are split so that they do not exceed this size (a single genome may).
     pub max_pack_bases: u64,
+    /// The species representatives. They go to the front of their pack, ahead of every other
+    /// genome in it, so that the genomes asked for most often need the least decoding.
+    pub representatives: HashSet<String>,
 }
 
 impl Default for PlanOptions {
     fn default() -> Self {
-        PlanOptions { min_pack_bases: 200_000_000, max_pack_bases: 2_000_000_000 }
+        PlanOptions { min_pack_bases: 200_000_000, max_pack_bases: 2_000_000_000, representatives: HashSet::new() }
     }
 }
 
 /// Group genomes into packs.
 ///
 /// Genomes are sorted by taxonomy string (so ranks nest: genus members are adjacent,
-/// then family, ...), then by the optional order, then by accession. With an order, a species is
+/// then family, ...), then representatives first, then by the optional order, then by accession.
+/// Once the packs are formed, the representatives of each pack move to its front, keeping
+/// their order: one genome in a pack of a single species, one per species in a pooled pack.
+/// With an order, a species is
 /// instead placed at its first listed genome (e.g. tree order of the representatives), and
 /// species with no listed genome follow in taxonomy order. Species with at least
 /// `min_pack_bases` form their own pack(s), split evenly so none exceeds `max_pack_bases`.
@@ -190,9 +196,10 @@ pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>
         *r = (*r).min(rank(i));
     }
     let sr = |i: usize| srank[genomes[i].taxonomy.as_str()];
+    let later = |i: usize| !opts.representatives.contains(crate::catalog::normalize_accession(&genomes[i].accession));
     idx.sort_by(|&a, &b| {
-        (sr(a), genomes[a].taxonomy.as_str(), rank(a), genomes[a].accession.as_str())
-            .cmp(&(sr(b), genomes[b].taxonomy.as_str(), rank(b), genomes[b].accession.as_str()))
+        (sr(a), genomes[a].taxonomy.as_str(), later(a), rank(a), genomes[a].accession.as_str())
+            .cmp(&(sr(b), genomes[b].taxonomy.as_str(), later(b), rank(b), genomes[b].accession.as_str()))
     });
 
     let mut packs: Vec<Vec<usize>> = Vec::new();
@@ -243,6 +250,12 @@ pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>
         i = j;
     }
     flush(&mut pool, &mut pool_bases, &mut packs);
+    if !opts.representatives.is_empty() {
+        // stable: the representatives keep their order, and so do the other genomes
+        for p in packs.iter_mut() {
+            p.sort_by_key(|&g| later(g));
+        }
+    }
     packs
 }
 
@@ -296,13 +309,37 @@ mod tests {
             g("D1", "g__D;s__D one", 10),
             g("E1", "g__E;s__E one", 5),
         ];
-        let opts = PlanOptions { min_pack_bases: 25, max_pack_bases: 100 };
+        let opts = PlanOptions { min_pack_bases: 25, max_pack_bases: 100, ..Default::default() };
         let packs = plan_packs(&gs, None, &opts);
         let names: Vec<Vec<&str>> = packs.iter().map(|p| p.iter().map(|&i| gs[i].accession.as_str()).collect()).collect();
         // big species (180 bp) split into 2 chunks of <= 90; small species pooled to >= 25
         assert_eq!(names, vec![vec!["A1"], vec!["A2", "A3"], vec!["B1", "C1", "D1"], vec!["E1"]]);
         let total: usize = packs.iter().map(|p| p.len()).sum();
         assert_eq!(total, gs.len());
+    }
+
+    #[test]
+    fn representatives_first() {
+        let gs = vec![
+            g("A1", "g__A;s__A big", 60),
+            g("A2", "g__A;s__A big", 60),
+            g("GB_A3", "g__A;s__A big", 60),
+            g("B1", "g__B;s__B one", 10),
+            g("B2", "g__B;s__B one", 10),
+            g("C1", "g__B;s__C one", 10),
+        ];
+        let mut o = HashMap::new();
+        o.insert("A2".to_string(), 0);
+        let names = |opts: &PlanOptions| -> Vec<Vec<&str>> { plan_packs(&gs, Some(&o), opts).iter().map(|p| p.iter().map(|&i| gs[i].accession.as_str()).collect()).collect() };
+        let mut opts = PlanOptions { min_pack_bases: 25, max_pack_bases: 100, ..Default::default() };
+        assert_eq!(names(&opts), vec![vec!["A2"], vec!["A1", "GB_A3"], vec!["B1", "B2", "C1"]]);
+        // a representative leads its pack: the first pack of a split species, and, together
+        // with the other representatives, a pooled pack; the other genomes keep their order
+        opts.representatives = ["A3", "B2", "C1", "Z9"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(names(&opts), vec![vec!["GB_A3"], vec!["A2", "A1"], vec!["B2", "C1", "B1"]]);
+        // a species without a representative in the list stays where it was
+        opts.representatives = ["C1"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(names(&opts), vec![vec!["A2"], vec!["A1", "GB_A3"], vec!["C1", "B1", "B2"]]);
     }
 
     #[test]

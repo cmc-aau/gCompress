@@ -341,6 +341,17 @@ fn mutation_fuzz() {
                 run(&mut sites, "pack_symbols", &case, || {
                     let _ = pack::pack_symbols(&m, reference);
                 });
+                run(&mut sites, "pack_index", &case, || {
+                    if let Ok(index) = pack::read_pack_index(&m) {
+                        for i in 0..index.n_genomes() {
+                            for c in index.contigs(i).ok().flatten().unwrap_or_default() {
+                                let _ = (c.name(), c.description());
+                                // where the directory says the contig is, and a range past it
+                                let _ = pack::decode_residue_ranges(&m, reference, &[(c.start, c.start + c.len as usize), (c.start, c.start + 7)]);
+                            }
+                        }
+                    }
+                });
             }
         }
     }

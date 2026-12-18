@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-18):
+**Now** says where it stands (last updated 2026-12-18 09:14, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -30,13 +30,13 @@ reviewed.
 |---|---|---|
 | 2. Bugs (19) | 19: B1–B19. All four data-loss cases are among them. | none |
 | 3. Compression | none | all of it |
-| 4. Queries (7) | 3: Q1, Q2, Q3 | 4: Q4, Q5, Q6, Q7 |
+| 4. Queries (7) | 5: Q1, Q2, Q3, Q4, Q7 | 2: Q5, Q6 |
 | 5. Streaming (5) | S3; S2 in part | S4, S5 (S1 is advice on usage, not a change) |
-| 6. Features (24) | 14: `info`, readable timestamp, framing for `--stdout` (`--tar` and `--tag-headers`), nested output directories, `--gzip` with `--stdout`, non-zero exit for an empty taxon, `#` comments in `--list`, `append --dry-run`, temp-and-rename for `extract`, `build --verify`, safe overwrite (`.tmp` and rename), `--force`, input pre-flight, `repair` | 10, listed in section 6 |
+| 6. Features (24) | 16: `info`, `list --contigs`, contig and range extraction, readable timestamp, framing for `--stdout` (`--tar` and `--tag-headers`), nested output directories, `--gzip` with `--stdout`, non-zero exit for an empty taxon, `#` comments in `--list`, `append --dry-run`, temp-and-rename for `extract`, `build --verify`, safe overwrite (`.tmp` and rename), `--force`, input pre-flight, `repair` | 8, listed in section 6 |
 
 How far the addressed items were taken:
 
-- **Bug fixes, Q1–Q3 and S3** are finished: 5 regression tests added, 49 tests pass, clippy is
+- **Bug fixes, Q1–Q3 and S3** are finished: 5 regression tests added, 54 tests pass, clippy is
   clean, and the full R232 archive verified with the fixed binary (901,341 genomes). Before
   and after timings are in [DESIGN.md](DESIGN.md) §14 and the README is up to date.
 - **`info`, `--tar`, `--tag-headers` and the timestamp** were added later the same day. They
@@ -48,8 +48,9 @@ How far the addressed items were taken:
 - **B13, B18, the B19 fuzz rerun, `--nested` and `append --dry-run`** followed. The hardened
   readers were checked on the full R232 archive and on archives with reference packs, anchors
   and the zstd codec; details and the fuzz runs are in [DESIGN.md](DESIGN.md) §16.
-- **B12 and temp-and-rename for `extract`** came last ([DESIGN.md](DESIGN.md) §17). Every bug in
+- **B12 and temp-and-rename for `extract`** followed ([DESIGN.md](DESIGN.md) §17). Every bug in
   section 2 is now fixed.
+- **Q4, Q7, `list --contigs` and `extract --region`** came last ([DESIGN.md](DESIGN.md) §18).
 
 ## 1. Summary
 
@@ -212,10 +213,10 @@ After Q1–Q3 (same archive, same host):
 | Q1 | Vectorisable symbol-to-ASCII conversion in `join_in_place` (arithmetic instead of a table lookup) | 1.98 s to 0.43 s on pack 592; whole-pack extract 4.2 s to 2.7 s. No format change. | confirmed in prototype, tests pass | **done**. Whole-pack extract 4.13 s to 2.51 s. Unit test `to_ascii_matches_table`. |
 | Q2 | Render, MD5, gzip and write genomes of a pack in parallel (`render_members` is serial today) | Pack 592 verify at 16 threads 7.9 s to 4.3 s, and to 2.7 s with Q1; *Helicobacter* gzip extract (2,903 genomes) 13.3 s to 8.4 s. Plain-file extract is unchanged because it is decode-bound. Must not be applied to `--stdout` as is: see S3. | confirmed in prototype | **done**, for queries that touch fewer packs than there are threads. With more packs it is switched off: on all of R232 it raised peak memory from 27 GB to 45 GB for no gain in time. |
 | Q3 | Partial decode allocates and zeroes the whole pack's symbol buffer; size it to the last needed position instead | Removes 2.1 GB resident and about 0.3 s of system time per single-genome query in a large pack. | reading; the 2.1 GB and 0.3 s are measured | **done**. First genome of pack 592: 2.11 GB to 0.23 GB resident, 0.80 s to 0.59 s. A genome at the end of a pack still needs the whole buffer. |
-| Q4 | Always stop decoding at the last wanted genome, not only when fewer than half the pack is wanted | A species at the front of a pooled pack stops early. | reading | open |
+| Q4 | Always stop decoding at the last wanted genome, not only when fewer than half the pack is wanted | A species at the front of a pooled pack stops early. | reading | **done**. A query that wants half or more of the sequence up to its last genome decodes that stretch in one piece and expands it in place. First 60% of pack 592: 2.45 s to 1.49 s and 2.10 GB to 1.32 GB; a species leading a pooled pack: 2.07 s to 1.46 s. [DESIGN.md](DESIGN.md) §18.1. |
 | Q5 | Catalogue index for point lookups: sorted accession table and lazy sections | Removes most of the 0.34 s, which is 40% of the fastest single-genome query. Needs a catalogue format addition. | unmeasured | open |
 | Q6 | Emit each genome as soon as its symbols are decoded | Lower latency and peak memory for taxon queries; overlaps Q2. | unmeasured | open |
-| Q7 | Put the species representative first in each pack | The commonest single-genome query stops earliest. Compression effect expected near zero. | unmeasured | open |
+| Q7 | Put the species representative first in each pack | The commonest single-genome query stops earliest. Compression effect expected near zero. | unmeasured | **done** as `build --representatives FILE` (also `append`): the representatives go to the front of every pack, one-species and pooled alike. Test archive 0.07% larger, all of it in the pooled packs. Representatives of species with their own packs: 0.13–5.48 s to 0.09–0.13 s each; in pooled packs 8% faster on average; extracting all representatives takes a quarter less CPU time and half the memory. The R232 archive needs a rebuild to benefit. [DESIGN.md](DESIGN.md) §18.2. |
 
 The last genome of a pooled pack (3 s) is bound by the literal model, which is sequential.
 Only anchor mode or smaller pooled packs change that, and both cost compression.
@@ -250,7 +251,7 @@ cost nothing in compression or decode speed.
 | Feature | Now |
 |---|---|
 | `info`: one screen with genomes, species, taxa per rank, packs, input and archive size, ratio, build date, tool version and parameters, reference packs, and dead space from removed genomes. `stats`, `taxa` and `list` hold the pieces, but none gives the overview and none reports dead space. | **done**: `gcompress info <archive>`. It reads the catalogue only (0.06 s on a 14,392-genome archive, 0.44 s on R232) and also reports genomes per domain, the three largest species, one-species against pooled packs, space held by earlier catalogues, and a stale tail from an interrupted append. |
-| `list --contigs`: contig names and lengths from the header and length streams alone. | open |
+| `list --contigs`: contig names and lengths from the header and length streams alone. | **done**: accession, name, length and description per contig, from the start of each pack. All 128,195,961 contigs of R232 in 14.9 s. [DESIGN.md](DESIGN.md) §18.3. |
 | `list --long` with a header row, MD5 and a `--columns` choice. | open |
 | A human-readable `created` timestamp. | **done**: new archives store ISO 8601 UTC, and `info` converts the old form. |
 | Free-form metadata such as `build --meta release=R232`. | open |
@@ -264,7 +265,7 @@ cost nothing in compression or decode speed.
 | `--gzip` with `--stdout`. | **done** (B10) |
 | A non-zero exit when a taxon matches nothing. | **done** (B8) |
 | `#` comments in `--list`. | **done** (B9) |
-| Contig and range extraction (`ACCESSION:contig:from-to`); the range decoder already exists. | open |
+| Contig and range extraction (`ACCESSION:contig:from-to`); the range decoder already exists. | **done**: `extract --region ACCESSION:CONTIG[:FROM-TO]`, repeatable, and `--regions FILE`. It costs about what its genome costs (0.68 s for 1 kb of *E. coli* K-12 on R232), since the sequence ahead of it must be decoded. [DESIGN.md](DESIGN.md) §18.4. |
 | Write to a temporary name and rename, so a killed extract leaves no truncated FASTA. | **done**: `extract -O` writes `.<name>.<pid>.tmp` and renames. Killed part-way, no file with a final name was incomplete (1 or 2 were before); no measurable cost. [DESIGN.md](DESIGN.md) §17.2. |
 
 **Building and maintaining**
@@ -302,10 +303,10 @@ cost nothing in compression or decode speed.
 
 What is left, smallest first:
 
-1. Q4 and Q7, then `list --contigs` and range extraction.
-2. The format revision in step 5 (header transform, Q5), which could also carry S5.
-3. Q6 and the rest of section 6.
-4. The compression research in step 6, and S4.
+1. The format revision in step 5 (header transform, Q5), which could also carry S5.
+2. Q6 and the rest of section 6.
+3. The compression research in step 6, and S4.
+4. A rebuild of the R232 archive with `--representatives`, for Q7 to take effect there.
 
 ## 8. Reproducing
 

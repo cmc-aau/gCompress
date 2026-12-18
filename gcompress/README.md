@@ -27,6 +27,7 @@ cargo test --release
 gcompress order -g genomes.tsv -o order.txt --tree bac120_r232.tree.gz --tree ar53_r232.tree.gz \
     --min-species-bases 2000000000
 gcompress -t 48 build -g genomes.tsv --order order.txt -o gtdb.gcz --verify   # --verify: decode each pack after encoding it
+gcompress build -g genomes.tsv --order order.txt --representatives reps.txt -o gtdb.gcz   # representatives at the front of their packs
 gcompress build -g genomes.tsv -o gtdb.gcz --dry-run          # print the packing plan only
 
 # update to a new release in place: add new genomes, take the new taxonomy, drop withdrawn genomes.
@@ -49,6 +50,9 @@ gcompress extract gtdb.gcz --all --null                        # decode throughp
 
 gcompress info  gtdb.gcz                                       # one-screen summary (below)
 gcompress list  gtdb.gcz --taxon "s__Escherichia coli" --long
+gcompress list  gtdb.gcz --genome GCF_000005845.2 --contigs    # accession, sequence name, length, description
+gcompress extract gtdb.gcz --region GCF_000005845.2:NC_000913.3:1000001-1001000   # part of a contig, as FASTA
+gcompress extract gtdb.gcz --region GCF_000005845.2:NC_000913.3 --regions more.txt --tag-headers
 gcompress taxa  gtdb.gcz -r g                                  # genomes and packs per genus
 gcompress stats gtdb.gcz                                       # key/value lines, per-stream sizes, full parameters
 gcompress verify gtdb.gcz                                      # decode everything, check MD5s
@@ -79,6 +83,37 @@ With `--tar`, `--nested` gives the members the same paths, so `tar -x` recreates
 its taxonomy and the pack it is still in; `remove` with its taxonomy; `reclassify` with the old
 and the new taxonomy. The input files and pack sizes are
 checked as for a real run, and the archive is opened read-only.
+
+### Contigs and regions
+
+`list --contigs` prints one tab-separated line per contig of the selected genomes: accession,
+sequence name (the header line up to its first space or tab), length, and the rest of the header
+line. It reads only the start of each pack and decodes no sequence: 128 million contigs for all
+of GTDB R232 take 15 s.
+
+`extract --region ACCESSION:CONTIG` writes one contig to stdout exactly as it is in the genome's
+file, and `ACCESSION:CONTIG:FROM-TO` a part of one, counted from 1 with both ends included, under
+the header `>CONTIG:FROM-TO` and wrapped at the file's line width. `--region` may be repeated and
+`--regions FILE` holds one region per line; the output keeps the order asked for, and
+`--tag-headers` puts the accession in front of each name. A region that cannot be found
+(unknown accession or contig, a range outside the contig) is reported, the others are still
+written, and the exit code is 1. A region costs about what extracting its genome costs: the
+sequence before it in the pack has to be decoded either way, and only the output is smaller.
+
+### Query speed and pack order
+
+A genome is decoded by decoding its pack from the start up to the genome's end, so genomes at the
+front of a pack are the fastest to fetch, and a query for several genomes of a pack stops at the
+last of them. `build --representatives FILE` (and `append`) takes the accessions of the species
+representatives and puts them at the front of their packs: the representative leads a pack of
+its own species, and all the representatives of a pooled pack come before its other genomes.
+GTDB lists the representatives in its metadata files (`gtdb_representative`).
+
+On a 14,392-genome test archive this made the file 0.07% larger. A representative of a species
+with packs of its own went from 0.13–5.5 s to 0.09–0.13 s. A representative in a pooled pack
+gains little (8% on average), because what is ahead of it is now the other representatives,
+which are the slow part of such a pack to decode. Extracting all 1,516 representatives took a
+quarter less CPU time and half the memory.
 
 ### What is in an archive
 
@@ -203,4 +238,12 @@ let ids = ar.catalog.genomes_in_taxon("g__Escherichia");
 // the callback runs on many threads, in no particular order; `fasta_bytes` is a `&mut Vec<u8>`
 // that may be taken (`std::mem::take`) to pass it on without a copy
 ar.par_for_each(&ids, /*verify=*/false, |genome, fasta_bytes| { /* ... */ Ok(()) })?;
+
+// contig names and lengths of one genome, without decoding sequence
+let g = &ar.catalog.genomes[ids[0] as usize];
+let index = ar.read_pack_index(g.pack)?;
+for contig in index.contigs(g.index as usize)?.unwrap_or_default() { /* contig.name(), contig.len */ }
+// parts of contigs; one result per region
+let regions = ["GCF_000005845.2:NC_000913.3:1000001-1001000".parse()?];
+for r in ar.fetch_regions(&regions) { let seq = r?.seq; }
 ```
