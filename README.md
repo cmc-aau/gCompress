@@ -30,3 +30,8 @@ These are in the working directory but left out by `.gitignore`:
 | `bench/m1/*/`, large tables in `bench/m5/` and `bench/r2/` | Pack lists and genome tables that the scripts regenerate |
 
 The test genomes are those listed in `/srv/db/gtdb/genomes/ncbi/release232/genome_dirs.tsv`.
+
+## Licence
+
+MIT; see [LICENSE](LICENSE). The comparison tools under `third_party/` are not part of
+gCompress and keep their own licences.
