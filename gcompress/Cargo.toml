@@ -3,6 +3,7 @@ name = "gcompress"
 version = "0.1.0"
 edition = "2021"
 description = "Compressed, taxonomy-aware archive format and CLI for GTDB genome assemblies"
+license = "MIT"
 publish = false
 
 [lib]
