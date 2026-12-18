@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-18 15:39, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-18 16:40, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -66,10 +66,10 @@ How far the addressed items were taken:
 | Area | Result of the review | Now |
 |---|---|---|
 | Data integrity | No encoder/decoder asymmetry found. About 330,000 fuzz iterations and 26 odd FASTA files round-tripped; the full R232 archive verified (901,341 MD5s). | Full R232 verify repeated with the fixed binary: OK. |
-| Bugs | One real data-loss case with a narrow trigger (`--anchors` with genomes that have no ACGT). Append is not crash-safe. `build` destroys an existing output on failure. Accessions are used as file names unchecked. Several panics on bad input. | All of these are fixed. Six lesser bugs are open (B8, B9, B11–B13, B18). |
+| Bugs | One real data-loss case with a narrow trigger (`--anchors` with genomes that have no ACGT). Append is not crash-safe. `build` destroys an existing output on failure. Accessions are used as file names unchecked. Several panics on bad input. | All of these are fixed, and so are the six lesser bugs (B8, B9, B11–B13, B18). |
 | Compression | The cheap knobs are nearly exhausted: four ideas tested here gave 0.0–0.2%. The remaining headroom is literal coding in pooled packs (91% of the archive). | Unchanged. |
 | Taxon and genome queries | Two small changes cut a 2 GB species pack from 7.9 s to 2.7 s (verify, 16 threads) and a gzip taxon extract from 13.3 s to 8.4 s. Single-genome queries waste a 2 GB allocation and 0.34 s on the catalogue. | Both changes and the allocation fix are in: 7.93 s to 2.61 s, 13.39 s to 6.63 s, and 2.11 GB to 0.23 GB resident. The 0.34 s catalogue load remains (Q5). |
-| Streaming everything | About 80% of CPU time is literal decoding in pooled packs at 38 MB/s per thread. It scales with threads; going faster per thread needs a codec change. | Unchanged, as expected: full verify 1,046 s before, 1,030 s after. Output into a pipe is faster (S3). |
+| Streaming everything | About 80% of CPU time is literal decoding in pooled packs at 38 MB/s per thread. It scales with threads; going faster per thread needs a codec change. | Faster without a format change: full verify took 1,046 s before the review and 758 s after S4 and S5 (30,462 CPU-seconds, 4.3 GB/s at 48 threads). Output into a pipe is faster (S3). |
 | Quality of life | The largest gaps are an `info` summary, framing for `--stdout`, contig-level listing, safe overwrite, and a repair path for append. | All done except contig-level listing. |
 
 ## 2. Bugs
