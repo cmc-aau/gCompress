@@ -1,0 +1,392 @@
+diff -ruN a/src/gseq/lit.rs b/src/gseq/lit.rs
+--- a/src/gseq/lit.rs
++++ b/src/gseq/lit.rs
+@@ -65,7 +65,7 @@
+     /// Diagonal predictor: P(predicted bit is right) by recent hit history and tree level.
+     dp: [[u16; 3]; 256],
+     /// Recent prediction outcomes (1 = hit), newest in bit 0.
+-    hits: u32,
++    pub(crate) hits: u32,
+     lo_mask: u64,
+     hi_mask: u64,
+     hi_shift: u32,
+diff -ruN a/src/gseq/mod.rs b/src/gseq/mod.rs
+--- a/src/gseq/mod.rs
++++ b/src/gseq/mod.rs
+@@ -14,6 +14,7 @@
+ //! ```
+ 
+ pub mod coder;
++mod probe;
+ pub mod lit;
+ pub mod matcher;
+ 
+@@ -429,6 +430,9 @@
+ /// stopping once position `stop` (<= be) is reached.
+ #[allow(clippy::too_many_arguments)]
+ fn decode_symbols(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize, scope: Scope, mins: Mins, lp: LitParams) -> Result<()> {
++    if probe::on() {
++        return decode_symbols_probe(data, s, bs, be, stop, scope, mins, lp);
++    }
+     let n = be;
+     let mut c = Decoder::new(data);
+     let mut m = Models::new(lp);
+@@ -490,6 +494,80 @@
+     }
+     Ok(())
+ }
++
++/// [`decode_symbols`] with the cost probes of [`probe`] (experiment only).
++#[allow(clippy::too_many_arguments)]
++fn decode_symbols_probe(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize, scope: Scope, mins: Mins, lp: LitParams) -> Result<()> {
++    let n = be;
++    let mut c = probe::Probe::new(data);
++    let mut alt = probe::Alt::new();
++    let mut m = Models::new(lp);
++    let mut pos = bs;
++    let mut hist = 0u64;
++    let mut cache = RepCache::default();
++    cache.reset(scope);
++    let mut lctx = 0usize;
++    while pos < stop {
++        c.cat = 0;
++        let lits = m.lits[lctx].code(&mut c, 0);
++        if lits > (n - pos) as u64 {
++            bail!("corrupt gseq stream: literal run beyond end");
++        }
++        c.cat = 1;
++        for _ in 0..lits {
++            let pr = if m.lit.wants_pred() { predict(s, &cache, pos) } else { 4 };
++            let hits = m.lit.hits;
++            let before = c.bits[1];
++            let sym = m.lit.code(&mut c, hist, pr, 0);
++            s[pos] = sym;
++            alt.step(hist, pr, hits, sym, c.bits[1] - before);
++            hist = (hist << 2) | sym as u64;
++            pos += 1;
++        }
++        if pos == n {
++            break;
++        }
++        if c.overrun() {
++            bail!("corrupt gseq stream: truncated");
++        }
++        let (mt, kind) = code_match(&mut c, &mut m, &cache, pos as u64, lits == 0, lctx, mins, None)?;
++        let len = mt.len as usize;
++        if len == 0 {
++            cache.push(Diag::of(&mt, pos as u64));
++            m.lit.after_jump();
++            lctx = 2;
++            continue;
++        }
++        if len > n - pos {
++            bail!("corrupt gseq stream: bad match length");
++        }
++        let r = mt.ref_start as usize;
++        if mt.rc {
++            if len > r + 1 {
++                bail!("corrupt gseq stream: rc match before start");
++            }
++            let (src, dst) = s.split_at_mut(pos);
++            for (j, d) in dst[..len].iter_mut().enumerate() {
++                *d = 3 - src[r - j];
++            }
++        } else if r + len <= pos {
++            s.copy_within(r..r + len, pos);
++        } else {
++            for j in 0..len {
++                s[pos + j] = s[r + j];
++            }
++        }
++        cache.push(Diag::of(&mt, pos as u64));
++        m.lit.after_match();
++        lctx = matches!(kind, Kind::Rep(_)) as usize;
++        pos += len;
++        hist = hist_at(s, bs, pos);
++    }
++    if stop == be {
++        alt.report(be - bs, data.len(), &c.bits);
++    }
++    Ok(())
++}
+ 
+ /// Encode residues (any bytes except '\n'; ACGT/acgt are modelled, the rest are exceptions)
+ /// as a single block.
+diff -ruN a/src/gseq/probe.rs b/src/gseq/probe.rs
+--- a/src/gseq/probe.rs
++++ b/src/gseq/probe.rs
+@@ -0,0 +1,274 @@
++//! Experiment only (REVIEW S4, format-changing part): score alternative literal models on the
++//! literals the decoder sees, next to the ideal cost of the current model.
++//!
++//! On with GSEQ_PROBE=1. One line per decoded stream goes to stderr, starting with "PROBE".
++
++use super::coder::{BitIo, Decoder};
++use std::sync::OnceLock;
++
++pub fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GSEQ_PROBE").is_some())
++}
++
++fn log2_table() -> &'static [f32] {
++    static T: OnceLock<Vec<f32>> = OnceLock::new();
++    T.get_or_init(|| (0..=65536u32).map(|x| if x == 0 { 0.0 } else { (x as f32).log2() }).collect())
++}
++
++/// The decoder, adding up the ideal cost of every bit by category.
++pub struct Probe<'a> {
++    pub d: Decoder<'a>,
++    pub cat: usize,
++    pub bits: [f64; 8],
++}
++
++impl<'a> Probe<'a> {
++    pub fn new(data: &'a [u8]) -> Self {
++        Probe { d: Decoder::new(data), cat: 0, bits: [0.0; 8] }
++    }
++    pub fn overrun(&self) -> bool {
++        self.d.overrun()
++    }
++}
++
++impl BitIo for Probe<'_> {
++    #[inline(always)]
++    fn bit(&mut self, bit: u32, p12: u32) -> u32 {
++        let b = self.d.bit(bit, p12);
++        let p = if b != 0 { p12 } else { 4096 - p12 };
++        self.bits[self.cat] -= (p as f64 / 4096.0).log2();
++        b
++    }
++    fn set_cat(&mut self, cat: usize) {
++        self.cat = cat;
++    }
++}
++
++const T: u32 = 1 << 16;
++const MINP: u32 = 32;
++
++/// A table of four-symbol distributions (summing to 2^16) for one context.
++struct Tab {
++    p: Vec<[u16; 4]>,
++    n: Vec<u8>,
++    order: u32,
++    /// log2 of the entries when hashed; 0 = direct
++    hash_bits: u32,
++    limit: u8,
++    adaptive: bool,
++}
++
++fn recip() -> &'static [u32; 256] {
++    static R: OnceLock<[u32; 256]> = OnceLock::new();
++    R.get_or_init(|| {
++        let mut r = [0u32; 256];
++        for (n, x) in r.iter_mut().enumerate() {
++            *x = (65536.0 / (n as f64 + 1.5)).round() as u32;
++        }
++        r
++    })
++}
++
++impl Tab {
++    fn new(order: u32, hash_bits: u32, limit: u8, adaptive: bool) -> Self {
++        let size = if hash_bits > 0 { 1usize << hash_bits } else { 1usize << (2 * order) };
++        let n0 = if adaptive { 0 } else { limit };
++        Tab { p: vec![[16384; 4]; size], n: vec![n0; size], order, hash_bits, limit, adaptive }
++    }
++    #[inline(always)]
++    fn idx(&self, hist: u64) -> usize {
++        let ctx = if self.order >= 32 { hist } else { hist & ((1u64 << (2 * self.order)) - 1) };
++        if self.hash_bits > 0 {
++            (ctx.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - self.hash_bits)) as usize
++        } else {
++            ctx as usize
++        }
++    }
++    #[inline(always)]
++    fn get(&self, i: usize) -> [u32; 4] {
++        let p = self.p[i];
++        [p[0] as u32, p[1] as u32, p[2] as u32, p[3] as u32]
++    }
++    #[inline(always)]
++    fn update(&mut self, i: usize, sym: u8) {
++        let n = self.n[i];
++        let r = recip()[n as usize];
++        let p = &mut self.p[i];
++        let mut sum = 0u32;
++        for (k, v) in p.iter_mut().enumerate() {
++            if k != sym as usize {
++                let x = *v as u32;
++                let x = (x - ((x * r) >> 16)).max(MINP);
++                *v = x as u16;
++                sum += x;
++            }
++        }
++        p[sym as usize] = (T - sum) as u16;
++        if self.adaptive && n < self.limit {
++            self.n[i] = n + 1;
++        }
++    }
++}
++
++#[derive(Clone, Copy, PartialEq)]
++enum Flag {
++    /// the diagonal prediction is ignored
++    None,
++    /// hit flag in the context of the last 8 outcomes
++    Hits,
++    /// hit flag in the context of the last 8 outcomes and the table's probability of the predicted base
++    HitsP,
++    /// HitsP and the predicted base
++    HitsPB,
++    /// the last 12 outcomes and the table's probability of the predicted base
++    Hits12P,
++    /// the last 12 outcomes only
++    Hits12,
++    /// the last 16 outcomes and the table's probability of the predicted base
++    Hits16P,
++}
++
++pub struct Variant {
++    pub name: String,
++    tabs: Vec<Tab>,
++    flag: Flag,
++    fp: Vec<u16>,
++    pub bits: f64,
++    pub bits_pred: f64,
++}
++
++fn pbucket(p: u32) -> usize {
++    // 16 buckets on the logit of p / 2^16
++    let q = (p.clamp(1, T - 1) as f32) / T as f32;
++    let l = (q / (1.0 - q)).ln();
++    ((l + 8.0).round() as i32).clamp(0, 15) as usize
++}
++
++impl Variant {
++    fn new(name: &str, tabs: Vec<Tab>, flag: Flag) -> Self {
++        let nctx = match flag {
++            Flag::None => 1,
++            Flag::Hits => 256,
++            Flag::HitsP => 256 * 16,
++            Flag::HitsPB => 256 * 16 * 4,
++            Flag::Hits12P => 4096 * 16,
++            Flag::Hits12 => 4096,
++            Flag::Hits16P => 65536 * 16,
++        };
++        Variant { name: name.to_string(), tabs, flag, fp: vec![1 << 15; nctx], bits: 0.0, bits_pred: 0.0 }
++    }
++
++    #[inline(always)]
++    fn step(&mut self, hist: u64, pred: u8, hits: u32, sym: u8) {
++        let lg = log2_table();
++        let mut idx = [0usize; 2];
++        for (j, t) in self.tabs.iter().enumerate() {
++            idx[j] = t.idx(hist);
++        }
++        let mut p = [0u32; 4];
++        for (t, &i) in self.tabs.iter().zip(&idx[..]) {
++            let q = t.get(i);
++            for k in 0..4 {
++                p[k] += q[k];
++            }
++        }
++        let nt = self.tabs.len() as u32;
++        for v in p.iter_mut() {
++            *v /= nt;
++        }
++        let total: u32 = p.iter().sum();
++        let cost = if pred < 4 && self.flag != Flag::None {
++            let ctx = match self.flag {
++                Flag::Hits => (hits & 0xFF) as usize,
++                Flag::HitsP => (hits & 0xFF) as usize * 16 + pbucket(p[pred as usize] * T / total),
++                Flag::HitsPB => ((hits & 0xFF) as usize * 16 + pbucket(p[pred as usize] * T / total)) * 4 + pred as usize,
++                Flag::Hits12P => (hits & 0xFFF) as usize * 16 + pbucket(p[pred as usize] * T / total),
++                Flag::Hits12 => (hits & 0xFFF) as usize,
++                Flag::Hits16P => (hits & 0xFFFF) as usize * 16 + pbucket(p[pred as usize] * T / total),
++                Flag::None => 0,
++            };
++            let fp = self.fp[ctx] as u32;
++            let hit = sym == pred;
++            let fc = if hit { 16.0 - lg[fp as usize] } else { 16.0 - lg[(T - fp) as usize] };
++            // towards 2^16 for a hit, clamped
++            let v = fp as i32;
++            let nv = if hit { v + ((65535 - v) >> 5) } else { v - (v >> 5) };
++            self.fp[ctx] = nv.clamp(64, 65472) as u16;
++            if hit {
++                fc
++            } else {
++                fc + lg[(total - p[pred as usize]) as usize] - lg[p[sym as usize] as usize]
++            }
++        } else {
++            lg[total as usize] - lg[p[sym as usize] as usize]
++        };
++        self.bits += cost as f64;
++        if pred < 4 {
++            self.bits_pred += cost as f64;
++        }
++        for (t, &i) in self.tabs.iter_mut().zip(&idx[..]) {
++            t.update(i, sym);
++        }
++    }
++}
++
++pub struct Alt {
++    pub v: Vec<Variant>,
++    pub n_lit: u64,
++    pub n_pred: u64,
++    pub n_hit: u64,
++    pub cur_bits_pred: f64,
++}
++
++impl Alt {
++    pub fn new() -> Self {
++        let d = |o: u32, l: u8, a: bool| Tab::new(o, 0, l, a);
++        let h = |o: u32, b: u32, l: u8, a: bool| Tab::new(o, b, l, a);
++        let f = |o: u32, l: u8| Tab::new(o, 0, l, false);
++        let _ = (d, h);
++        let v = vec![
++            Variant::new("o6_f62_flag12P", vec![f(6, 62)], Flag::Hits12P),
++            Variant::new("o6_f126_flag12P", vec![f(6, 126)], Flag::Hits12P),
++            Variant::new("o5_f126_flag12P", vec![f(5, 126)], Flag::Hits12P),
++            Variant::new("o4_f126_flag12P", vec![f(4, 126)], Flag::Hits12P),
++            Variant::new("o8_f30_flag12P", vec![f(8, 30)], Flag::Hits12P),
++            Variant::new("o6_f126_flag12", vec![f(6, 126)], Flag::Hits12),
++            Variant::new("o6_f126_flag16P", vec![f(6, 126)], Flag::Hits16P),
++            Variant::new("avg_o4f126_o8f30_flag12P", vec![f(4, 126), f(8, 30)], Flag::Hits12P),
++        ];
++        Alt { v, n_lit: 0, n_pred: 0, n_hit: 0, cur_bits_pred: 0.0 }
++    }
++
++    #[inline(always)]
++    pub fn step(&mut self, hist: u64, pred: u8, hits: u32, sym: u8, cur_cost: f64) {
++        self.n_lit += 1;
++        if pred < 4 {
++            self.n_pred += 1;
++            self.n_hit += (sym == pred) as u64;
++            self.cur_bits_pred += cur_cost;
++        }
++        for v in self.v.iter_mut() {
++            v.step(hist, pred, hits, sym);
++        }
++    }
++
++    pub fn report(&self, n_bases: usize, stream_bytes: usize, probe: &[f64; 8]) {
++        let mut line = format!(
++            "PROBE\tbases={n_bases}\tbytes={stream_bytes}\tlits={}\tpred={}\thit={}\tcur_lit={:.0}\tcur_lit_pred={:.0}\tcur_all={:.0}",
++            self.n_lit,
++            self.n_pred,
++            self.n_hit,
++            probe[1],
++            self.cur_bits_pred,
++            probe.iter().sum::<f64>()
++        );
++        for (k, b) in probe.iter().enumerate() {
++            line += &format!("\tcat{k}={b:.0}");
++        }
++        for v in &self.v {
++            line += &format!("\t{}={:.0}/{:.0}", v.name, v.bits, v.bits_pred);
++        }
++        eprintln!("{line}");
++    }
++}

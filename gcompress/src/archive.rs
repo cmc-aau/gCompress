@@ -30,9 +30,9 @@ use xxhash_rust::xxh3::xxh3_64;
 
 pub const SUPER_MAGIC: &[u8; 8] = b"GCZARCH1";
 pub const FOOT_MAGIC: &[u8; 8] = b"GCZFOOT1";
-/// Version 2: the catalogue is sectioned (catalogue version 3). Version 1 archives are read,
-/// and an append to one writes a version 2 footer.
-pub const FORMAT_VERSION: u32 = 2;
+/// Version 3: gseq streams are GSQ5/GSQ6 (range coder, single-table literal model).
+/// Versions 1 and 2 (GSQ3/GSQ4 streams; version 2 with a sectioned catalogue) are not read.
+pub const FORMAT_VERSION: u32 = 3;
 pub const SUPERBLOCK_LEN: u64 = 16;
 pub const FOOTER_LEN: u64 = 40;
 /// Genomes whose MD5 is checked together: up to this many, or this many bytes of FASTA.
@@ -919,6 +919,9 @@ fn catalog_at(file: &File, pos: u64, strict: bool) -> Result<Option<Vec<u8>>> {
             bail!("corrupt archive footer");
         }
         return Ok(None);
+    }
+    if (1..FORMAT_VERSION).contains(&ver) {
+        bail!("archive format version {ver} is from an older gCompress, whose sequence codec this version does not read; rebuild the archive");
     }
     if ver == 0 || ver > FORMAT_VERSION {
         if strict {

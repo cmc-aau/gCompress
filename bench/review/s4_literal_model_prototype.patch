@@ -1,0 +1,546 @@
+diff -ruN a/src/bin/litbench.rs b/src/bin/litbench.rs
+--- a/src/bin/litbench.rs
++++ b/src/bin/litbench.rs
+@@ -0,0 +1,400 @@
++//! EXPERIMENT (REVIEW S4, format-changing part): time a decoder for a single-table literal model
++//! against the current literal decoder, on literal runs dumped from real packs (GSEQ_DUMP).
++//!
++//!     litbench FILE.lits [REPEATS]
++//!
++//! Both models encode the same literal runs (each run starts with the predictor history and
++//! context the real stream had, and each literal has its real diagonal prediction); both
++//! decoders are timed over the result and must give the literals back.
++
++use gcompress::gseq::coder::{Decoder, Encoder};
++use gcompress::gseq::lit::{LitModel, LitParams};
++use std::time::Instant;
++
++struct Lits {
++    runs: Vec<(u32, u64, u32)>,
++    preds: Vec<u8>,
++    syms: Vec<u8>,
++}
++
++fn load(path: &str) -> Lits {
++    let b = std::fs::read(path).expect("read dump");
++    let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
++    let (nr, nl) = (u64_at(0) as usize, u64_at(8) as usize);
++    let mut o = 16;
++    let mut runs = Vec::with_capacity(nr);
++    for _ in 0..nr {
++        let h = u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
++        let x = u64_at(o + 4);
++        let n = u32::from_le_bytes(b[o + 12..o + 16].try_into().unwrap());
++        runs.push((h, x, n));
++        o += 16;
++    }
++    let preds = b[o..o + nl].to_vec();
++    let syms = b[o + nl..o + 2 * nl].to_vec();
++    assert_eq!(runs.iter().map(|r| r.2 as usize).sum::<usize>(), nl);
++    Lits { runs, preds, syms }
++}
++
++// ---- the current model ------------------------------------------------------------------
++
++fn cur_encode(l: &Lits) -> Vec<u8> {
++    let mut m = LitModel::new(LitParams::default());
++    let mut e = Encoder::new();
++    let mut i = 0usize;
++    for &(hits, mut hist, n) in &l.runs {
++        m.hits = hits;
++        for _ in 0..n {
++            let pr = if m.wants_pred() { l.preds[i] } else { 4 };
++            m.code(&mut e, hist, pr, l.syms[i]);
++            hist = (hist << 2) | l.syms[i] as u64;
++            i += 1;
++        }
++    }
++    e.finish()
++}
++
++fn cur_decode(l: &Lits, data: &[u8], out: &mut [u8]) {
++    let mut m = LitModel::new(LitParams::default());
++    let mut c = Decoder::new(data);
++    let mut pos = 0usize;
++    for &(hits, hist, n) in &l.runs {
++        m.hits = hits;
++        m.decode_run_preds(&mut c, out, pos, n as usize, hist, &l.preds);
++        pos += n as usize;
++    }
++}
++
++// ---- a carry-less range coder (Subbotin), 12-bit frequencies -----------------------------
++
++const TOP: u32 = 1 << 24;
++const BOT: u32 = 1 << 16;
++
++struct RcEnc {
++    low: u32,
++    range: u32,
++    out: Vec<u8>,
++}
++
++impl RcEnc {
++    fn new() -> Self {
++        RcEnc { low: 0, range: u32::MAX, out: Vec::new() }
++    }
++    #[inline(always)]
++    fn enc(&mut self, cum: u32, freq: u32) {
++        let r = self.range >> 12;
++        self.low = self.low.wrapping_add(r * cum);
++        self.range = r * freq;
++        loop {
++            if (self.low ^ self.low.wrapping_add(self.range)) >= TOP {
++                if self.range >= BOT {
++                    break;
++                }
++                self.range = self.low.wrapping_neg() & (BOT - 1);
++            }
++            self.out.push((self.low >> 24) as u8);
++            self.low <<= 8;
++            self.range <<= 8;
++        }
++    }
++    fn finish(mut self) -> Vec<u8> {
++        for _ in 0..4 {
++            self.out.push((self.low >> 24) as u8);
++            self.low <<= 8;
++        }
++        self.out
++    }
++}
++
++struct RcDec<'a> {
++    low: u32,
++    range: u32,
++    code: u32,
++    data: &'a [u8],
++    pos: usize,
++}
++
++impl<'a> RcDec<'a> {
++    fn new(data: &'a [u8]) -> Self {
++        let mut d = RcDec { low: 0, range: u32::MAX, code: 0, data, pos: 0 };
++        for _ in 0..4 {
++            d.code = (d.code << 8) | d.next() as u32;
++        }
++        d
++    }
++    #[inline(always)]
++    fn next(&mut self) -> u8 {
++        let b = self.data.get(self.pos).copied().unwrap_or(0);
++        self.pos += 1;
++        b
++    }
++    #[inline(always)]
++    fn norm(&mut self) {
++        loop {
++            if (self.low ^ self.low.wrapping_add(self.range)) >= TOP {
++                if self.range >= BOT {
++                    break;
++                }
++                self.range = self.low.wrapping_neg() & (BOT - 1);
++            }
++            self.code = (self.code << 8) | self.next() as u32;
++            self.low <<= 8;
++            self.range <<= 8;
++        }
++    }
++}
++
++// ---- the single-table model ----------------------------------------------------------------
++
++const T: u32 = 1 << 16;
++const MINP: u32 = 32;
++/// 2^16 / (126 + 1.5): the update rate of the measured model (o6_f126)
++const RATE: u32 = 514;
++const ORDER: u32 = 6;
++const PREFETCH: bool = false;
++/// the flag's context includes the table's probability of the predicted base
++const FLAGP: bool = true;
++/// the next base's four candidate rows are read before this base is decoded
++const PRELOAD: bool = false;
++const NCTX: usize = 1 << (2 * ORDER);
++const FLAG_CTX: usize = 4096 * 16;
++
++struct Alt {
++    p: Box<[[u16; 4]; NCTX]>,
++    fp: Box<[u16; FLAG_CTX]>,
++    pb: [u8; 256],
++    /// (4096 << 16) / (16 i), for scaling three of the four probabilities to 12 bits
++    recip: Box<[u32; 4097]>,
++}
++
++impl Alt {
++    fn new() -> Self {
++        let mut pb = [0u8; 256];
++        for (i, b) in pb.iter_mut().enumerate() {
++            let q = (i as f64 * 256.0 + 128.0) / 65536.0;
++            *b = (((q / (1.0 - q)).ln() + 8.0).round() as i32).clamp(0, 15) as u8;
++        }
++        let mut recip = Box::new([0u32; 4097]);
++        for (i, r) in recip.iter_mut().enumerate().skip(1) {
++            *r = ((4096u64 << 16) / (16 * i as u64)) as u32;
++        }
++        Alt { p: Box::new([[16384; 4]; NCTX]), fp: Box::new([1 << 15; FLAG_CTX]), pb, recip }
++    }
++    #[inline(always)]
++    fn update(p: &mut [u16; 4], sym: usize) {
++        let mut sum = 0u32;
++        for (k, v) in p.iter_mut().enumerate() {
++            let x = *v as u32;
++            let x = (x - ((x * RATE) >> 16)).max(MINP);
++            let x = if k == sym { 0 } else { x };
++            *v = x as u16;
++            sum += x;
++        }
++        p[sym] = (T - sum) as u16;
++    }
++    #[inline(always)]
++    fn flag_update(v: &mut u16, hit: bool) {
++        let x = *v as i32;
++        let nx = if hit { x + ((65535 - x) >> 5) } else { x - (x >> 5) };
++        *v = nx.clamp(64, 65472) as u16;
++    }
++    /// 12-bit frequencies of all four symbols: the cumulative bounds C1..C3
++    #[inline(always)]
++    fn full(p: &[u16; 4]) -> [u32; 4] {
++        let c1 = p[0] as u32 >> 4;
++        let c2 = c1 + (p[1] as u32 >> 4);
++        let c3 = c2 + (p[2] as u32 >> 4);
++        [0, c1, c2, c3]
++    }
++    /// 12-bit cumulative bounds of the three symbols other than `pred`
++    #[inline(always)]
++    fn excl(&self, p: &[u16; 4], pred: usize) -> (u32, u32) {
++        let s = T - p[pred] as u32;
++        let scale = self.recip[(s as usize).div_ceil(16)];
++        let o = |j: usize| p[j + (j >= pred) as usize] as u32;
++        let fa = (o(0) * scale) >> 16;
++        let fb = (o(1) * scale) >> 16;
++        (fa, fa + fb)
++    }
++
++    fn encode(&mut self, l: &Lits) -> Vec<u8> {
++        let mut e = RcEnc::new();
++        let mut i = 0usize;
++        for &(hits0, mut hist, n) in &l.runs {
++            let mut hits = hits0;
++            for _ in 0..n {
++                let sym = l.syms[i] as usize;
++                let pred = if (hits & 0xFFFF).count_ones() > 4 { l.preds[i] } else { 4 };
++                let ctx = (hist & (NCTX as u64 - 1)) as usize;
++                let p = self.p[ctx];
++                if pred < 4 {
++                    let pr = pred as usize;
++                    let fctx = ((hits & 0xFFF) as usize) << 4 | if FLAGP { self.pb[(p[pr] >> 8) as usize] as usize } else { 0 };
++                    let p12 = (self.fp[fctx] as u32 >> 4).clamp(1, 4095);
++                    let hit = sym == pr;
++                    if hit {
++                        e.enc(0, p12);
++                    } else {
++                        e.enc(p12, 4096 - p12);
++                    }
++                    Self::flag_update(&mut self.fp[fctx], hit);
++                    if !hit {
++                        let (c1, c2) = self.excl(&p, pr);
++                        let k = sym - (sym > pr) as usize;
++                        let (cum, freq) = match k {
++                            0 => (0, c1),
++                            1 => (c1, c2 - c1),
++                            _ => (c2, 4096 - c2),
++                        };
++                        e.enc(cum, freq);
++                    }
++                    hits = (hits << 1) | hit as u32;
++                } else {
++                    let c = Self::full(&p);
++                    let (cum, freq) = if sym == 3 { (c[3], 4096 - c[3]) } else { (c[sym], c[sym + 1] - c[sym]) };
++                    e.enc(cum, freq);
++                }
++                Self::update(&mut self.p[ctx], sym);
++                hist = (hist << 2) | sym as u64;
++                i += 1;
++            }
++        }
++        e.finish()
++    }
++
++    fn decode(&mut self, l: &Lits, data: &[u8], out: &mut [u8]) {
++        let mut d = RcDec::new(data);
++        let mut i = 0usize;
++        let preds = &l.preds[..];
++        for &(hits0, mut hist, n) in &l.runs {
++            let mut hits = hits0;
++            let mut c16 = (hits & 0xFFFF).count_ones();
++            let end = i + n as usize;
++            let mut p = self.p[(hist & (NCTX as u64 - 1)) as usize];
++            while i < end {
++                let base = ((hist << 2) & (NCTX as u64 - 1)) as usize;
++                let rows: [[u16; 4]; 4] = if PRELOAD { [self.p[base], self.p[base + 1], self.p[base + 2], self.p[base + 3]] } else { [[0; 4]; 4] };
++                #[cfg(target_arch = "x86_64")]
++                if PREFETCH {
++                    use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
++                    // the flag's 16 probabilities for this history share one 32-byte line, and
++                    // the next base's four contexts another
++                    unsafe {
++                        _mm_prefetch(self.fp.as_ptr().add(((hits & 0xFFF) as usize) << 4) as *const i8, _MM_HINT_T0);
++                        _mm_prefetch(self.p.as_ptr().add(((hist << 2) & (NCTX as u64 - 1)) as usize) as *const i8, _MM_HINT_T0);
++                    }
++                }
++                let ctx = (hist & (NCTX as u64 - 1)) as usize;
++                if !PRELOAD {
++                    p = self.p[ctx];
++                }
++                let pred = if c16 > 4 { preds[i] } else { 4 };
++                let sym;
++                if pred < 4 {
++                    let pr = pred as usize;
++                    let fctx = (((hits & 0xFFF) as usize) << 4 | if FLAGP { self.pb[(p[pr] >> 8) as usize] as usize } else { 0 }) & (FLAG_CTX - 1);
++                    let p12 = (self.fp[fctx] as u32 >> 4).clamp(1, 4095);
++                    let r = d.range >> 12;
++                    let bound = r * p12;
++                    let hit = d.code.wrapping_sub(d.low) < bound;
++                    // no branch on the flag for the coder's state
++                    d.low = d.low.wrapping_add(if hit { 0 } else { bound });
++                    d.range = if hit { bound } else { r * (4096 - p12) };
++                    d.norm();
++                    Self::flag_update(&mut self.fp[fctx], hit);
++                    if hit {
++                        sym = pr;
++                    } else {
++                        let (c1, c2) = self.excl(&p, pr);
++                        let r = d.range >> 12;
++                        let x = d.code.wrapping_sub(d.low);
++                        let (b1, b2) = (r * c1, r * c2);
++                        let k = (x >= b1) as usize + (x >= b2) as usize;
++                        let cum = [0, b1, b2][k];
++                        let top = [b1, b2, d.range][k];
++                        d.low = d.low.wrapping_add(cum);
++                        // the last symbol takes r * (4096 - c2), as the encoder gave it
++                        d.range = if k == 2 { r * (4096 - c2) } else { top - cum };
++                        d.norm();
++                        sym = k + (k >= pr) as usize;
++                    }
++                    let h = hit as u32;
++                    c16 = c16 + h - ((hits >> 15) & 1);
++                    hits = (hits << 1) | h;
++                } else {
++                    let c = Self::full(&p);
++                    let r = d.range >> 12;
++                    let x = d.code.wrapping_sub(d.low);
++                    let (b1, b2, b3) = (r * c[1], r * c[2], r * c[3]);
++                    let k = (x >= b1) as usize + (x >= b2) as usize + (x >= b3) as usize;
++                    let cum = [0, b1, b2, b3][k];
++                    let nxt = [b1, b2, b3, 0][k];
++                    d.low = d.low.wrapping_add(cum);
++                    d.range = if k == 3 { r * (4096 - c[3]) } else { nxt - cum };
++                    d.norm();
++                    sym = k;
++                }
++                let mut q = p;
++                Self::update(&mut q, sym);
++                self.p[ctx] = q;
++                if PRELOAD {
++                    // the next row is one of the four read above, unless it is this one
++                    p = if base + sym == ctx { q } else { rows[sym] };
++                }
++                out[i] = sym as u8;
++                hist = (hist << 2) | sym as u64;
++                i += 1;
++            }
++        }
++    }
++}
++
++fn main() {
++    let args: Vec<String> = std::env::args().collect();
++    let l = load(&args[1]);
++    let reps: usize = args.get(2).map(|s| s.parse().unwrap()).unwrap_or(3);
++    let n = l.syms.len();
++    let npred = l.syms.iter().zip(&l.preds).filter(|(_, &p)| p < 4).count();
++
++    let t = Instant::now();
++    let cur = cur_encode(&l);
++    let cur_enc_s = t.elapsed().as_secs_f64();
++    let t = Instant::now();
++    let alt = Alt::new().encode(&l);
++    let alt_enc_s = t.elapsed().as_secs_f64();
++
++    let mut out = vec![0u8; n];
++    let (mut tc, mut ta) = (f64::MAX, f64::MAX);
++    for _ in 0..reps {
++        out.fill(9);
++        let t = Instant::now();
++        cur_decode(&l, &cur, &mut out);
++        tc = tc.min(t.elapsed().as_secs_f64());
++        assert!(out == l.syms, "current decoder: wrong literals");
++        out.fill(9);
++        let mut a = Alt::new();
++        let t = Instant::now();
++        a.decode(&l, &alt, &mut out);
++        ta = ta.min(t.elapsed().as_secs_f64());
++        assert!(out == l.syms, "single-table decoder: wrong literals");
++    }
++    println!(
++        "{}\tliterals={}\truns={}\twith_pred={:.1}%\tcur_bytes={}\talt_bytes={}\tsize={:+.2}%\tcur_bits/lit={:.3}\talt_bits/lit={:.3}\tcur_dec={:.2}ns/lit\talt_dec={:.2}ns/lit\tspeedup={:.2}x\tcur_MB/s={:.1}\talt_MB/s={:.1}\tenc_s={:.1}/{:.1}",
++        args[1].rsplit('/').next().unwrap(),
++        n,
++        l.runs.len(),
++        100.0 * npred as f64 / n as f64,
++        cur.len(),
++        alt.len(),
++        100.0 * (alt.len() as f64 / cur.len() as f64 - 1.0),
++        cur.len() as f64 * 8.0 / n as f64,
++        alt.len() as f64 * 8.0 / n as f64,
++        tc * 1e9 / n as f64,
++        ta * 1e9 / n as f64,
++        tc / ta,
++        n as f64 / tc / 1e6,
++        n as f64 / ta / 1e6,
++        cur_enc_s,
++        alt_enc_s
++    );
++}
+diff -ruN a/src/gseq/lit.rs b/src/gseq/lit.rs
+--- a/src/gseq/lit.rs
++++ b/src/gseq/lit.rs
+@@ -65,7 +65,7 @@
+     /// Diagonal predictor: P(predicted bit is right) by recent hit history and tree level.
+     dp: [[u16; 3]; 256],
+     /// Recent prediction outcomes (1 = hit), newest in bit 0.
+-    hits: u32,
++    pub hits: u32,
+     lo_mask: u64,
+     hi_mask: u64,
+     hi_shift: u32,
+@@ -388,6 +388,62 @@
+                 let out = if pred < 4 {
+                     let out = step::<true>(t, &mut a, pl, ph, po, hits, 1 + c8 as usize, pred);
+                     let hit = (out == pred as u32) as u32;
++                    c8 = c8 + hit - ((hits >> 7) & 1);
++                    c16 = c16 + hit - ((hits >> 15) & 1);
++                    hits = (hits << 1) | hit;
++                    out
++                } else {
++                    step::<false>(t, &mut a, pl, ph, po, hits, 0, 4)
++                };
++                *s.get_unchecked_mut(pos) = out as u8;
++                hist = (hist << 2) | out as u64;
++                l = nl;
++                h = nh;
++            }
++        }
++        self.hits = hits;
++        (c.x1, c.x2, c.x, c.pos) = (a.x1, a.x2, a.x, a.pos);
++        hist
++    }
++
++    /// EXPERIMENT: [`LitModel::decode_run`] with the diagonal predictions read from `preds` (aligned with `s`).
++    pub fn decode_run_preds(&mut self, c: &mut Decoder, s: &mut [u8], start: usize, n: usize, mut hist: u64, preds: &[u8]) -> u64 {
++        assert!(preds.len() >= s.len());
++        assert!(start <= s.len() && n <= s.len() - start);
++        assert!(self.lg.stretch.len() == 4096 && self.lg.squash.len() == 4096);
++        let (lo_mask, hi_mask, hi_shift) = (self.lo_mask, self.hi_mask, self.hi_shift);
++        let hi_bucket = |ctx: u64| (ctx.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> hi_shift) as usize;
++        let t = Tabs { o4: self.o4.as_mut_ptr() as *mut u16, w: self.w.as_mut_ptr(), dp: self.dp.as_mut_ptr() as *mut u16, stretch: self.lg.stretch.as_ptr(), squash: self.lg.squash.as_ptr() };
++        let lo = self.lo.as_mut_ptr() as *mut u16;
++        let hi = self.hi.as_mut_ptr() as *mut u16;
++        let mut a = Arith { x1: c.x1, x2: c.x2, x: c.x, data: c.data, pos: c.pos };
++        let mut hits = self.hits;
++        // set bits among the last 8 and the last 16 outcomes, kept up to date below
++        let (mut c8, mut c16) = ((hits & 0xFF).count_ones(), (hits & 0xFFFF).count_ones());
++        // SAFETY: `lo` has `lo_mask + 1` buckets and `hi` has `2^(64 - hi_shift)` (see `new`),
++        // each of 16 `u16`, so the bucket pointers are in range; `stretch` and `squash` have
++        // 4,096 entries and are indexed by 12 bits; `o4` has 256 rows of 4, indexed by 8 bits;
++        // `dp` has 256 rows of 3, indexed by 8 bits and a level below 3; weight sets are
++        // indexed by at most 40 + 10 + 9 < N_WSET; `pos < start + n <= s.len()`.
++        unsafe {
++            let mut l = lo.add(16 * ((hist >> 2) & lo_mask) as usize);
++            let mut h = hi.add(16 * hi_bucket((hist >> 2) & hi_mask));
++            for pos in start..start + n {
++                // the buckets of the next base are known before this one is decoded
++                let nl = lo.add(16 * (hist & lo_mask) as usize);
++                let nh = hi.add(16 * hi_bucket(hist & hi_mask));
++                #[cfg(target_arch = "x86_64")]
++                {
++                    use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
++                    _mm_prefetch(nl as *const i8, _MM_HINT_T0);
++                    _mm_prefetch(nh as *const i8, _MM_HINT_T0);
++                }
++                let sub = 4 * (hist & 3) as usize;
++                let (pl, ph, po) = (l.add(sub), h.add(sub), t.o4.add(4 * (hist & 0xFF) as usize));
++                let pred = if c16 > 4 { *preds.get_unchecked(pos) } else { 4 };
++                let out = if pred < 4 {
++                    let out = step::<true>(t, &mut a, pl, ph, po, hits, 1 + c8 as usize, pred);
++                    let hit = (out == pred as u32) as u32;
+                     c8 = c8 + hit - ((hits >> 7) & 1);
+                     c16 = c16 + hit - ((hits >> 15) & 1);
+                     hits = (hits << 1) | hit;
+diff -ruN a/src/gseq/mod.rs b/src/gseq/mod.rs
+--- a/src/gseq/mod.rs
++++ b/src/gseq/mod.rs
+@@ -437,13 +437,22 @@
+     let mut cache = RepCache::default();
+     cache.reset(scope);
+     let mut lctx = 0usize;
++    let mut dump = std::env::var_os("GSEQ_DUMP").map(|p| Dump { path: p.into(), runs: Vec::new(), preds: Vec::new(), syms: Vec::new() });
+     while pos < stop {
+         let lits = m.lits[lctx].code(&mut c, 0);
+         if lits > (n - pos) as u64 {
+             bail!("corrupt gseq stream: literal run beyond end");
+         }
+         if lits > 0 {
++            let (hits0, hist0) = (m.lit.hits, hist);
+             hist = m.lit.decode_run(&mut c, s, pos, lits as usize, hist, &cache);
++            if let Some(d) = dump.as_mut() {
++                d.runs.push((hits0, hist0, lits as u32));
++                for p in pos..pos + lits as usize {
++                    d.preds.push(predict(s, &cache, p));
++                    d.syms.push(s[p]);
++                }
++            }
+             pos += lits as usize;
+         }
+         if pos == n {
+@@ -488,9 +497,40 @@
+     if stop == be && c.overrun() {
+         bail!("corrupt gseq stream: truncated");
+     }
++    if let Some(d) = dump {
++        d.write(be - bs)?;
++    }
+     Ok(())
+ }
+ 
++/// EXPERIMENT: the literal runs of a stream, with each run's starting predictor history and
++/// context, and each literal's diagonal prediction (whether or not the predictor was on).
++struct Dump {
++    path: std::path::PathBuf,
++    runs: Vec<(u32, u64, u32)>,
++    preds: Vec<u8>,
++    syms: Vec<u8>,
++}
++
++impl Dump {
++    fn write(&self, n_bases: usize) -> Result<()> {
++        use std::io::Write;
++        let path = self.path.with_extension(format!("{n_bases}.lits"));
++        let mut f = std::io::BufWriter::new(std::fs::File::create(&path)?);
++        f.write_all(&(self.runs.len() as u64).to_le_bytes())?;
++        f.write_all(&(self.syms.len() as u64).to_le_bytes())?;
++        for &(h, x, n) in &self.runs {
++            f.write_all(&h.to_le_bytes())?;
++            f.write_all(&x.to_le_bytes())?;
++            f.write_all(&n.to_le_bytes())?;
++        }
++        f.write_all(&self.preds)?;
++        f.write_all(&self.syms)?;
++        eprintln!("DUMP {} runs={} literals={}", path.display(), self.runs.len(), self.syms.len());
++        Ok(())
++    }
++}
++
+ /// Encode residues (any bytes except '\n'; ACGT/acgt are modelled, the rest are exceptions)
+ /// as a single block.
+ pub fn encode(res: &[u8], p: &MatchParams) -> Result<(Vec<u8>, EncodeStats)> {

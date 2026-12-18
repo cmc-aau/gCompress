@@ -91,7 +91,8 @@ A single file, append-friendly (zip-like footer), made of independent **packs** 
 | sequence | ACGT as 2-bit symbols, all contigs of all genomes concatenated | **gseq codec** (below) |
 
 ### 4.4 `gseq` sequence codec (M3, extended in M4: `gcompress/src/gseq/`)
-The pack's SEQ stream (all residues of all genomes, in pack order) is one gseq payload, codec id 2, magic `GSQ3`.
+The pack's SEQ stream (all residues of all genomes, in pack order) is one gseq payload, codec id 2, magic `GSQ5` (`GSQ3` before the
+literal model of §19.4 replaced the mixing model; container version 3 marks archives that use it).
 1. **Split** (`mod.rs`, in place): ACGT/acgt become a 2-bit symbol stream. Runs of any other byte (N, IUPAC, `*`, …) are
    removed and stored as (gap, run length, byte). Lowercase acgt is stored as case runs. Both lists are zstd-19 compressed.
 2. **Matcher** (`matcher.rs`, encoder only): every 8th position of the already-parsed prefix is indexed by a
@@ -106,15 +107,16 @@ The pack's SEQ stream (all residues of all genomes, in pack order) is one gseq p
    70–90%-identity homologues from congeners are used: k-mer matchers never find exact matches there.
    Matches are classified as *rep j*, *near* (shift of the last diagonal by ≤ 64 kb) or *far*, and scored as
    2 × bases − estimated bits. Minimum lengths are 12 (rep), 12 (near) and 24 (far).
-3. **Token coding**: binary arithmetic coder (12-bit probabilities, carry-less 32-bit range). For each token:
+3. **Token coding**: carry-less range coder (Subbotin; 32-bit, 12-bit frequencies; bits are two-symbol cases). For each token:
    literal-run length (3 contexts); jump flag; kind (rep / near / far; rep index in unary); near shift or far distance;
    length (log-bucket plus mantissa number coder per kind; none for jumps).
-4. **Literal model** (`lit.rs`): each base is two binary decisions with a logistic mix of order-8 direct, order-12 hashed
-   (2^18), order-4, a bias, and the **diagonal predictor**, i.e. the base aligned on the newest diagonal. The predictor's
-   probability is learned per 8-prediction hit history. The second bit also uses it after a first-bit miss (transitions
-   A↔G and C↔T keep the low bit). Mixer weights are selected by node × predictor confidence × first-bit hit/miss. The predictor
-   switches itself off at chance level (≤ 4 of the last 16 right) until the next match or jump, which saves ~25% of literal
-   decode time in novel sequence with no loss in ratio. Tables use 32-byte buckets with next-base prefetch.
+4. **Literal model** (`lit.rs`): one adaptive frequency table of the four bases, indexed by the previous six bases (rate
+   about 1/128, floor 2/4096). Where the **diagonal predictor** offers a base (the base aligned on the newest diagonal), a
+   hit flag is coded first, in the context of the last 12 hits and misses and of the table's probability for the predicted
+   base (16 logit buckets); after a miss the base is coded among the other three. A base is one step of the range coder (two
+   after a miss), and the tables (32 KB and 128 KB) stay in cache. The predictor switches itself off at chance level (≤ 4 of
+   the last 16 right) until the next match or jump. Until §19.4 the model was a logistic mix of order-8, hashed order-12 and
+   order-4 contexts with the predictor, two binary decisions per base: as small, and half the speed.
 5. **Blocks and anchor mode** (M4, R4): the symbol stream is a list of blocks, each with its own coder state. By default a
    pack is one block. With `build --anchors N`, block 0 holds the first N genomes and every later genome is its own block that
    may reference only the anchors and itself: matches, rep/near geometry and predictor references are all confined to that
@@ -125,7 +127,7 @@ The pack's SEQ stream (all residues of all genomes, in pack order) is one gseq p
 
 ### 4.5 Reference packs (implemented in M5 for `append`)
 A pack may name one **reference pack**. Its sequence stream then matches against that pack's 2-bit symbols, which form a
-prefix that is indexed but never coded (gseq `GSQ4` stores the prefix length and its xxh3). A reference pack never has a
+prefix that is indexed but never coded (gseq `GSQ6`, formerly `GSQ4`, stores the prefix length and its xxh3). A reference pack never has a
 reference itself (depth 1, checked when the catalogue is read). Decoding a pack decodes its reference first. Full
 extraction runs one task per reference root, decoding the root once and its dependants in parallel. `build` makes no
 references; `append` uses them so that new genomes are coded against their old relatives (§13.3).
@@ -1123,10 +1125,100 @@ more tests check the branch-free updates against their definitions for every 16-
 Packs written by the binaries before and after the change are byte-identical (a species pack of 250 genomes and
 a pooled pack of 60, built on one thread), and each binary verifies the other's archives.
 
-**The format-changing part was not tried.** A model that decodes one four-way symbol per base from a single
-context, keeping the diagonal flag, might cost 20–30 cycles a literal (3–4x on pooled packs). That is a guess,
-and its cost in size is unmeasured; literals are 83% of the bytes of a pooled pack, so any loss lands almost
-whole on the archive. It is worth a prototype only when another change to the codec is being made anyway.
+**The format-changing part: its size was measured, its speed was not.** The idea is a model that decodes one
+four-way symbol per base from a single table, with the diagonal prediction as a binary hit flag (a hit decodes
+nothing more; a miss decodes the base from the table, the predicted base excluded). Its cost in size can be
+measured without writing it: the decoder, under a probe (`bench/review/s4_literal_model_probe.patch`), scores
+candidate models on every literal it decodes, next to the ideal cost of the current model, which matches the real
+streams to 0.02%. The probe ran on the 49 pooled packs of Campylobacterales (2.05 billion literals, 68% of their
+bytes) and on 12 pooled packs of R232 chosen across their compression ratios (730 million literals, 79% of their
+bytes); pooled packs hold 91% of R232's bytes. All numbers are in `bench/review/s4_literal_model_probe.log`.
+
+Change in the size of the packs' sequence streams against the current model:
+
+| Model | Campylobacterales pooled | R232 sample |
+|---|---|---|
+| Order-11 table, prediction ignored | +21.2% | +19.2% |
+| Order-11 table, hit flag in the context of the last 8 outcomes | +3.9% | +3.2% |
+| Best of orders 4–16, flag in the context of the last 8 outcomes and the table's probability of the predicted base: order 6, slow adaptation | +1.3% | +0.7% |
+| Order 6 (4,096 contexts, 32 KB), flag in the context of the last 12 outcomes and the table's probability of the predicted base | −0.1% | −0.6% |
+
+Lower orders with slower adaptation did better than higher ones, and averaging two tables gained little: in
+pooled packs the matches take the repeated sequence, and what remains is close to random but for its short-range
+composition. Most of what the current model gains over a plain table comes from the diagonal prediction, and a
+longer outcome history in the flag's context recovers the rest.
+
+That history would help the current model too. Encoded with its predictor in the context of the last 12 outcomes
+instead of 8 (`bench/review/s4_predictor_history12.patch`, encoder only), the current model's pooled packs are
+1.31% smaller on Campylobacterales and 1.20% smaller on the R232 sample genomes (rebuilt into 11 packs); packs of
+one species are 0.28% smaller. Against that, the single table is 1.2% and 0.6% larger on the same packs. The
+three context models and the mixer are therefore worth 0.6–1.2% of a pooled pack: of the order of 1 GB on R232,
+extrapolated from 12 packs.
+
+So size is not what decides it: the single-table model is as small as the model in use, and 0.6–1.2% larger than
+the best mixed model. What decides it is the speed.
+
+**Speed, from a prototype.** The prototype (`bench/review/s4_literal_model_prototype.patch`, `src/bin/litbench.rs`)
+has the measured model's order-6 table and hit flag, with a carry-less range coder that decodes the four-way symbol
+in one step. It encodes the literal runs of real pooled packs, dumped from the decoder with each run's starting
+state and each literal's diagonal prediction, and decodes them next to the committed literal decoder on the same
+runs. Both must give the literals back, and both read the predictions from the dump. Best of five, each pack on its
+own core of a shared host (`bench/review/s4_literal_model_prototype.log`):
+
+| Pack | Literals | Current decoder | Prototype | Literal bytes |
+|---|---|---|---|---|
+| Campylobacterales pack 50 | 117.8 M | 36.7 ns | 18.5 ns (1.98x) | −0.51% |
+| R232 pack 1627 (12.7x) | 61.7 M | 36.6 ns | 17.8 ns (2.06x) | −1.03% |
+| R232 pack 3166 (6.8x) | 136.7 M | 34.7 ns | 16.5 ns (2.10x) | −0.41% |
+
+Literals decode about twice as fast, not three to four times. The prototype's loop is bound by its chain of
+dependent steps (the previous base selects the table row, the row the flag's probability, the arithmetic decoder's
+state each next step), not by memory: prefetching the flag's line, an order-5 table and reading the next base's
+four rows ahead were no faster. Taking the table's probability out of the flag's context saves another 1–1.5 ns per
+literal (about 8%), at 0.15–0.55% in size. The prototype's encoder is also 2–3x faster on literals.
+
+Literals are 59–81% of these packs' decode time on one thread, so a whole pack gains less: 1.41x for
+Campylobacterales pack 50, 1.45x for R232 pack 1627 (near the median compression of R232's pooled packs) and 1.73x
+for R232 pack 3166 (among the least compressible tenth). These are estimates: each pack's measured decode time less
+the literal time saved. Pooled packs take most of a full verify's CPU time; if they take 85–90% of it and gain
+1.4–1.5x, a full R232 verify would take 25–30% less CPU time (758 s would become roughly 530–575 s at 48 threads).
+That too is an estimate.
+
+**Species packs.** The same probe on Campylobacterales' 18 species packs: literals are 0.84% of their bases and 17%
+of their bits, and the single table codes them in 4.2% more bits, so species packs grow by 0.7%; they gain no
+speed, since literals are a small part of their decoding. Pooled packs take 73% of the CPU time of decoding all of
+Campylobacterales (122–134 s of 164–182 s at 32 threads), so streaming the whole archive would take about 20% less
+CPU time.
+
+**Verdict.** As a change to a format with archives to keep, it was not worth it: a new codec version, two literal
+models, and rebuilds. With no archives to keep (the project is in development), those costs go, and the comparison
+is with the model in use: pooled packs the same size or smaller and faster to decode, species packs 0.7% larger.
+The alternative, the mixing model with the longer history, would be about 1% smaller again at today's speed. One
+model for all packs is simpler than choosing per pack. So it was adopted.
+
+**Adopted.** The literal model is now the single table (`lit.rs`), and the whole gseq stream moved to a carry-less
+range coder (`coder.rs`, Subbotin's: 32-bit, 12-bit frequencies, the last symbol of a distribution taking the rest
+of the range), which codes the binary token decisions as two-symbol cases. The stream is `GSQ5` (`GSQ6` with a
+reference prefix), with no literal-model sizes in its header, and the container is version 3; older archives are
+refused with a request to rebuild. Match finding, token models, the container and the catalogue are unchanged. Both
+codecs built the same Campylobacterales and R232-sample archives (same packs), each decoded three times,
+alternating, on a shared host (`bench/review/s4_literal_model_adopted.log`):
+
+| | Previous model | Single table | Change |
+|---|---|---|---|
+| Campylobacterales, 49 pooled packs | 567.27 MB | 566.94 MB | −0.06% |
+| Campylobacterales, 18 species packs | 157.18 MB | 158.31 MB | +0.72% |
+| R232 sample, 11 pooled packs | 186.46 MB | 185.39 MB | −0.57% |
+| R232 sample, decode on 1 thread | 35.5 s (69 MB/s) | 22.4 s (109 MB/s) | 1.59x |
+| Campylobacterales pack 50, decode on 1 thread | 5.29 s | 3.47 s | 1.52x |
+| Campylobacterales pooled packs, 32 threads (wall; CPU) | 7.1 s; 123–134 s | 4.6 s; 84–89 s | 1.55x; 1.47x |
+| Campylobacterales species packs, 32 threads (CPU) | 39–43 s | 36 s | 1.1x |
+
+Sizes are what the probe predicted. Decoding is faster than the 1.4x estimated from the literal benchmark. Species
+packs, where literals are a small part, also decode about 10% faster, so the range coder's token decisions and the
+smaller model state (160 KB against 2.5 MB, set up afresh for every block) probably account for the rest. Decoding
+all of Campylobacterales takes about 28% less CPU time. The R232 archive has not been rebuilt, so the R232 figures
+elsewhere in this document are for the previous model.
 
 ### 19.5 The remaining features of REVIEW section 6
 
@@ -1271,7 +1363,8 @@ against 3,750 MB/s, and 878 MB/s compiled for AVX2), or the AVX2 version with th
 (`-C target-cpu=x86-64-v3`), which then does not run on processors without it (Intel before 2013, AMD before
 2015).
 
-What the safe versions cost, one thread unless stated, medians, the old and new builds alternating:
+What the safe versions cost, one thread unless stated, medians, the old and new builds alternating (the
+literal decoder measured here has since been replaced by the single-table model of §19.4, safe code from the start):
 
 | | Unsafe | Safe | Change |
 |---|---|---|---|
