@@ -307,6 +307,9 @@ Safety of the files themselves:
   any input, a plan with a pack over the limit: in practice a single genome of more than
   4.29 Gbp. Genome sizes come from the fourth column of the table, else from the file size, else
   for `.gz` from the length in the gzip trailer.
+* gCompress's own code is safe Rust (`#![deny(unsafe_code)]`) except two marked lines: a cache
+  prefetch, which stable Rust offers only as `unsafe`, and the call into the AVX2 MD5 once the
+  CPU is known to have AVX2 (`docs/DESIGN.md` §19.8).
 * The readers treat every length in a file as untrusted: a damaged or hand-made archive gives an
   error, not a panic or a huge allocation. `tests/hostile.rs` holds the cases and a mutation fuzz;
   for a longer run, `GCOMPRESS_FUZZ_ITERS=20000 cargo test --test hostile mutation_fuzz` (a debug

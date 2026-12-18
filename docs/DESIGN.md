@@ -1113,13 +1113,12 @@ A 48-thread job was running during the second table, so its wall times are highe
 should be read on its own: a whole-archive stream takes 21% less CPU time. On R232, where pooled packs take
 most of the CPU time, a full verify went from 41,512 to 30,462 CPU-seconds (§19.6).
 
-The loop works through raw pointers into the model's tables, with the bounds argued in one `SAFETY` comment
-(table sizes are fixed by the model parameters, which are validated, and every index is masked or bounded by
-construction; nothing is indexed by a value read from the file). `decode_run_matches_code` holds the two copies
+The loop first worked through raw pointers into the model's tables; it is now safe code, at a cost of 2–3%
+(§19.8), so the numbers above are slightly better than what is in the code. `decode_run_matches_code` holds the two copies
 together: seven cases (no diagonal, forward and reverse-complement diagonals, diagonals that run out of the
 sequence or out of scope, and bytes that no encoder wrote) are decoded literal by literal with `code` and run by
 run with `decode_run`, and the symbols, the decoder's state and every model table must be equal afterwards. Two
-more tests check the branch-free updates against their definitions for every 16-bit value. Miri was not run.
+more tests check the branch-free updates against their definitions for every 16-bit value.
 
 Packs written by the binaries before and after the change are byte-identical (a species pack of 250 genomes and
 a pooled pack of 60, built on one thread), and each binary verifies the other's archives.
@@ -1248,3 +1247,60 @@ Median of seven runs at 16 threads, on the R232 archive itself:
 A build of gCompress from before this work cannot open the archive now: it reports an unsupported container
 version.
 
+### 19.8 Safe code
+
+§19.1, §19.3 and §19.4 brought `unsafe` into gCompress: raw pointers and unchecked indexing in the literal
+decoder, uninitialised memory in the catalogue reader, and pointer loads in the AVX2 MD5. Each was replaced by
+safe code, and the crate now has `#![deny(unsafe_code)]` (the binary `#![forbid(unsafe_code)]`) with two
+exceptions, one line each, marked with `#[allow(unsafe_code)]`:
+
+- **`hint::prefetch`**, which asks the CPU to load a table entry before it is needed. Stable Rust has no safe
+  prefetch. A prefetch cannot fault, whatever the address, and changes nothing the program sees, so the helper
+  takes a table and an index and needs no range check: the encoder runs the same instructions as before.
+- **The call into the AVX2 MD5 after the CPU is found to have AVX2.** Rust requires `unsafe` to call code
+  compiled for a CPU feature the build does not assume. The code it calls is safe: since Rust 1.87 the AVX2
+  intrinsics that take no pointer are safe inside a function compiled for AVX2, and the message words are read
+  from slices.
+
+Both could go only at a price. Without prefetching, or with an ordinary read in its place, decoding a pooled
+pack took 16% longer (one thread, five runs: 5.22 s against 6.08 s and 6.05 s), a mixed pack 13% and a pack of
+one species 5%; building 40 genomes of a pooled pack took 13.2 s against 19.8 s (+50%), and of a mixed pack
+4.4 s against 5.8 s (+31%), with byte-identical packs. Without the AVX2 call, MD5 would be either the plain
+version written with arrays of eight lanes, which the compiler does not vectorise well (812 MB/s on one core
+against 3,750 MB/s, and 878 MB/s compiled for AVX2), or the AVX2 version with the whole program built for AVX2
+(`-C target-cpu=x86-64-v3`), which then does not run on processors without it (Intel before 2013, AMD before
+2015).
+
+What the safe versions cost, one thread unless stated, medians, the old and new builds alternating:
+
+| | Unsafe | Safe | Change |
+|---|---|---|---|
+| Literal decoder: pooled pack 50 of Campylobacterales (207 MB), four series | 5.22, 5.37, 5.42, 5.21 s | 5.37, 5.47, 5.61, 5.38 s | +2.0% to +3.5% |
+| Mixed pack 37 (206 MB), four series | 1.26, 1.33, 1.37, 1.43 s | 1.30, 1.38, 1.41, 1.31 s | +2.9% to +3.2%; the fourth series too noisy to read (1.29–1.71 s) |
+| Pack 12, one species (1.80 GB), three series | 1.86, 2.09, 1.93 s | 1.87, 2.14, 1.96 s | +0.5% to +2.4% |
+| `extract --all --null` of Campylobacterales (25.9 GB), 16 threads, CPU time, four runs | 154.6 s | 155.5 s | +0.6%; runs spread over 141–187 s |
+| MD5 of 75 buffers (0.25 GB), best of five, two runs | 3,737–3,766 MB/s | 3,654–3,664 MB/s | −2.5% |
+| `verify` of Campylobacterales, 16 threads, CPU time, three runs | 196 s | 200 s | +1.7%, within the spread of the runs |
+| Catalogue of R232: `list --genome`, nine runs | 114 ms (16 threads), 160 ms (96) | 113 ms, 170 ms | none measurable |
+| Build of 40 genomes, one thread, four runs: pooled pack 50, mixed pack 37 | 12.81 s, 4.22 s | 13.13 s, 4.43 s | same instructions; the runs spread over 12.2–14.2 s and 3.9–4.8 s |
+
+The decoder's 2–3% is in the bounds checks on the two context tables and the weight sets, whose sizes the
+compiler cannot know; the tables of fixed size (stretch, squash, order-4, predictor) need none. Masking the
+indexes with the tables' power-of-two sizes and recomputing the confidence count where the compiler can bound it
+did not recover it (+2.6% and +3.7% against +2.0% and +3.0%). The host was shared during these runs (load 15–86
+on 96 cores), so single runs vary by more than the differences; the medians agree across series. On a full R232
+verify, where pooled packs take most of the CPU time, the expected cost is 2–3% of the CPU time, about 20 s of
+758 s; that full run was not made.
+
+The catalogue is now allocated by a parallel collect of empty entries, which touches its memory from many threads
+as the uninitialised fill did, and then filled in place. MD5 keeps its runtime choice between AVX2 and one buffer
+at a time.
+
+Checks: 64 tests pass, clippy is clean, and the documentation builds without warnings. The mutation fuzz ran 30,000
+iterations in release mode and 4,000 in debug mode with no panic. The debug-mode unit tests, which this work ran
+for the whole library for the first time, failed on two overflows in the test catalogue's sample data (an eager
+`then_some(i - 1)` at `i = 0` and an unwrapped multiplication); both were fixed in the test. The packs written by
+the old and new builds are byte-identical (everything before the catalogue in the 40-genome builds above, built
+twice), the FASTA extracted from pack 50 on one thread is identical, the full R232 listing with MD5s is identical,
+both Campylobacterales archives verify, R232 passes `verify --quick`, and *E. coli* K-12 extracted from R232 with
+`--verify` matches its MD5.

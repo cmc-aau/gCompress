@@ -11,7 +11,10 @@ pub fn md5_many(bufs: &[&[u8]]) -> Vec<[u8; 16]> {
     #[cfg(target_arch = "x86_64")]
     {
         if bufs.len() >= 2 && std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 was just detected.
+            // The one other `unsafe` in gCompress (see `crate::hint`): Rust requires it to call
+            // code compiled for a CPU feature that the build does not assume.
+            #[allow(unsafe_code)]
+            // SAFETY: AVX2 was just detected. Everything in `avx2` is safe code.
             return unsafe { avx2::md5_many(bufs) };
         }
     }
@@ -38,8 +41,9 @@ mod avx2 {
 
     /// What a lane reads next: `blocks` 64-byte blocks at `ptr`.
     #[derive(Clone, Copy)]
-    struct Lane {
-        ptr: *const u8,
+    struct Lane<'a> {
+        data: &'a [u8],
+        off: usize,
         blocks: usize,
         /// Index of the buffer being hashed, or `usize::MAX` for an idle lane.
         msg: usize,
@@ -65,11 +69,19 @@ mod avx2 {
 
     /// Word `j` of the block of each lane, lane `l` in element `l`: an 8x8 transpose of the
     /// sixteen 256-bit halves of the eight blocks.
-    #[inline(always)]
-    unsafe fn load_words(ptrs: &[*const u8; LANES]) -> [__m256i; 16] {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn load32(b: &[u8; 32]) -> __m256i {
+        let w = |i: usize| i32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+        _mm256_setr_epi32(w(0), w(1), w(2), w(3), w(4), w(5), w(6), w(7))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn load_words(blocks: [&[u8; 64]; LANES]) -> [__m256i; 16] {
         let mut w = [_mm256_setzero_si256(); 16];
         for half in 0..2 {
-            let r: [__m256i; 8] = std::array::from_fn(|l| _mm256_loadu_si256(ptrs[l].add(32 * half) as *const __m256i));
+            let r: [__m256i; 8] = std::array::from_fn(|l| load32(blocks[l][32 * half..32 * half + 32].try_into().unwrap()));
             let t0 = _mm256_unpacklo_epi32(r[0], r[1]);
             let t1 = _mm256_unpackhi_epi32(r[0], r[1]);
             let t2 = _mm256_unpacklo_epi32(r[2], r[3]);
@@ -101,8 +113,9 @@ mod avx2 {
 
     /// One MD5 compression of eight blocks. The 64 steps are written out so that every shift
     /// count and message index is a constant.
-    #[inline(always)]
-    unsafe fn compress(st: &mut [__m256i; 4], w: &[__m256i; 16]) {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn compress(st: &mut [__m256i; 4], w: &[__m256i; 16]) {
         let ones = _mm256_set1_epi32(-1);
         let [mut a, mut b, mut c, mut d] = *st;
         macro_rules! f {
@@ -202,21 +215,26 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub unsafe fn md5_many(bufs: &[&[u8]]) -> Vec<[u8; 16]> {
-        static ZERO: [u8; 64] = [0; 64];
+    pub fn md5_many(bufs: &[&[u8]]) -> Vec<[u8; 16]> {
         let tails: Vec<Tail> = bufs.iter().map(|m| tail_of(m)).collect();
+        many(bufs, &tails)
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn many<'t>(bufs: &[&'t [u8]], tails: &'t [Tail]) -> Vec<[u8; 16]> {
+        static ZERO: [u8; 64] = [0; 64];
         // longest first, so the lanes run out of work at about the same time
         let mut order: Vec<usize> = (0..bufs.len()).collect();
         order.sort_unstable_by_key(|&i| std::cmp::Reverse(bufs[i].len()));
         let mut queue = order.into_iter();
         let mut out = vec![[0u8; 16]; bufs.len()];
-        let idle = Lane { ptr: ZERO.as_ptr(), blocks: usize::MAX, msg: usize::MAX, tail_pending: false };
+        let idle = Lane { data: &ZERO, off: 0, blocks: usize::MAX, msg: usize::MAX, tail_pending: false };
         let mut lanes = [idle; LANES];
         // the state of lane `l` is element `l` of each of the four words
         let mut state = [[0u32; LANES]; 4];
         let mut active = 0usize;
         // start a lane on the next message of the queue, or leave it idle
-        let mut refill = |lane: &mut Lane, state: &mut [[u32; LANES]; 4], l: usize| -> bool {
+        let mut refill = |lane: &mut Lane<'t>, state: &mut [[u32; LANES]; 4], l: usize| -> bool {
             let Some(i) = queue.next() else {
                 *lane = idle;
                 return false;
@@ -226,9 +244,9 @@ mod avx2 {
             }
             let full = bufs[i].len() / 64;
             *lane = if full > 0 {
-                Lane { ptr: bufs[i].as_ptr(), blocks: full, msg: i, tail_pending: true }
+                Lane { data: bufs[i], off: 0, blocks: full, msg: i, tail_pending: true }
             } else {
-                Lane { ptr: tails[i].bytes.as_ptr(), blocks: tails[i].blocks, msg: i, tail_pending: false }
+                Lane { data: &tails[i].bytes, off: 0, blocks: tails[i].blocks, msg: i, tail_pending: false }
             };
             true
         };
@@ -238,32 +256,39 @@ mod avx2 {
         while active > 0 {
             // every lane has at least `run` blocks in a row: hash them without looking at the lanes
             let run = lanes.iter().map(|x| x.blocks).min().unwrap();
-            let mut st: [__m256i; 4] = std::array::from_fn(|k| _mm256_loadu_si256(state[k].as_ptr() as *const __m256i));
-            let mut ptrs: [*const u8; LANES] = std::array::from_fn(|l| lanes[l].ptr);
+            let mut st: [__m256i; 4] = std::array::from_fn(|k| {
+                let s = state[k].map(|v| v as i32);
+                _mm256_setr_epi32(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7])
+            });
+            let mut offs: [usize; LANES] = std::array::from_fn(|l| lanes[l].off);
             let stride: [usize; LANES] = std::array::from_fn(|l| if lanes[l].msg == usize::MAX { 0 } else { 64 });
             for _ in 0..run {
-                let w = load_words(&ptrs);
+                let w = load_words(std::array::from_fn(|l| lanes[l].data[offs[l]..offs[l] + 64].try_into().unwrap()));
                 compress(&mut st, &w);
                 for l in 0..LANES {
-                    ptrs[l] = ptrs[l].add(stride[l]);
+                    offs[l] += stride[l];
                 }
             }
             for k in 0..4 {
-                _mm256_storeu_si256(state[k].as_mut_ptr() as *mut __m256i, st[k]);
+                let v = st[k];
+                state[k] = [
+                    _mm256_extract_epi32::<0>(v) as u32, _mm256_extract_epi32::<1>(v) as u32, _mm256_extract_epi32::<2>(v) as u32, _mm256_extract_epi32::<3>(v) as u32,
+                    _mm256_extract_epi32::<4>(v) as u32, _mm256_extract_epi32::<5>(v) as u32, _mm256_extract_epi32::<6>(v) as u32, _mm256_extract_epi32::<7>(v) as u32,
+                ];
             }
             for l in 0..LANES {
                 let lane = &mut lanes[l];
                 if lane.msg == usize::MAX {
                     continue;
                 }
-                lane.ptr = ptrs[l];
+                lane.off = offs[l];
                 lane.blocks -= run;
                 if lane.blocks > 0 {
                     continue;
                 }
                 if lane.tail_pending {
                     let t = &tails[lane.msg];
-                    *lane = Lane { ptr: t.bytes.as_ptr(), blocks: t.blocks, msg: lane.msg, tail_pending: false };
+                    *lane = Lane { data: &t.bytes, off: 0, blocks: t.blocks, msg: lane.msg, tail_pending: false };
                     continue;
                 }
                 for k in 0..4 {

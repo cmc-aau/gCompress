@@ -12,6 +12,7 @@
 //! arranged for speed; `decode_run_matches_code` holds the two together.
 
 use super::coder::{BitIo, Decoder, Logistic};
+use crate::hint::prefetch;
 use super::matcher::RepCache;
 use std::hint::select_unpredictable as sel;
 
@@ -106,14 +107,8 @@ impl LitModel {
     fn prefetch(&self, hist: u64) {
         let lo = (hist & self.lo_mask) as usize;
         let hi = self.hi_bucket(hist & self.hi_mask);
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-            _mm_prefetch(self.lo.as_ptr().add(lo) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(self.hi.as_ptr().add(hi) as *const i8, _MM_HINT_T0);
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = (lo, hi);
+        prefetch(&self.lo, lo);
+        prefetch(&self.hi, hi);
     }
 
     /// Whether the diagonal predictor is active: it switches itself off after missing 12 of
@@ -218,53 +213,46 @@ impl LitModel {
     }
 }
 
-/// [`upd`] through a pointer and without a branch: the bit is close to random in novel sequence.
+/// [`upd`] without a branch: the bit is close to random in novel sequence.
+/// (65535 - v) >> rate == (65535 >> rate) - (v >> rate), so both cases of `upd` are
+/// v - (v >> rate), plus 65535 >> rate for a 1.
 #[inline(always)]
-unsafe fn upd_at(p: *mut u16, bit: bool, rate: u32) {
-    // (65535 - v) >> rate == (65535 >> rate) - (v >> rate), so both cases of `upd` are
-    // v - (v >> rate), plus 65535 >> rate for a 1. The value is read here rather than kept
-    // from the mix, which would hold a register (or a stack slot) across the decode.
-    let v = std::ptr::read_volatile(p);
+fn upd_at(p: &mut u16, bit: bool, rate: u32) {
+    let v = *p;
     *p = v - (v >> rate) + (bit as u16) * (65535 >> rate);
 }
 
-/// Pointers to the model's tables, for the decode loop.
+/// The model's lookup tables, as fixed-size arrays so that indexing by 12 bits needs no
+/// bounds check.
 #[derive(Clone, Copy)]
-struct Tabs {
-    o4: *mut u16,
-    w: *mut [i32; N_IN],
-    dp: *mut u16,
-    stretch: *const i16,
-    squash: *const u16,
+struct Tabs<'a> {
+    stretch: &'a [i16; 4096],
+    squash: &'a [u16; 4096],
 }
 
-impl Tabs {
+impl Tabs<'_> {
     #[inline(always)]
-    unsafe fn st(&self, p: u16) -> i32 {
-        *self.stretch.add((p >> 4) as usize) as i32
+    fn st(&self, p: u16) -> i32 {
+        self.stretch[(p >> 4) as usize] as i32
     }
     /// The mixed probability (12 bits) of inputs `st` under weight set `w`: the arithmetic of
     /// [`LitModel::code_bit`]. Without a prediction the fifth input is 0 and is left out.
     #[inline(always)]
-    unsafe fn mix<const HAS: bool>(&self, w: *const [i32; N_IN], st: &[i32; N_IN]) -> u32 {
-        let w = &*w;
+    fn mix<const HAS: bool>(&self, w: &[i32; N_IN], st: &[i32; N_IN]) -> u32 {
         let mut dot = w[0] as i64 * st[0] as i64 + w[1] as i64 * st[1] as i64 + w[2] as i64 * st[2] as i64 + ((w[3] as i64) << 8);
         if HAS {
             dot += w[4] as i64 * st[4] as i64;
         }
         // the table holds 1..=4095, so the result needs no clamp
-        *self.squash.add((((dot >> 16) as i32).clamp(-2047, 2047) + 2048) as usize) as u32
+        self.squash[(((dot >> 16) as i32).clamp(-2047, 2047) + 2048) as usize] as u32
     }
 }
 
 #[inline(always)]
-unsafe fn learn<const HAS: bool>(w: *mut [i32; N_IN], st: &[i32; N_IN], bit: u32, p: u32) {
+fn learn<const HAS: bool>(w: &mut [i32; N_IN], st: &[i32; N_IN], bit: u32, p: u32) {
     let err = ((bit as i32) << 12) - p as i32;
-    let w = w as *mut i32;
-    for (i, &x) in st.iter().enumerate().take(if HAS { N_IN } else { N_IN - 1 }) {
-        // read again rather than keep the values loaded for the mix alive across the decode
-        let q = w.add(i);
-        *q = std::ptr::read_volatile(q).wrapping_add((x * err) >> LR_SHIFT);
+    for i in 0..if HAS { N_IN } else { N_IN - 1 } {
+        w[i] = w[i].wrapping_add((st[i] * err) >> LR_SHIFT);
     }
 }
 
@@ -294,53 +282,51 @@ impl Arith<'_> {
     }
 }
 
-/// Decode one base. `pl`, `ph` and `po` point at the four tree nodes of its three contexts;
-/// `HAS` says whether there is a diagonal prediction `pred`, and `conf` is the weight-set
-/// offset [`LitModel::code`] derives from it.
+/// Decode one base. `pl`, `ph` and `po` are the four tree nodes of its three contexts and
+/// `d` the diagonal predictor's row; `HAS` says whether there is a diagonal prediction
+/// `pred`, and `conf` is the weight-set offset [`LitModel::code`] derives from it.
 ///
 /// Both candidates for the second decision are mixed before the first is decoded: they
 /// read different nodes, weight sets and predictor levels from those the first one updates.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn step<const HAS: bool>(t: Tabs, a: &mut Arith, pl: *mut u16, ph: *mut u16, po: *mut u16, hits: u32, conf: usize, pred: u8) -> u32 {
-    let d = t.dp.add(3 * (hits & 0xFF) as usize);
+fn step<const HAS: bool>(t: Tabs, w: &mut [[i32; N_IN]; N_WSET], d: &mut [u16; 3], a: &mut Arith, pl: &mut [u16; 4], ph: &mut [u16; 4], po: &mut [u16; 4], conf: usize, pred: u8) -> u32 {
     let (e1, e2) = ((pred >> 1) as u32, (pred & 1) as u32);
-    let sd = |lvl: usize, e: u32| -> i32 {
+    let sd = |v: u16, e: u32| -> i32 {
         if !HAS {
             return 0;
         }
         // v if the expected bit is 1, -v if it is 0
-        let v = t.st(*d.add(lvl));
+        let v = t.st(v);
         let m = e as i32 - 1;
         (v ^ m) - m
     };
-    let s0 = [t.st(*pl), t.st(*ph), t.st(*po), 256, sd(0, e1)];
-    let w0 = t.w.add(conf);
-    let p0 = t.mix::<HAS>(w0, &s0);
+    let s0 = [t.st(pl[0]), t.st(ph[0]), t.st(po[0]), 256, sd(d[0], e1)];
+    let p0 = t.mix::<HAS>(&w[conf], &s0);
     // after a first-bit hit the second decision is at level 1, otherwise at level 2
     let lv = if HAS { [1 + (e1 != 0) as usize, 1 + (e1 != 1) as usize] } else { [2, 2] };
-    let ws = [t.w.add(20 + (lv[0] == 2) as usize * 10 + conf), t.w.add(40 + (lv[1] == 2) as usize * 10 + conf)];
-    let ss = [[t.st(*pl.add(1)), t.st(*ph.add(1)), t.st(*po.add(1)), 256, sd(lv[0], e2)], [t.st(*pl.add(2)), t.st(*ph.add(2)), t.st(*po.add(2)), 256, sd(lv[1], e2)]];
-    let ps = [t.mix::<HAS>(ws[0], &ss[0]), t.mix::<HAS>(ws[1], &ss[1])];
+    let wi = [20 + (lv[0] == 2) as usize * 10 + conf, 40 + (lv[1] == 2) as usize * 10 + conf];
+    let ss = [[t.st(pl[1]), t.st(ph[1]), t.st(po[1]), 256, sd(d[lv[0]], e2)], [t.st(pl[2]), t.st(ph[2]), t.st(po[2]), 256, sd(d[lv[1]], e2)]];
+    let ps = [t.mix::<HAS>(&w[wi[0]], &ss[0]), t.mix::<HAS>(&w[wi[1]], &ss[1])];
 
     let b1 = a.bit(p0);
-    learn::<HAS>(w0, &s0, b1, p0);
-    upd_at(pl, b1 != 0, RATE_LO);
-    upd_at(ph, b1 != 0, RATE_HI);
-    upd_at(po, b1 != 0, RATE_O4);
+    learn::<HAS>(&mut w[conf], &s0, b1, p0);
+    upd_at(&mut pl[0], b1 != 0, RATE_LO);
+    upd_at(&mut ph[0], b1 != 0, RATE_HI);
+    upd_at(&mut po[0], b1 != 0, RATE_O4);
     if HAS {
-        upd_at(d, b1 == e1, 5);
+        upd_at(&mut d[0], b1 == e1, 5);
     }
 
-    let k = b1 as usize;
+    let k = (b1 & 1) as usize;
     let p2 = sel(b1 != 0, ps[1], ps[0]);
     let b2 = a.bit(p2);
-    learn::<HAS>(*ws.get_unchecked(k), ss.get_unchecked(k), b2, p2);
-    upd_at(pl.add(1 + k), b2 != 0, RATE_LO);
-    upd_at(ph.add(1 + k), b2 != 0, RATE_HI);
-    upd_at(po.add(1 + k), b2 != 0, RATE_O4);
+    learn::<HAS>(&mut w[wi[k]], &ss[k], b2, p2);
+    upd_at(&mut pl[1 + k], b2 != 0, RATE_LO);
+    upd_at(&mut ph[1 + k], b2 != 0, RATE_HI);
+    upd_at(&mut po[1 + k], b2 != 0, RATE_O4);
     if HAS {
-        upd_at(d.add(*lv.get_unchecked(k)), b2 == e2, 5);
+        upd_at(&mut d[lv[k]], b2 == e2, 5);
     }
     (b1 << 1) | b2
 }
@@ -349,57 +335,45 @@ impl LitModel {
     /// Decode `n` literals into `s[start..start + n]` and return the history after them.
     ///
     /// This is [`LitModel::code`] called once per literal with the diagonal prediction of
-    /// [`super::predict`], written for speed: the same arithmetic on the same state, so the
+    /// `super::predict`, written for speed: the same arithmetic on the same state, so the
     /// probabilities are identical, but with the decoder's state in locals and no branch on
     /// a decoded bit.
     pub fn decode_run(&mut self, c: &mut Decoder, s: &mut [u8], start: usize, n: usize, mut hist: u64, cache: &RepCache) -> u64 {
         assert!(start <= s.len() && n <= s.len() - start);
-        assert!(self.lg.stretch.len() == 4096 && self.lg.squash.len() == 4096);
         let (lo_mask, hi_mask, hi_shift) = (self.lo_mask, self.hi_mask, self.hi_shift);
         let hi_bucket = |ctx: u64| (ctx.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> hi_shift) as usize;
-        let t = Tabs { o4: self.o4.as_mut_ptr() as *mut u16, w: self.w.as_mut_ptr(), dp: self.dp.as_mut_ptr() as *mut u16, stretch: self.lg.stretch.as_ptr(), squash: self.lg.squash.as_ptr() };
-        let lo = self.lo.as_mut_ptr() as *mut u16;
-        let hi = self.hi.as_mut_ptr() as *mut u16;
+        let t = Tabs { stretch: self.lg.stretch.as_slice().try_into().expect("stretch table"), squash: self.lg.squash.as_slice().try_into().expect("squash table") };
+        let o4: &mut [[u16; 4]; 256] = self.o4.as_mut_slice().try_into().expect("order-4 table");
+        let (lo, hi, w, dp) = (&mut self.lo[..], &mut self.hi[..], &mut self.w, &mut self.dp);
         let mut a = Arith { x1: c.x1, x2: c.x2, x: c.x, data: c.data, pos: c.pos };
         let mut hits = self.hits;
         // set bits among the last 8 and the last 16 outcomes, kept up to date below
         let (mut c8, mut c16) = ((hits & 0xFF).count_ones(), (hits & 0xFFFF).count_ones());
-        // SAFETY: `lo` has `lo_mask + 1` buckets and `hi` has `2^(64 - hi_shift)` (see `new`),
-        // each of 16 `u16`, so the bucket pointers are in range; `stretch` and `squash` have
-        // 4,096 entries and are indexed by 12 bits; `o4` has 256 rows of 4, indexed by 8 bits;
-        // `dp` has 256 rows of 3, indexed by 8 bits and a level below 3; weight sets are
-        // indexed by at most 40 + 10 + 9 < N_WSET; `pos < start + n <= s.len()`.
-        unsafe {
-            let mut l = lo.add(16 * ((hist >> 2) & lo_mask) as usize);
-            let mut h = hi.add(16 * hi_bucket((hist >> 2) & hi_mask));
-            for pos in start..start + n {
-                // the buckets of the next base are known before this one is decoded
-                let nl = lo.add(16 * (hist & lo_mask) as usize);
-                let nh = hi.add(16 * hi_bucket(hist & hi_mask));
-                #[cfg(target_arch = "x86_64")]
-                {
-                    use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-                    _mm_prefetch(nl as *const i8, _MM_HINT_T0);
-                    _mm_prefetch(nh as *const i8, _MM_HINT_T0);
-                }
-                let sub = 4 * (hist & 3) as usize;
-                let (pl, ph, po) = (l.add(sub), h.add(sub), t.o4.add(4 * (hist & 0xFF) as usize));
-                let pred = if c16 > 4 { super::predict(s, cache, pos) } else { 4 };
-                let out = if pred < 4 {
-                    let out = step::<true>(t, &mut a, pl, ph, po, hits, 1 + c8 as usize, pred);
-                    let hit = (out == pred as u32) as u32;
-                    c8 = c8 + hit - ((hits >> 7) & 1);
-                    c16 = c16 + hit - ((hits >> 15) & 1);
-                    hits = (hits << 1) | hit;
-                    out
-                } else {
-                    step::<false>(t, &mut a, pl, ph, po, hits, 0, 4)
-                };
-                *s.get_unchecked_mut(pos) = out as u8;
-                hist = (hist << 2) | out as u64;
-                l = nl;
-                h = nh;
-            }
+        let mut l = ((hist >> 2) & lo_mask) as usize;
+        let mut h = hi_bucket((hist >> 2) & hi_mask);
+        for pos in start..start + n {
+            // the buckets of the next base are known before this one is decoded
+            let (nl, nh) = ((hist & lo_mask) as usize, hi_bucket(hist & hi_mask));
+            prefetch(lo, nl);
+            prefetch(hi, nh);
+            let sub = (hist & 3) as usize;
+            let (pl, ph, po) = (&mut lo[l].0[sub], &mut hi[h].0[sub], &mut o4[(hist & 0xFF) as usize]);
+            let d = &mut dp[(hits & 0xFF) as usize];
+            let pred = if c16 > 4 { super::predict(s, cache, pos) } else { 4 };
+            let out = if pred < 4 {
+                let out = step::<true>(t, w, d, &mut a, pl, ph, po, 1 + c8 as usize, pred);
+                let hit = (out == pred as u32) as u32;
+                c8 = c8 + hit - ((hits >> 7) & 1);
+                c16 = c16 + hit - ((hits >> 15) & 1);
+                hits = (hits << 1) | hit;
+                out
+            } else {
+                step::<false>(t, w, d, &mut a, pl, ph, po, 0, 4)
+            };
+            s[pos] = out as u8;
+            hist = (hist << 2) | out as u64;
+            l = nl;
+            h = nh;
         }
         self.hits = hits;
         (c.x1, c.x2, c.x, c.pos) = (a.x1, a.x2, a.x, a.pos);
@@ -430,7 +404,7 @@ mod tests {
                 for bit in [0u32, 1] {
                     let (mut a, mut b) = (v, v);
                     upd(&mut a, bit, rate);
-                    unsafe { upd_at(&mut b, bit != 0, rate) };
+                    upd_at(&mut b, bit != 0, rate);
                     assert_eq!(a, b, "v={v} bit={bit} rate={rate}");
                 }
             }
