@@ -667,6 +667,15 @@ Tar framing costs nothing measurable. Pipe times on this shared host spread over
 command, which is more than any difference between the rows; the two-run "after" figure first recorded in §14.2
 (14.9–16.4 s) understated that spread, and the row there now says so.
 
+**A larger pipe buffer does not help** (measured 2026-12-19). Linux gives a pipe 64 KiB; a process may raise it to
+1 MiB. Writing 25.9 GB from memory into a pipe took 11.6–14.0 s with 1 MiB and 12.0–12.9 s with 64 KiB, with
+`cat`, `wc -c` or `dd bs=1M` reading (two runs each). A build of gCompress that raised its stdout pipe to 1 MiB
+streamed Campylobacterales into `cat` in 18.5–25.9 s against 15.7–23.9 s without (four runs each, alternating,
+host load 20–27), so the change was not kept. An earlier comparison that seemed to show 17 s against 12 s had
+used `dd if=/dev/zero` as the writer for one and an in-memory buffer for the other: the writer differed, not
+the pipe. A pipe takes about 12 s for this data whatever its size, against 7–8 s for gCompress into
+`/dev/null`; the rest of the gap is the host load these runs shared.
+
 ### 15.4 Three small fixes (B8, B9, B11)
 
 | Problem | Now |
