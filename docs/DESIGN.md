@@ -1397,3 +1397,159 @@ the old and new builds are byte-identical (everything before the catalogue in th
 twice), the FASTA extracted from pack 50 on one thread is identical, the full R232 listing with MD5s is identical,
 both Campylobacterales archives verify, R232 passes `verify --quick`, and *E. coli* K-12 extracted from R232 with
 `--verify` matches its MD5.
+
+## 20. Compression ideas measured for size and query cost (2026-12-19)
+
+REVIEW §3 listed ideas for smaller archives, most of them unmeasured, against the literal model of the review.
+Since then the literal model has become the single table of §19.4, so each idea was measured again against the
+codec of `main` (2984869), for what it saves and for what it costs queries. Raw numbers are in
+`bench/review/compression_reprofile.log`; the experimental code is `bench/review/compression_reprofile_experiments.patch`
+(applies to 2984869; features `probe`, `lit2`, `lit2_norate`, `lit2_noapm`, `lit2_noagree`).
+
+Test sets:
+
+- **Sparse**: the 738 genomes of R232's pooled packs 1328–1339, consecutive packs with 1.3–1.8 genomes per species
+  (2.46 Gbp). Pooled packs with fewer than two genomes per species hold 78 GB of R232's 133 GB.
+- **Campylobacterales**: 14,392 genomes, 49 pooled and 18 species packs, as in §19.4.
+- **15 R232 pooled packs**, each encoded on its own by the hidden `codec-bench` command: the 12 of §19.4 and three
+  of the sparse set.
+
+The host was shared throughout. An R232 rebuild ran at 48 threads and the load average reached 93 on 96 threads,
+so timings compare CPU time, with the variants run alternately. R232 estimates apply a test set's percentage to
+R232's pooled packs (121 GB, measured with the previous model).
+
+### 20.1 Header stream
+
+Every tenth pack of R232 (895 packs, 12.2 million headers, 1.59 GB of header text) was taken from `list --contigs`
+and recompressed per pack (`bench/review/compression_reprofile_headers.py`):
+
+| Header stream | Bytes | Change |
+|---|---|---|
+| As stored (zstd 19) | 74.7 MB | |
+| Accession as shared prefix and rest, descriptions apart (zstd 19) | 58.7 MB | −21.4% |
+| Each header as tokens against the previous one: same, numeric delta or literal (zstd 19) | 53.9 MB | −27.8% |
+| As stored, xz −9e | 59.1 MB | −20.8% |
+| Tokens, xz −9e | 48.9 MB | −34.5% |
+
+Tokens with zstd would save about 0.21 GB on R232 (0.16%). xz would save 0.05 GB more, but it decompresses about
+10x more slowly (0.75–0.78 s against 0.08 s for 168 MB of headers). Every query reads the header stream of each
+pack it touches, so xz would add about 8 ms per pooled pack and make `list --contigs` 10x more costly in CPU time.
+Turning tokens back into headers is a single pass that was not timed; at about 1.8 MB of headers per pooled pack, it
+should cost a few milliseconds per pack. Either form changes the pack format.
+
+### 20.2 Larger pooled packs
+
+| `--min-pack-bases` | 200 Mbp (default) | 400 Mbp | 1 Gbp |
+|---|---|---|---|
+| Sparse: archive | 305.6 MB (12 packs) | −0.56% (7) | −1.00% (3) |
+| Campylobacterales: archive | 725.6 MB (67 packs) | −0.80% (41) | −1.84% (23) |
+| Sparse: one genome of a pooled pack, 30 genomes, mean (median, slowest) | 1.70 s (1.44, 3.13) | 3.11 s (3.06, 7.66) | 5.89 s (4.98, 15.97) |
+| Campylobacterales: the same | 0.71 s (0.67, 1.68) | 1.35 s (1.17, 4.31) | 2.84 s (2.29, 10.22) |
+| Resident memory of one such query (sparse) | 0.15 GB | 0.26 GB | 0.49 GB |
+| Sparse: one genus of pooled packs, 10 genera, mean | 1.70 s | 3.00 s | 5.37 s |
+| Campylobacterales: the same | 0.99 s | 2.49 s | 6.44 s |
+| Whole archive, 16 threads, CPU time (sparse; Campylobacterales) | 39.0 s; 113 s | 38.8 s; 112 s | 37.7 s; 112 s |
+| Campylobacterales whole archive, resident memory | 7.9 GB | 9.4 GB | 12.6 GB |
+| Build, 16 threads, CPU time (sparse; Campylobacterales) | 378 s; 1,575 s | 424 s; 1,932 s | 624 s; 2,142 s |
+| Campylobacterales build, resident memory | 22.0 GB | 32.5 GB | 45.9 GB |
+
+On R232 that would be 0.7–1.0 GB smaller at 400 Mbp and 1.2–2.2 GB smaller at 1 Gbp. Single-genome and genus
+queries on pooled packs take 1.8–2.5x as long at 400 Mbp and 3.5–6.5x as long at 1 Gbp, with memory rising in step.
+Streaming everything costs the same CPU time. Its wall time rose on these small sets only because they have fewer
+packs than threads, which R232 does not. Building costs 12–23% more CPU time at 400 Mbp and 36–65% more at 1 Gbp.
+
+### 20.3 A more sensitive seed index
+
+The match finder indexes every eighth position by a spaced seed of span 20 (weight 14), with eight slots per
+bucket. Changing these is an encoder change only: the stream format stays the same and every decoder reads the
+result. Each of the 15 packs was encoded by `codec-bench` with each setting, one process per pack:
+
+| Setting | Size | Sparse packs | Encode time | Decode time | Encoder memory |
+|---|---|---|---|---|---|
+| Span 20 (weight 14), every 8th position, 8 slots (default) | 264.76 MB | | 1.00x | 1.00x | 2.0 GB |
+| 16 slots | +0.02% | +0.01% | 1.16x | 1.00x | 1.7 GB |
+| Span 17 (weight 12) | −0.40% | −0.41% | 2.02x | 1.00x | 1.7 GB |
+| Every 4th position | −0.47% | −0.60% | 1.31x | 1.01x | 2.3 GB |
+| Span 14 (weight 10) | −0.89% | −0.92% | 5.15x | 1.07x | 1.9 GB |
+| Span 17, every 4th position | −0.91% | −1.01% | 2.68x | 1.07x | 2.3 GB |
+| Span 17, every 4th, minimum match 20 instead of 24 | +1.56% | +0.92% | 2.81x | 1.06x | 2.3 GB |
+| Span 17, every 4th, jump identity 40 instead of 44 | −0.47% | −0.82% | 2.91x | 1.09x | 2.4 GB |
+| Span 17, every 2nd position | −1.30% | −1.42% | 4.07x | 1.09x | 3.3 GB |
+| Span 14, every 4th position | −1.35% | −1.41% | 5.05x | 0.99x | 2.3 GB |
+
+The rows for span 14 alone, minimum match 20, jump identity 40 and every 2nd position ran in a second batch under
+different load, so their time ratios are rougher than the others. The decode column is the sum of 15 single-pack decodes run alongside other
+work. Repeated on its own, one after another (packs 1328, 2579 and 8866), decoding took 8.74 s with the default
+seeds, 8.61 s with span 17 every 4th position and 8.97 s with span 14 every 4th: no measurable change. More
+sensitive seeds find more and shorter alignments for the matches and the literal predictor. Admitting shorter far
+matches costs more than it gains. Extra slots per bucket make no difference.
+
+On R232's pooled packs this is about 0.57 GB for every 4th position, 1.1 GB with span 17 added, and 1.6 GB for the
+two most sensitive settings, at no cost to queries. Species packs were not measured; their matches are long and
+easy to find, so they should gain less. The cost is build time. The last R232 build took 2 h 18 min at 48 threads,
+mostly encoding, so it would take roughly 1.3x, 2.7x or 4–5x as long. `append` would also be slower, by the same
+factors on the packs it writes.
+
+**Not adopted.** Against the whole 133 GB archive these are 0.4%, 0.8% and 1.2%. That is too little for builds
+that take 40 minutes, about 4 hours or 7–9 hours longer. The defaults stay as they are. If build time ever stops
+mattering, every 4th position (0.4% for 1.3x) is the cheapest of the three.
+
+### 20.4 The literal model
+
+**A probe first.** The `probe` feature scores candidate literal models on every literal the decoder decodes, next
+to the model in use. All see the same symbols, contexts and diagonal predictions, and are costed with the coder's
+12-bit probabilities. Change in literal bytes:
+
+| Candidate | Sparse (1.30 billion literals) | Campylobacterales (2.18 billion) |
+|---|---|---|
+| F1: hit flag as the average of a fast and a slow counter | −0.08% | −0.09% |
+| F2: an APM (secondary estimation) after the hit flag, in the context of the last four bases | −0.20% | −0.24% |
+| F3: the hit flag's context also says whether the second diagonal predicts the same base | −0.19% | −0.38% |
+| E1: a second expert: after a miss, a hit flag for the second diagonal's base | +0.01% | −0.16% |
+| T1: frequency rows as the average of two rates | +0.33% | +0.23% |
+| F1 and F2 | −0.24% | −0.30% |
+| All five | −0.11% | −0.62% |
+
+The second expert fails because the decoder has no second homologue to offer. After a miss, the second most recent
+diagonal holds the right base for 27–28% of misses, and any of the other three for 56–59%. Guessing among the three
+remaining bases would score 33% and 70%. Those diagonals are older positions on the same alignment (before an indel)
+or alignments that stopped matching, not other copies. An expert in the sense of XM would need the encoder to find
+a second homologue and send its diagonal, which was not tried. In sparse packs only 47% of literals have a
+prediction at all.
+
+**Then built.** The flag refinements were written into the encoder and decoder (feature `lit2`, with features that
+leave out each part), the test sets built with them, and decoding timed alternately with the current codec (three
+runs each):
+
+| Variant | Sparse archive | Campylobacterales archive | Decode, sparse, one thread, CPU time | Campylobacterales, 16 threads, CPU time |
+|---|---|---|---|---|
+| Current | 305.6 MB | 725.6 MB | 36.4–41.1 s | 132–151 s |
+| F3 alone | −0.16% | | 39.8–41.8 s (+6.5%) | |
+| F2 alone (APM on the current flag) | −0.18% | | 47.5–48.8 s (+26%) | |
+| F1, F2 and F3 | −0.36% | −0.38% | 51.0–56.6 s (+43%) | 190–203 s (+38%) |
+
+F3 is the only one cheap enough to consider: about 0.19 GB on R232 for 6–7% more CPU time on every pooled-pack
+decode. The APM and the two-rate counters would give back a third of what S4 gained in decode speed, for about 0.25
+GB more. For comparison, §19.4 found that the previous mixing model, with a longer predictor history, would make
+pooled packs 0.6–1.2% smaller, about 1 GB, at about 1.5x the decode time of the single table.
+
+### 20.5 Ranking
+
+| Change | R232 saving (estimate) | Cost to queries | Other cost | Format |
+|---|---|---|---|---|
+| More sensitive seeds: every 4th position, span 17 | 0.57 GB (every 4th only), 1.1 GB (both) | none measurable | build 1.3x or 2.7x; encoder memory +15% | unchanged |
+| The same at span 17 every 2nd, or span 14 every 4th | 1.6 GB | none measurable | build 4–5x | unchanged |
+| Header tokens (zstd) | 0.21 GB | a few ms per pack touched (estimate) | | new header coding |
+| F3: second-diagonal agreement in the flag's context | 0.19 GB | +6.5% CPU time on pooled packs | | new literal model |
+| APM and two-rate counters on top of F3 | 0.25 GB more | +43% CPU time on pooled packs in all | | new literal model |
+| Larger pooled packs, 400 Mbp | 0.7–1.0 GB | pooled single-genome and genus queries 1.8–2.5x; memory 1.7x | build +12–23% CPU | option exists |
+| Larger pooled packs, 1 Gbp | 1.2–2.2 GB | the same 3.5–6.5x; memory 3.2x | build +36–65% CPU, 2x memory | option exists |
+| Second expert from the decoder's diagonals | none | | | |
+| Back to the mixing model with a longer history | about 1 GB | pooled decode about 1.5x slower | | new literal model |
+
+None of these is worth much. Each saves at most 1.7% of the 133 GB archive, and each costs build time or query
+time. The more sensitive seed index costs queries nothing and needs no format change, but it buys 0.4–1.2% with
+builds 1.3–5x as long, so it was not adopted (§20.3). The header transform is small, 0.16%, but nearly free. F3
+trades a little decode speed for a little size. Larger pooled packs and the heavier literal models buy size
+directly with query time. The savings were measured one at a time; whether they add up when combined was not
+measured. The current defaults are a reasonable place to stop.

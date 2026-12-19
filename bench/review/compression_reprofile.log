@@ -1,0 +1,94 @@
+REVIEW section 3 reprofiled: size against query cost (DESIGN.md section 20). Codec of main 2984869 (single-table literal model).
+Shared host: AMD EPYC 7402, 96 threads; an R232 rebuild ran at 48 threads throughout (load average up to 93).
+Test sets: sparse = 738 genomes of R232 pooled packs 1328-1339 (consecutive; 1.3-1.8 genomes per species; 2.46 Gbp);
+  campy = Campylobacterales, 14,392 genomes (bench/m5/campylo_all.tsv, order campylo_order_tree.txt);
+  15 R232 pooled packs (3770 3166 2579 2735 8557 3956 1627 8617 8866 7693 7955 2858 1328 1333 1339) for codec-bench.
+
+== 1. Header stream (every tenth R232 pack: 895 packs, 12,187,666 headers, 1.59 GB raw; compression_reprofile_headers.py)
+t1 = accession as shared prefix + rest, descriptions apart; t2 = tokens against the previous header (same/delta/literal)
+  base_zstd    74,656,000 bytes    +0.0%
+  t1_zstd      58,652,200 bytes   -21.4%
+  t2_zstd      53,934,445 bytes   -27.8%
+  base_xz      59,103,816 bytes   -20.8%
+  t1_xz        50,453,828 bytes   -32.4%
+  t2_xz        48,912,072 bytes   -34.5%
+  decompression of 168 MB of header text, three runs: zstd 0.08 s user, xz 0.75-0.78 s user
+
+== 2. Pooled-pack size (build -t 16 --max-memory 0)
+  sparse min_pack_bases=200000000  bytes=305615489 packs=12 build wall=0:57.28 user=377.85s maxrss=6.8GB
+  sparse min_pack_bases=400000000  bytes=303897983 packs=7 build wall=1:30.51 user=423.99s maxrss=6.8GB
+  sparse min_pack_bases=1000000000 bytes=302574971 packs=3 build wall=5:19.28 user=623.60s maxrss=5.7GB
+  campy  min_pack_bases=200000000  bytes=725628940 packs=67 build wall=4:51.51 user=1574.91s maxrss=22.0GB
+  campy  min_pack_bases=400000000  bytes=719837814 packs=41 build wall=5:19.62 user=1932.17s maxrss=32.5GB
+  campy  min_pack_bases=1000000000 bytes=712267300 packs=23 build wall=7:15.66 user=2142.47s maxrss=45.9GB
+  queries, interleaved (30 random genomes of pooled packs: extract --genome -t 4; 10 random genera of pooled packs: --taxon -t 16;
+  whole archive: extract --all --null -t 16, two runs); wall seconds and resident memory:
+  sparse genome | 200M mean 1.70 median 1.44 max 3.13 user 1.6 rss 0.15GB | 400M mean 3.11 median 3.06 max 7.66 user 2.9 rss 0.26GB | 1000M mean 5.89 median 4.98 max 15.97 user 5.4 rss 0.49GB
+  sparse genus  | 200M mean 1.70 median 1.33 max 3.82 user 1.6 rss 0.13GB | 400M mean 3.00 median 3.44 max 5.82 user 2.8 rss 0.24GB | 1000M mean 5.37 median 5.01 max 16.68 user 4.9 rss 0.43GB
+  sparse all    | 200M mean 4.20 median 4.20 max 4.28 user 39.0 rss 2.33GB | 400M mean 7.12 median 7.12 max 7.36 user 38.8 rss 2.59GB | 1000M mean 17.07 median 17.07 max 17.10 user 37.7 rss 2.21GB
+  campy  genome | 200M mean 0.71 median 0.67 max 1.68 user 0.6 rss 0.12GB | 400M mean 1.35 median 1.17 max 4.31 user 1.2 rss 0.21GB | 1000M mean 2.84 median 2.29 max 10.22 user 2.4 rss 0.46GB
+  campy  genus  | 200M mean 0.99 median 0.80 max 2.13 user 0.9 rss 0.11GB | 400M mean 2.49 median 1.86 max 4.77 user 2.3 rss 0.25GB | 1000M mean 6.44 median 5.48 max 12.97 user 5.9 rss 0.60GB
+  campy  all    | 200M mean 13.07 median 13.07 max 13.24 user 113.4 rss 7.87GB | 400M mean 13.70 median 13.70 max 13.98 user 112.0 rss 9.36GB | 1000M mean 19.45 median 19.45 max 19.89 user 112.4 rss 12.55GB
+
+== 3. Seed index (codec-bench on the 15 packs, one process per pack, 16 or 12 at a time; encode and decode seconds summed)
+  base: 264,756,667 bytes, encode 436 s, decode 35.2 s
+  base      k 20 spaced (weight 14), step 8, 8 slots   size  +0.00% (sparse packs  +0.00%)  encode 1.00x  decode 1.00x  max rss 2.0 GB
+  k17       k 17 (weight 12)                           size  -0.40% (sparse packs  -0.41%)  encode 2.02x  decode 1.00x  max rss 1.7 GB
+  s4        step 4                                     size  -0.47% (sparse packs  -0.60%)  encode 1.31x  decode 1.01x  max rss 2.3 GB
+  slots16   16 slots                                   size  +0.02% (sparse packs  +0.01%)  encode 1.16x  decode 1.00x  max rss 1.7 GB
+  k14       k 14 (weight 10)                           size  -0.89% (sparse packs  -0.92%)  encode 5.15x  decode 1.07x  max rss 1.9 GB
+  k17s4     k 17, step 4                               size  -0.91% (sparse packs  -1.01%)  encode 2.68x  decode 1.07x  max rss 2.3 GB
+  k17s4m20  k 17, step 4, min match 20                 size  +1.56% (sparse packs  +0.92%)  encode 2.81x  decode 1.06x  max rss 2.3 GB
+  k17s4j40  k 17, step 4, jump min 40                  size  -0.47% (sparse packs  -0.82%)  encode 2.91x  decode 1.09x  max rss 2.4 GB
+  k17s2     k 17, step 2                               size  -1.30% (sparse packs  -1.42%)  encode 4.07x  decode 1.09x  max rss 3.3 GB
+  k14s4     k 14, step 4                               size  -1.35% (sparse packs  -1.41%)  encode 5.05x  decode 0.99x  max rss 2.3 GB
+  (base, k17, s4, slots16, k17s4, k14s4 ran together; k14, k17s4m20, k17s4j40, k17s2 in a second round under other load)
+
+== 4. Literal model
+probe (decoder scores candidate models on every literal; ideal cost, 12-bit probabilities):
+  sparse [probe] literals 1298153230 predicted 613666757 (47.3%) missed 197644984 (32.2% of predicted) second diagonal present 613662542 (100.0% of predicted)
+  sparse [probe] after a miss: second diagonal right 55098170 (27.9% of misses), any of diagonals 2-4 right 115901181 (58.6%)
+  sparse [probe] current                             260001437 bytes  +0.000%  1.6023 bits/literal
+  sparse [probe] F1 two-rate flag                    259802801 bytes  -0.076%  1.6011 bits/literal
+  sparse [probe] F2 APM on flag                      259492850 bytes  -0.196%  1.5992 bits/literal
+  sparse [probe] F3 flag ctx + 2nd diag              259516179 bytes  -0.187%  1.5993 bits/literal
+  sparse [probe] E1 2nd expert                       260016685 bytes  +0.006%  1.6024 bits/literal
+  sparse [probe] T1 two-rate rows                    260854263 bytes  +0.328%  1.6075 bits/literal
+  sparse [probe] F1+F2                               259370897 bytes  -0.243%  1.5984 bits/literal
+  sparse [probe] F3+E1                               259531427 bytes  -0.181%  1.5994 bits/literal
+  sparse [probe] all                                 259724111 bytes  -0.107%  1.6006 bits/literal
+  campy  [probe] literals 2184203176 predicted 1249015763 (57.2%) missed 417614783 (33.4% of predicted) second diagonal present 1248988499 (100.0% of predicted)
+  campy  [probe] after a miss: second diagonal right 113147052 (27.1% of misses), any of diagonals 2-4 right 232245255 (55.6%)
+  campy  [probe] current                             409934900 bytes  +0.000%  1.5015 bits/literal
+  campy  [probe] F1 two-rate flag                    409574950 bytes  -0.088%  1.5001 bits/literal
+  campy  [probe] F2 APM on flag                      408940629 bytes  -0.243%  1.4978 bits/literal
+  campy  [probe] F3 flag ctx + 2nd diag              408365004 bytes  -0.383%  1.4957 bits/literal
+  campy  [probe] E1 2nd expert                       409270348 bytes  -0.162%  1.4990 bits/literal
+  campy  [probe] T1 two-rate rows                    410877638 bytes  +0.230%  1.5049 bits/literal
+  campy  [probe] F1+F2                               408718099 bytes  -0.297%  1.4970 bits/literal
+  campy  [probe] F3+E1                               407700452 bytes  -0.545%  1.4933 bits/literal
+  campy  [probe] all                                 407410192 bytes  -0.616%  1.4922 bits/literal
+implemented (encoder and decoder; features of the patch): sizes
+  sparse lit2 304512851 vs 305615489
+  sparse f3 305130308 vs 305615489
+  sparse apm 305080591 vs 305615489
+  campy lit2 722901255 vs 725628940
+decode, extract --all --null, wall and user seconds, alternating:
+  sparse -t1 base 43.69 41.11
+  sparse -t1 lit2 53.05 51.01
+  sparse -t1 f3 41.97 39.81
+  sparse -t1 apm 50.36 47.97
+  sparse -t1 base 39.86 37.40
+  sparse -t1 lit2 58.74 56.22
+  sparse -t1 f3 43.26 40.88
+  sparse -t1 apm 51.23 48.79
+  sparse -t1 base 38.63 36.44
+  sparse -t1 lit2 58.96 56.55
+  sparse -t1 f3 44.19 41.79
+  sparse -t1 apm 49.89 47.54
+  campy -t16 base 21.11 150.24
+  campy -t16 lit2 21.65 195.88
+  campy -t16 base 18.37 151.21
+  campy -t16 lit2 20.29 189.60
+  campy -t16 base 14.11 131.86
+  campy -t16 lit2 21.93 202.87

@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-18 16:41, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-18 19:22, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -29,7 +29,7 @@ reviewed.
 | Section | Addressed | Open |
 |---|---|---|
 | 2. Bugs (19) | 19: B1–B19. All four data-loss cases are among them. | none |
-| 3. Compression | none | all of it |
+| 3. Compression | all measured again for size and query cost ([DESIGN.md](DESIGN.md) §20) | none built: each saves at most 1.7% of the archive, at a cost to build or query time (§3.3) |
 | 4. Queries (7) | 6: Q1–Q5, Q7 | Q6 was measured and dropped |
 | 5. Streaming (5) | S3, S4 (with the format change: 1.5–1.6x on pooled packs), S5; S2 in part | a rebuild of R232 with the new literal model (S1 is advice on usage, not a change) |
 | 6. Features (24) | all 24 | none |
@@ -67,7 +67,7 @@ How far the addressed items were taken:
 |---|---|---|
 | Data integrity | No encoder/decoder asymmetry found. About 330,000 fuzz iterations and 26 odd FASTA files round-tripped; the full R232 archive verified (901,341 MD5s). | Full R232 verify repeated with the fixed binary: OK. |
 | Bugs | One real data-loss case with a narrow trigger (`--anchors` with genomes that have no ACGT). Append is not crash-safe. `build` destroys an existing output on failure. Accessions are used as file names unchecked. Several panics on bad input. | All of these are fixed, and so are the six lesser bugs (B8, B9, B11–B13, B18). |
-| Compression | The cheap knobs are nearly exhausted: four ideas tested here gave 0.0–0.2%. The remaining headroom is literal coding in pooled packs (91% of the archive). | Unchanged. |
+| Compression | The cheap knobs are nearly exhausted: four ideas tested here gave 0.0–0.2%. The remaining headroom is literal coding in pooled packs (91% of the archive). | Not built yet. Every idea was measured against the new literal model, for size and for query cost. A more sensitive seed index saves 0.6–1.6 GB on R232 (0.4–1.2% of 133 GB) with no cost to queries, but builds take 1.3–5x as long, so it was not adopted. The others save 0.2–2.2 GB each, and all but the header transform slow queries (§3.3). |
 | Taxon and genome queries | Two small changes cut a 2 GB species pack from 7.9 s to 2.7 s (verify, 16 threads) and a gzip taxon extract from 13.3 s to 8.4 s. Single-genome queries waste a 2 GB allocation and 0.34 s on the catalogue. | Both changes and the allocation fix are in: 7.93 s to 2.61 s, 13.39 s to 6.63 s, and 2.11 GB to 0.23 GB resident. The 0.34 s catalogue load remains (Q5). |
 | Streaming everything | About 80% of CPU time is literal decoding in pooled packs at 38 MB/s per thread. It scales with threads; going faster per thread needs a codec change. | Faster without a format change: full verify took 1,046 s before the review and 758 s after S4 and S5 (30,462 CPU-seconds, 4.3 GB/s at 48 threads). Output into a pipe is faster (S3). |
 | Quality of life | The largest gaps are an `info` summary, framing for `--stdout`, contig-level listing, safe overwrite, and a repair path for append. | All done except contig-level listing. |
@@ -143,7 +143,8 @@ allocation in the readers are the open part, B18.)*
 
 ## 3. Compression
 
-Nothing in this section has been acted on. The archive format and the encoder are as reviewed.
+None of these ideas is built. The literal model has changed since the review (S4), so on 2026-12-19 every idea
+was measured again against it, for the space it saves and for what it costs queries (§3.3; [DESIGN.md](DESIGN.md) §20).
 
 ### 3.1 Where the bytes are (R232, 133.43 GB)
 
@@ -167,24 +168,29 @@ coded as literals, literals take 81% of the bytes at 1.46 bits each, and the ave
 | Reference pack for pooled packs (neighbouring or unrelated pack as an indexed prefix) | AGC, Hecate `-R` | −0.10% to +0.14% | no gain | dropped |
 | Reverse-complement updates of the order-12 context | Hecate | −0.004%, decode 21% slower | no gain | dropped |
 | Larger or higher-order literal tables (up to order 24, 2^24 entries) | Hecate, M3 sweeps | within ±0.05%, decode up to 2x slower | no gain | dropped |
-| Header stream: split accession (delta-coded) from the description | AGC, MBGC | −27% with zstd, −39% with xz, on 145,899 Helicobacter headers | about 0.2–0.3 GB on R232 (0.2%) | open |
-| Larger pooled packs (M5 numbers) | MiniPhy, PhyloPack | −0.7% at 400 Mbp, −1.7% at 1 Gbp on Campylobacterales | real, but pooled single-genome queries slow down in proportion | open; a `build` option today (`--min-pack-bases`), default unchanged |
+| Header stream: split accession (delta-coded) from the description | AGC, MBGC | −27% with zstd, −39% with xz, on 145,899 Helicobacter headers | about 0.2–0.3 GB on R232 (0.2%) | open; measured again in §3.3: 0.21 GB with tokens and zstd |
+| Larger pooled packs (M5 numbers) | MiniPhy, PhyloPack | −0.7% at 400 Mbp, −1.7% at 1 Gbp on Campylobacterales | real, but pooled single-genome queries slow down in proportion | open; a `build` option today (`--min-pack-bases`), default unchanged. Query cost measured in §3.3 |
 
-### 3.3 Untested, in order of expected value
+### 3.3 Measured for size and query cost
 
-All five are open.
+R232 savings are estimates: each test set's percentage applied to R232's pooled packs (121 GB). Test sets: 15
+pooled packs of R232; 12 consecutive R232 pooled packs with fewer than two genomes per species (the "sparse" set:
+that class holds 78 GB of R232); and Campylobacterales ([DESIGN.md](DESIGN.md) §20).
 
-1. **Several alignment experts for literals.** Today one diagonal predicts each literal. In
-   packs with many species per genus (762 Gbp, 61 GB) a second and third homologue often exist.
-   Mixing two or three aligned predictions, as the XM expert model does, targets the 81% of
-   pooled-pack bytes that are literals. Largest target, unmeasured, and it slows decode.
-2. **A second, more sensitive seed index for divergent homologues** (weight 11–12). Average
-   match length of 23 bp says the matcher is working at the edge of what weight-14 seeds find.
-   Unmeasured; costs build memory.
-3. **A final probability-refinement stage and two-rate counters** in the literal model. Typical
-   gains in context-mixing coders are 0.5–2%. Unmeasured.
-4. **Header transform** from the table above: small but nearly free.
-5. **Raise `min_pack_bases` to 400 Mbp** if pooled single-genome latency matters less than 1 GB.
+| Idea | Size | R232 saving | Cost to queries | Other cost | Verdict |
+|---|---|---|---|---|---|
+| **A more sensitive seed index** (was idea 2): index every 4th position instead of every 8th, and a spaced seed of span 17 (weight 12) instead of 20 | −0.47% every 4th; −0.91% with span 17; −1.30% to −1.35% for the two most sensitive settings tried | 0.57 GB; 1.1 GB; 1.6 GB | none measurable: decode time within −2% and +3% | build 1.3x, 2.7x or 4–5x as long; encoder memory +15% (every 4th) | **not adopted**: 0.4–1.2% of the archive is too little for builds 40 minutes to 9 hours longer. Encoder only, so it can still be taken up at any rebuild; every 4th position alone is the cheapest |
+| **Header transform** (was idea 4): each header as tokens against the previous one, zstd | header stream −27.8% | 0.21 GB | a few ms per pack touched (estimate); with xz instead, 0.26 GB but header decoding 10x slower | | **worth doing**, small; changes the pack format |
+| **Probability refinement and two-rate counters** (was idea 3): the second diagonal's agreement in the hit flag's context (F3) | −0.16% | 0.19 GB | pooled-pack decode +6.5% CPU time | | marginal; changes the literal model |
+| The same, plus an APM after the flag and two-rate counters | −0.36% | 0.44 GB | pooled-pack decode +38% to +43% CPU time | | **not worth it**: gives back a third of S4's speed gain |
+| **Several alignment experts** (was idea 1), from the diagonals the decoder already has | none on the sparse packs; −0.16% of literal bytes on Campylobacterales | none | an extra lookup per literal | | **dropped**: after a miss, the other diagonals hold the right base less often than a guess would. Experts in the XM sense need the encoder to find and send a second homologue; not tried |
+| **Larger pooled packs** (was idea 5), 400 Mbp | −0.56% to −0.80% | 0.7–1.0 GB | one genome or one genus of a pooled pack 1.8–2.5x as slow (sparse mean 1.70 s to 3.11 s); memory 1.7x | build +12–23% CPU time | **not by default**: buys size directly with query time. `--min-pack-bases` stays available |
+| Larger pooled packs, 1 Gbp | −1.00% to −1.84% | 1.2–2.2 GB | 3.5–6.5x as slow (sparse mean 5.89 s, slowest 16 s); memory 3.2x | build +36–65% CPU time, 2x memory | not by default |
+| Back to the mixing model, with a longer predictor history ([DESIGN.md](DESIGN.md) §19.4) | pooled packs −0.6% to −1.2% | about 1 GB | pooled-pack decode about 1.5x slower | | not worth it: undoes S4 |
+
+Streaming everything costs the same CPU time with any of these except the literal-model changes. The savings were
+measured one at a time; whether they add up was not measured. None saves more than 1.7% of the 133 GB archive,
+so the current defaults stay.
 
 Third-party tools offer nothing further for sequence modelling. AGC and MBGC use exact-match
 LZ with general-purpose back ends; Hecate has no cross-genome matcher; MiniPhy and PhyloPack
@@ -310,16 +316,17 @@ cost nothing in compression or decode speed.
 | 2. Q1, Q2 with the writer thread from S3, and Q3: small, measured, no format change. | **done** |
 | 3. `info`, `--stdout` framing, nested output directories, B5 and B8–B10. | **done** |
 | 4. Footer checksum and hardened readers (B14–B19). | **done**. The footer still has no checksum of its own; it is validated against the catalogue instead (B14). |
-| 5. Header transform and the catalogue index, together, as one format revision. | **partly**: the catalogue was revised on its own (Q5, container version 2). The header transform is open; it changes packs, not the catalogue. |
-| 6. Research: several alignment experts and a more sensitive seed index, measured on the pooled packs with fewer than two genomes per species. | open |
+| 5. Header transform and the catalogue index, together, as one format revision. | **partly**: the catalogue was revised on its own (Q5, container version 2). The header transform is open; it changes packs, not the catalogue. Measured again: 0.21 GB (§3.3). |
+| 6. Research: several alignment experts and a more sensitive seed index, measured on the pooled packs with fewer than two genomes per species. | **measured**, not built (§3.3). A more sensitive seed index saves 0.6–1.6 GB on R232 at no cost to queries, but makes builds 1.3–5x as long; not adopted. Experts from the decoder's own diagonals give nothing. |
 
 What is left, smallest first:
 
 1. Rebuilding the R232 archive with `--representatives`, for Q7 to take effect there. (Its
    catalogue is now in the new layout: one-genome lookups take 0.12 s; [DESIGN.md](DESIGN.md) §19.7.)
-2. The header transform of step 5.
-3. The compression research in step 6. R232 needs a rebuild for the new literal model of S4 (its archive is
-   container version 2, which this version no longer reads).
+   R232 needs a rebuild for the new literal model of S4 anyway (its archive is container version 2, which this
+   version no longer reads).
+2. The header transform of step 5, and perhaps F3 (§3.3): small format changes, best made together. Optional:
+   0.21 GB and 0.19 GB.
 
 ## 8. Reproducing
 
