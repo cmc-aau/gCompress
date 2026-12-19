@@ -15,10 +15,11 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-18 19:22, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-18 19:28, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
+- **measured**, **dropped** or **not done**: measured, and not built; the cell says why.
 - **open**: nothing has been done.
 
 The findings themselves, and the file and line references in them, describe the code as it was
@@ -127,7 +128,7 @@ Suggested fixes, all of which are now in:
 Fix for the group: checksum the footer, use checked arithmetic and bounded allocation in the
 readers, and validate CLI ranges with clap. *(The ranges are validated. The footer is
 validated without a new checksum, so the format is unchanged. Checked arithmetic and bounded
-allocation in the readers are the open part, B18.)*
+allocation in the readers came with B18, now fixed.)*
 
 ### 2.4 Checked and found sound
 
@@ -168,8 +169,8 @@ coded as literals, literals take 81% of the bytes at 1.46 bits each, and the ave
 | Reference pack for pooled packs (neighbouring or unrelated pack as an indexed prefix) | AGC, Hecate `-R` | −0.10% to +0.14% | no gain | dropped |
 | Reverse-complement updates of the order-12 context | Hecate | −0.004%, decode 21% slower | no gain | dropped |
 | Larger or higher-order literal tables (up to order 24, 2^24 entries) | Hecate, M3 sweeps | within ±0.05%, decode up to 2x slower | no gain | dropped |
-| Header stream: split accession (delta-coded) from the description | AGC, MBGC | −27% with zstd, −39% with xz, on 145,899 Helicobacter headers | about 0.2–0.3 GB on R232 (0.2%) | open; measured again in §3.3: 0.21 GB with tokens and zstd |
-| Larger pooled packs (M5 numbers) | MiniPhy, PhyloPack | −0.7% at 400 Mbp, −1.7% at 1 Gbp on Campylobacterales | real, but pooled single-genome queries slow down in proportion | open; a `build` option today (`--min-pack-bases`), default unchanged. Query cost measured in §3.3 |
+| Header stream: split accession (delta-coded) from the description | AGC, MBGC | −27% with zstd, −39% with xz, on 145,899 Helicobacter headers | about 0.2–0.3 GB on R232 (0.2%) | **measured**, not built: 0.21 GB with tokens and zstd (§3.3) |
+| Larger pooled packs (M5 numbers) | MiniPhy, PhyloPack | −0.7% at 400 Mbp, −1.7% at 1 Gbp on Campylobacterales | real, but pooled single-genome queries slow down in proportion | **measured**, not by default: a `build` option (`--min-pack-bases`), default unchanged; query cost in §3.3 |
 
 ### 3.3 Measured for size and query cost
 
