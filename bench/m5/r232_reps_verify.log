@@ -1,0 +1,26 @@
+[verify] OK: 901341 genomes, 3284.063 GB in 758.85 s (4328 MB/s)
+
+# /usr/bin/time -v
+	Command being timed: "bench/m5/gcompress_reps.bin verify bench/m5/r232_reps.gcz -t 64"
+	User time (seconds): 21533.79
+	System time (seconds): 5129.65
+	Percent of CPU this job got: 3506%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 12:40.29
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 57299496
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 89
+	Minor (reclaiming a frame) page faults: 868214528
+	Voluntary context switches: 3191356
+	Involuntary context switches: 47066
+	Swaps: 0
+	File system inputs: 259662296
+	File system outputs: 16
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-18 19:28, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-19 05:57, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -32,7 +32,7 @@ reviewed.
 | 2. Bugs (19) | 19: B1–B19. All four data-loss cases are among them. | none |
 | 3. Compression | all measured again for size and query cost ([DESIGN.md](DESIGN.md) §20) | none built: each saves at most 1.7% of the archive, at a cost to build or query time (§3.3) |
 | 4. Queries (7) | 6: Q1–Q5, Q7 | Q6 was measured and dropped |
-| 5. Streaming (5) | S3, S4 (with the format change: 1.5–1.6x on pooled packs), S5; S2 in part | a rebuild of R232 with the new literal model (S1 is advice on usage, not a change) |
+| 5. Streaming (5) | S3, S4 (with the format change: 1.5–1.6x on pooled packs), S5; S2 in part | none: R232 is rebuilt with the new literal model ([DESIGN.md](DESIGN.md) §22). S1 is advice on usage, not a change |
 | 6. Features (24) | all 24 | none |
 
 How far the addressed items were taken:
@@ -232,7 +232,7 @@ After Q1–Q3 (same archive, same host):
 | Q4 | Always stop decoding at the last wanted genome, not only when fewer than half the pack is wanted | A species at the front of a pooled pack stops early. | reading | **done**. A query that wants half or more of the sequence up to its last genome decodes that stretch in one piece and expands it in place. First 60% of pack 592: 2.45 s to 1.49 s and 2.10 GB to 1.32 GB; a species leading a pooled pack: 2.07 s to 1.46 s. [DESIGN.md](DESIGN.md) §18.1. |
 | Q5 | Catalogue index for point lookups: sorted accession table and lazy sections | Removes most of the 0.34 s, which is 40% of the fastest single-genome query. Needs a catalogue format addition. | unmeasured | **done**, differently: the catalogue is stored in sections that are decompressed and parsed in parallel (catalogue version 3, container version 2), and accessions are looked up in one pass with no hash map. On R232 at 16 threads a lookup went from 0.35 s to 0.25 s on the existing archive and 0.12 s with the new layout; `extract --genome` from 0.68 s to 0.58 s and 0.44 s; `info` from 0.46 s to 0.35 s. Old archives are read as before and take the new layout on their next `append` or `compact`. A lazily read catalogue was not needed. [DESIGN.md](DESIGN.md) §19.1. |
 | Q6 | Emit each genome as soon as its symbols are decoded | Lower latency and peak memory for taxon queries; overlaps Q2. | unmeasured | **not done**: measured and found not worth it. Output work after a pack is decoded adds 1–3% to a taxon query (6.08 s decode, 6.16 s with MD5, 6.29 s with gzip for a 740-genome pack), and memory would not fall, because later genomes copy from earlier ones. [DESIGN.md](DESIGN.md) §19.2. |
-| Q7 | Put the species representative first in each pack | The commonest single-genome query stops earliest. Compression effect expected near zero. | unmeasured | **done** as `build --representatives FILE` (also `append`): the representatives go to the front of every pack, one-species and pooled alike. Test archive 0.07% larger, all of it in the pooled packs. Representatives of species with their own packs: 0.13–5.48 s to 0.09–0.13 s each; in pooled packs 8% faster on average; extracting all representatives takes a quarter less CPU time and half the memory. The R232 archive needs a rebuild to benefit. [DESIGN.md](DESIGN.md) §18.2. |
+| Q7 | Put the species representative first in each pack | The commonest single-genome query stops earliest. Compression effect expected near zero. | unmeasured | **done** as `build --representatives FILE` (also `append`): the representatives go to the front of every pack, one-species and pooled alike. Test archive 0.07% larger, all of it in the pooled packs. Representatives of species with their own packs: 0.13–5.48 s to 0.09–0.13 s each; in pooled packs 8% faster on average; extracting all representatives takes a quarter less CPU time and half the memory. The R232 archive is rebuilt with it ([DESIGN.md](DESIGN.md) §22). [DESIGN.md](DESIGN.md) §18.2. |
 
 The last genome of a pooled pack (3 s) is bound by the literal model, which is sequential.
 Only anchor mode or smaller pooled packs change that, and both cost compression.
@@ -320,14 +320,13 @@ cost nothing in compression or decode speed.
 | 5. Header transform and the catalogue index, together, as one format revision. | **partly**: the catalogue was revised on its own (Q5, container version 2). The header transform is open; it changes packs, not the catalogue. Measured again: 0.21 GB (§3.3). |
 | 6. Research: several alignment experts and a more sensitive seed index, measured on the pooled packs with fewer than two genomes per species. | **measured**, not built (§3.3). A more sensitive seed index saves 0.6–1.6 GB on R232 at no cost to queries, but makes builds 1.3–5x as long; not adopted. Experts from the decoder's own diagonals give nothing. |
 
-What is left, smallest first:
+What is left:
 
-1. Rebuilding the R232 archive with `--representatives`, for Q7 to take effect there. (Its
-   catalogue is now in the new layout: one-genome lookups take 0.12 s; [DESIGN.md](DESIGN.md) §19.7.)
-   R232 needs a rebuild for the new literal model of S4 anyway (its archive is container version 2, which this
-   version no longer reads).
-2. The header transform of step 5, and perhaps F3 (§3.3): small format changes, best made together. Optional:
+1. The header transform of step 5, and perhaps F3 (§3.3): small format changes, best made together. Optional:
    0.21 GB and 0.19 GB.
+
+The R232 archive is rebuilt with `--representatives` and the new literal model of S4: 132.95 GB, built in
+3 h 20 min at 64 threads with 248 GB peak memory, and verified ([DESIGN.md](DESIGN.md) §22).
 
 ## 8. Reproducing
 

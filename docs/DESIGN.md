@@ -1583,3 +1583,42 @@ The archives are the same: every stream has the same size to the byte, and the g
 The files differ in byte order from 42 MB on, as two builds with the same compiler do (packs are written as they
 finish), and in one byte of the catalogue, which holds the build time. Encoding takes 3% less CPU time with the
 new compiler; decoding is as fast as before, within the spread of repeated runs.
+
+## 22. R232 rebuilt with representatives first (2026-12-19)
+
+The R232 archive was rebuilt with the codec of commit 64411ed (the single-table literal model of §19.4,
+container version 3) and `--representatives` (§18.2), in the same genome order as the M5 build, so that one-genome
+queries for species representatives get the benefit of Q7. The archive built in M5 (`r232.gcz`, container version
+2) can no longer be read by this version. Script `bench/m5/run_r232_reps.sh`; logs `bench/m5/r232_reps_build.log`
+and `bench/m5/r232_reps_verify.log`, each ending with the output of `/usr/bin/time -v`.
+
+    gcompress build -g gtdb_r232_genomes_sized.tsv --order r232_order.txt \
+        --representatives gtdb_r232_reps.txt -o r232_reps.gcz -t 64
+
+| | M5 build (`r232.gcz`), 48 threads | This build (`r232_reps.gcz`), 64 threads |
+|---|---|---|
+| Archive | 133,428,376,064 bytes (24.6x) | 132,946,716,940 bytes (24.7x), −0.36% |
+| Sequence stream | 132.38 GB | 131.90 GB |
+| Header stream | 0.765 GB | 0.766 GB |
+| Wall time | 2 h 18 min 31 s | 3 h 19 min 52 s |
+| Before the first pack: input check and plan | under a minute | about 39 min |
+| Encoding | about 2 h 18 min (397 MB/s of FASTA) | about 2 h 41 min (340 MB/s) |
+| CPU time (user and system) | 91.8 h | 89.2 h |
+| Average threads busy | 39.7 | 26.8 |
+| Peak memory (resident) | 106 GB | 248 GB |
+
+The verify that followed passed: 901,341 genomes, 3,284 GB in 12 min 40 s at 64 threads (4.3 GB/s), 57 GB peak.
+
+The new build used less CPU time but took an hour longer, for three reasons:
+
+- **The input check.** `build` now checks that every input file exists before encoding (REVIEW B7, `check_inputs`).
+  The genomes are on NFS, and each lookup of a path took about 140 ms, with the server answering each directory
+  step in about 25 ms. At 64 threads in parallel that was about 460 files a second, 32–39 minutes for 901,341
+  files, with the CPUs idle. The M5 build predates the check.
+- **The memory budget.** The log reported that the 64 largest packs would need about 452 GB at once, over the
+  budget of 421 GB (80% of the memory available), so at times fewer packs than threads were encoded.
+- **A shared host.** Other work was compiling and testing on the same machine during the build. Encoding ran at
+  340 MB/s against 397 MB/s for the M5 build, for about the same CPU time.
+
+Peak memory rose from 106 GB to 248 GB because 64 packs, not 48, could be in memory at once, and the budget allowed
+it. `--max-memory` caps it, at the cost of build time.
