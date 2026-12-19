@@ -1,0 +1,670 @@
+diff --git a/gcompress/Cargo.toml b/gcompress/Cargo.toml
+index 029cceb..3fcd339 100644
+--- a/gcompress/Cargo.toml
++++ b/gcompress/Cargo.toml
+@@ -15,6 +15,13 @@ path = "src/lib.rs"
+ name = "gcompress"
+ path = "src/main.rs"
+ 
++[features]
++probe = []
++lit2 = []
++lit2_norate = []
++lit2_noapm = []
++lit2_noagree = []
++
+ [dependencies]
+ anyhow = "1"
+ clap = { version = "4", features = ["derive"] }
+diff --git a/gcompress/src/gseq/lit.rs b/gcompress/src/gseq/lit.rs
+index 5192d6f..d3e5da5 100644
+--- a/gcompress/src/gseq/lit.rs
++++ b/gcompress/src/gseq/lit.rs
+@@ -61,6 +61,96 @@ static RECIP: [u32; 4097] = {
+ 
+ type Row = [u16; 4];
+ 
++/// Experiment (feature `lit2`): the hit flag in a context that also says whether the second
++/// diagonal agrees, as the average of a fast and a slow counter, refined by an APM in the
++/// context of the previous four bases.
++#[cfg(feature = "lit2")]
++pub struct Flag2 {
++    fast: Vec<u16>,
++    slow: Vec<u16>,
++    apm: Vec<[u16; 33]>,
++}
++
++#[cfg(feature = "lit2")]
++fn stretch_table() -> &'static [i16; 4096] {
++    static T: std::sync::OnceLock<Box<[i16; 4096]>> = std::sync::OnceLock::new();
++    T.get_or_init(|| {
++        let mut t = Box::new([0i16; 4096]);
++        for (i, v) in t.iter_mut().enumerate() {
++            let p = (i as f64 + 0.5) / 4096.0;
++            *v = (256.0 * (p / (1.0 - p)).ln()).round().clamp(-2047.0, 2047.0) as i16;
++        }
++        t
++    })
++}
++
++#[cfg(feature = "lit2")]
++impl Flag2 {
++    fn new() -> Self {
++        let mut row = [0u16; 33];
++        for (j, v) in row.iter_mut().enumerate() {
++            let x = (j as f64 - 16.0) * 128.0 / 256.0;
++            *v = (65536.0 / (1.0 + (-x).exp())).clamp(64.0, 65472.0) as u16;
++        }
++        Flag2 { fast: vec![1 << 15; 3 * FLAG_CTX], slow: vec![1 << 15; 3 * FLAG_CTX], apm: vec![row; 256] }
++    }
++    /// Probability of a hit (12 bits) and the APM slot (row, index, weight) to update.
++    #[inline(always)]
++    fn p(&self, c3: usize, c4: usize) -> (u32, usize, i32) {
++        #[cfg(not(feature = "lit2_norate"))]
++        let p = (self.fast[c3] as u32 + self.slow[c3] as u32) >> 1;
++        #[cfg(feature = "lit2_norate")]
++        let p = self.fast[c3] as u32;
++        #[cfg(feature = "lit2_noapm")]
++        {
++            let _ = c4;
++            ((p >> 4).clamp(4, 4092), 0, 0)
++        }
++        #[cfg(not(feature = "lit2_noapm"))]
++        {
++            let st = stretch_table()[(p >> 4) as usize] as i32 + 2048;
++            let (j, w) = ((st >> 7) as usize, st & 127);
++            let a = &self.apm[c4];
++            let pa = ((a[j] as i32 * (128 - w) + a[j + 1] as i32 * w) >> 7) as u32;
++            let pf = (p + 3 * pa) >> 2;
++            ((pf >> 4).clamp(4, 4092), j, w)
++        }
++    }
++    #[inline(always)]
++    fn update(&mut self, c3: usize, c4: usize, j: usize, w: i32, hit: bool) {
++        #[cfg(feature = "lit2_norate")]
++        flag_update_rate(&mut self.fast[c3], hit, 5);
++        #[cfg(not(feature = "lit2_norate"))]
++        {
++            flag_update_rate(&mut self.fast[c3], hit, 4);
++            flag_update_rate(&mut self.slow[c3], hit, 7);
++        }
++        if cfg!(feature = "lit2_noapm") {
++            return;
++        }
++        let a = &mut self.apm[c4];
++        let t = if hit { 65535 } else { 0 };
++        let x = a[j] as i32;
++        a[j] = (x + (((t - x) * (128 - w)) >> 13)).clamp(64, 65472) as u16;
++        let x = a[j + 1] as i32;
++        a[j + 1] = (x + (((t - x) * w) >> 13)).clamp(64, 65472) as u16;
++    }
++}
++
++#[cfg(feature = "lit2")]
++#[inline(always)]
++fn flag_update_rate(v: &mut u16, hit: bool, rate: u32) {
++    let x = *v as i32;
++    let x = if hit { x + ((65535 - x) >> rate) } else { x - (x >> rate) };
++    *v = x.clamp(FLAG_MIN, FLAG_MAX) as u16;
++}
++
++#[cfg(feature = "lit2")]
++#[inline(always)]
++fn agree(pred: usize, p2: u8) -> usize {
++    if cfg!(feature = "lit2_noagree") || p2 >= 4 { 0 } else if p2 as usize == pred { 1 } else { 2 }
++}
++
+ pub struct LitModel {
+     /// Probabilities of the four bases (16 bits, summing to 2^16) by the previous six bases.
+     rows: Box<[Row; NCTX]>,
+@@ -68,6 +158,8 @@ pub struct LitModel {
+     flag: Box<[u16; FLAG_CTX]>,
+     /// Recent prediction outcomes (1 = hit), newest in bit 0.
+     pub(super) hits: u32,
++    #[cfg(feature = "lit2")]
++    f2: Flag2,
+ }
+ 
+ impl Default for LitModel {
+@@ -126,7 +218,15 @@ impl LitModel {
+     pub fn new() -> Self {
+         let rows: Box<[Row; NCTX]> = vec![[(ROW_SUM / 4) as u16; 4]; NCTX].into_boxed_slice().try_into().unwrap();
+         let flag: Box<[u16; FLAG_CTX]> = vec![1u16 << 15; FLAG_CTX].into_boxed_slice().try_into().unwrap();
+-        LitModel { rows, flag, hits: 0 }
++        #[cfg(feature = "probe")]
++        super::probe::reset();
++        LitModel {
++            rows,
++            flag,
++            hits: 0,
++            #[cfg(feature = "lit2")]
++            f2: Flag2::new(),
++        }
+     }
+ 
+     /// Whether the diagonal predictor is active: it switches itself off after missing 12 of
+@@ -152,13 +252,19 @@ impl LitModel {
+     /// Code one base given `hist` (previous bases, newest in the low 2 bits) and `pred`, the
+     /// base aligned on the most recent match diagonal (4 = none).
+     #[inline]
+-    pub fn encode(&mut self, c: &mut Encoder, hist: u64, pred: u8, sym: u8) {
++    pub fn encode(&mut self, c: &mut Encoder, hist: u64, pred: u8, #[allow(unused)] p2: u8, sym: u8) {
+         let ctx = (hist & (NCTX as u64 - 1)) as usize;
+         let row = self.rows[ctx];
+         let s = sym as usize;
+         if pred < 4 {
+             let pr = pred as usize;
++            #[cfg(feature = "lit2")]
++            let (c3, c4) = (agree(pr, p2) * FLAG_CTX + flag_ctx(self.hits, &row, pr), ctx & 0xFF);
++            #[cfg(feature = "lit2")]
++            let (p12, j, w) = self.f2.p(c3, c4);
++            #[cfg(not(feature = "lit2"))]
+             let f = &mut self.flag[flag_ctx(self.hits, &row, pr)];
++            #[cfg(not(feature = "lit2"))]
+             let p12 = (*f >> 4) as u32;
+             let hit = s == pr;
+             if hit {
+@@ -172,7 +278,10 @@ impl LitModel {
+                     _ => c.encode(b2, (1 << FREQ_BITS) - b2),
+                 }
+             }
++            #[cfg(not(feature = "lit2"))]
+             flag_update(f, hit);
++            #[cfg(feature = "lit2")]
++            self.f2.update(c3, c4, j, w, hit);
+             self.hits = (self.hits << 1) | hit as u32;
+         } else {
+             let b = bounds4(&row);
+@@ -197,17 +306,29 @@ impl LitModel {
+             let pred = if c16 > 4 { super::predict(out, cache, pos) } else { 4 };
+             let sym = if pred < 4 {
+                 let pr = pred as usize;
++                #[cfg(feature = "lit2")]
++                let (c3, c4) = (agree(pr, if cfg!(feature = "lit2_noagree") { 4 } else { super::predict_j(out, cache, pos, 1) }) * FLAG_CTX + flag_ctx(hits, &row, pr), ctx & 0xFF);
++                #[cfg(feature = "lit2")]
++                let (pq, j, w) = self.f2.p(c3, c4);
++                #[cfg(not(feature = "lit2"))]
+                 let f = &mut self.flag[flag_ctx(hits, &row, pr)];
++                #[cfg(not(feature = "lit2"))]
++                let pq = (*f >> 4) as u32;
++                #[cfg(feature = "probe")]
++                let (p12, fctx) = (pq, flag_ctx(hits, &row, pr));
+                 let (x, r) = d.target();
+-                let bound = r * (*f >> 4) as u32;
++                let bound = r * pq;
+                 let hit = x < bound;
+                 // no branch on the flag for the coder's state
+                 d.take(if hit { 0 } else { bound }, bound, !hit);
++                #[cfg(not(feature = "lit2"))]
+                 flag_update(f, hit);
++                #[cfg(feature = "lit2")]
++                self.f2.update(c3, c4, j, w, hit);
+                 let h = hit as u32;
+                 c16 = c16 + h - ((hits >> 15) & 1);
+                 hits = (hits << 1) | h;
+-                if hit {
++                let sym = if hit {
+                     pr
+                 } else {
+                     let [b1, b2] = bounds3(&row, pr);
+@@ -217,7 +338,26 @@ impl LitModel {
+                     let (lo, hi) = [(0, e1), (e1, e2), (e2, 0)][k];
+                     d.take(lo, hi, k == 2);
+                     k + (k >= pr) as usize
++                };
++                #[cfg(feature = "probe")]
++                {
++                    let actual = if hit {
++                        -(p12 as f64 / 4096.0).log2()
++                    } else {
++                        let [b1, b2] = bounds3(&row, pr);
++                        let k = sym - (sym > pr) as usize;
++                        let w = [b1, b2 - b1, (1 << FREQ_BITS) - b2][k];
++                        -((4096 - p12) as f64 / 4096.0).log2() - (w as f64 / 4096.0).log2()
++                    };
++                    let p2 = super::predict_j(out, cache, pos, 1);
++                    if !hit {
++                        let any = (1..4).any(|j| super::predict_j(out, cache, pos, j) == sym as u8);
++                        super::probe::oracle(p2 == sym as u8, any);
++                    }
++                    let b2 = if p2 < 4 { P_BUCKET[(row[p2 as usize] >> 8) as usize] as usize } else { 0 };
++                    super::probe::observe(&row, ctx, fctx, p12, pred, p2, b2, sym as u8, actual);
+                 }
++                sym
+             } else {
+                 let b = bounds4(&row);
+                 let (x, r) = d.target();
+@@ -225,6 +365,12 @@ impl LitModel {
+                 let k = (x >= e[0]) as usize + (x >= e[1]) as usize + (x >= e[2]) as usize;
+                 let (lo, hi) = [(0, e[0]), (e[0], e[1]), (e[1], e[2]), (e[2], 0)][k];
+                 d.take(lo, hi, k == 3);
++                #[cfg(feature = "probe")]
++                {
++                    let lo = if k == 0 { 0 } else { b[k - 1] };
++                    let hi = if k == 3 { 1 << FREQ_BITS } else { b[k] };
++                    super::probe::observe(&row, ctx, 0, 0, 4, 4, 0, k as u8, -((hi - lo) as f64 / 4096.0).log2());
++                }
+                 k
+             };
+             update(&mut self.rows[ctx], sym);
+@@ -331,7 +477,7 @@ mod tests {
+             for &(k, what) in &runs {
+                 for _ in 0..k {
+                     let pr = if me.wants_pred() { predict(&s, &cache, pos) } else { 4 };
+-                    me.encode(&mut e, he, pr, s[pos]);
++                    me.encode(&mut e, he, pr, if pr < 4 { super::super::predict_j(&s, &cache, pos, 1) } else { 4 }, s[pos]);
+                     he = (he << 2) | s[pos] as u64;
+                     pos += 1;
+                 }
+diff --git a/gcompress/src/gseq/mod.rs b/gcompress/src/gseq/mod.rs
+index e7b47b7..9c99a7a 100644
+--- a/gcompress/src/gseq/mod.rs
++++ b/gcompress/src/gseq/mod.rs
+@@ -20,6 +20,8 @@
+ pub mod coder;
+ pub mod lit;
+ pub mod matcher;
++#[cfg(feature = "probe")]
++pub mod probe;
+ 
+ use crate::varint::{Reader, Writer};
+ use anyhow::{bail, Context, Result};
+@@ -264,6 +266,20 @@ fn predict(s: &[u8], cache: &RepCache, pos: usize) -> u8 {
+     }
+ }
+ 
++/// Base aligned with `pos` on diagonal `j` of the cache (4 if none).
++#[cfg(any(feature = "probe", feature = "lit2", test))]
++#[inline(always)]
++fn predict_j(s: &[u8], cache: &RepCache, pos: usize, j: usize) -> u8 {
++    if cache.n <= j {
++        return 4;
++    }
++    let d = cache.diag[j];
++    match cache.ref_at(j, pos as u64) {
++        Some(r) => if d.rc { 3 - s[r as usize] } else { s[r as usize] },
++        None => 4,
++    }
++}
++
+ /// Context history at `pos`, using only symbols of the current block (from `bs`).
+ #[inline]
+ fn hist_at(s: &[u8], bs: usize, pos: usize) -> u64 {
+@@ -398,7 +414,11 @@ fn encode_symbols(s: &[u8], tokens: &[Token], p: &MatchParams, blocks: &Blocks)
+             for _ in 0..t.lits {
+                 let sym = s[pos];
+                 let pr = if m.lit.wants_pred() { predict(s, &cache, pos) } else { 4 };
+-                m.lit.encode(&mut c, hist, pr, sym);
++                #[cfg(feature = "lit2")]
++                let p2 = if pr < 4 && !cfg!(feature = "lit2_noagree") { predict_j(s, &cache, pos, 1) } else { 4 };
++                #[cfg(not(feature = "lit2"))]
++                let p2 = 4;
++                m.lit.encode(&mut c, hist, pr, p2, sym);
+                 hist = (hist << 2) | sym as u64;
+                 pos += 1;
+             }
+@@ -491,6 +511,8 @@ fn decode_symbols(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize,
+     if stop == be && c.overrun() {
+         bail!("corrupt gseq stream: truncated");
+     }
++    #[cfg(feature = "probe")]
++    probe::flush();
+     Ok(())
+ }
+ 
+diff --git a/gcompress/src/gseq/probe.rs b/gcompress/src/gseq/probe.rs
+new file mode 100644
+index 0000000..4c12e64
+--- /dev/null
++++ b/gcompress/src/gseq/probe.rs
+@@ -0,0 +1,334 @@
++//! Development probe (feature `probe`, not part of the format): scores candidate literal models
++//! on every literal the decoder decodes, next to the ideal cost of the model in use.
++//!
++//! Variants (all see the same decoded symbols, contexts and diagonal predictions):
++//! 0 the model in use;
++//! 1 F1: two-rate hit flag (rates 1/16 and 1/128, averaged) in the same context;
++//! 2 F2: an adaptive probability map (APM/SSE) after the hit flag, context the previous 4 bases;
++//! 3 F3: the hit flag's context also says whether the second diagonal agrees (none/yes/no);
++//! 4 E1: a second expert: after a miss, a hit flag for the second diagonal's base;
++//! 5 T1: two-rate frequency rows (the row in use averaged with a 1/32-rate copy);
++//! 6 F1+F2;
++//! 7 F3+E1;
++//! 8 all of F1, F2, F3, E1 and T1.
++
++use std::cell::RefCell;
++use std::sync::Mutex;
++
++pub const N: usize = 9;
++pub const NAMES: [&str; N] = ["current", "F1 two-rate flag", "F2 APM on flag", "F3 flag ctx + 2nd diag", "E1 2nd expert", "T1 two-rate rows", "F1+F2", "F3+E1", "all"];
++
++const NCTX: usize = 1 << 12;
++const FLAG_CTX: usize = 1 << 16;
++
++type Row = [u16; 4];
++
++struct Totals {
++    bits: [f64; N],
++    lits: u64,
++    pred: u64,
++    miss: u64,
++    pred2: u64,
++    miss_hit2: u64,
++    miss_hit_any: u64,
++}
++
++static TOTAL: Mutex<Totals> = Mutex::new(Totals { bits: [0.0; N], lits: 0, pred: 0, miss: 0, pred2: 0, miss_hit2: 0, miss_hit_any: 0 });
++
++thread_local! {
++    static ORACLE: RefCell<(u64, u64)> = const { RefCell::new((0, 0)) };
++}
++
++/// After a miss of the first diagonal: whether the second, or any other, diagonal had the base.
++pub fn oracle(hit2: bool, hit_any: bool) {
++    ORACLE.with(|o| {
++        let mut o = o.borrow_mut();
++        o.0 += hit2 as u64;
++        o.1 += hit_any as u64;
++    });
++}
++
++struct Apm {
++    t: Vec<[f32; 33]>,
++}
++
++impl Apm {
++    fn new(n: usize) -> Self {
++        let mut row = [0f32; 33];
++        for (j, v) in row.iter_mut().enumerate() {
++            *v = squash(j as f32 * 0.5 - 8.0);
++        }
++        Apm { t: vec![row; n] }
++    }
++    /// Refined probability of a hit, and the slot to update.
++    #[inline]
++    fn p(&self, c: usize, p: f32) -> (f32, usize, f32) {
++        let s = (stretch(p).clamp(-7.999, 7.999) + 8.0) * 2.0;
++        let j = s as usize;
++        let w = s - j as f32;
++        let a = &self.t[c];
++        (a[j] * (1.0 - w) + a[j + 1] * w, j, w)
++    }
++    #[inline]
++    fn update(&mut self, c: usize, j: usize, w: f32, hit: bool) {
++        let b = hit as u32 as f32;
++        let a = &mut self.t[c];
++        a[j] += (b - a[j]) * 0.02 * (1.0 - w);
++        a[j + 1] += (b - a[j + 1]) * 0.02 * w;
++    }
++}
++
++#[inline]
++fn squash(x: f32) -> f32 {
++    1.0 / (1.0 + (-x).exp())
++}
++#[inline]
++fn stretch(p: f32) -> f32 {
++    (p / (1.0 - p)).ln()
++}
++
++/// Cost in bits of an outcome of probability `p`, quantised as the coder would (12 bits).
++#[inline]
++fn bits_p(p: f32) -> f64 {
++    let q = (p * 4096.0).round().clamp(4.0, 4092.0);
++    -(q as f64 / 4096.0).log2()
++}
++#[inline]
++fn bits_w(w: u32) -> f64 {
++    -(w.max(1) as f64 / 4096.0).log2()
++}
++
++struct State {
++    bits: [f64; N],
++    lits: u64,
++    pred: u64,
++    miss: u64,
++    pred2: u64,
++    // F1 (and 6): two-rate flag in the context in use
++    ff: Vec<u16>,
++    fs: Vec<u16>,
++    // F2: APM on the flag in use; 6: APM on F1; 8: APM on the combined flag
++    apm2: Apm,
++    apm6: Apm,
++    apm8: Apm,
++    // F3 (and 7): flag in the context in use x agreement of the second diagonal
++    f3: Vec<u16>,
++    // 8: two-rate flag in the F3 context
++    f8f: Vec<u16>,
++    f8s: Vec<u16>,
++    // E1: the second expert's flag (last 8 of its outcomes x bucket), and its history
++    e1: Vec<u16>,
++    h2: u32,
++    e8: Vec<u16>,
++    // T1: fast copy of the rows
++    rf: Vec<Row>,
++}
++
++impl State {
++    fn new() -> Self {
++        State {
++            bits: [0.0; N],
++            lits: 0,
++            pred: 0,
++            miss: 0,
++            pred2: 0,
++            ff: vec![1 << 15; FLAG_CTX],
++            fs: vec![1 << 15; FLAG_CTX],
++            apm2: Apm::new(256),
++            apm6: Apm::new(256),
++            apm8: Apm::new(256),
++            f3: vec![1 << 15; 3 * FLAG_CTX],
++            f8f: vec![1 << 15; 3 * FLAG_CTX],
++            f8s: vec![1 << 15; 3 * FLAG_CTX],
++            e1: vec![1 << 15; 1 << 12],
++            h2: 0xFF,
++            e8: vec![1 << 15; 1 << 12],
++            rf: vec![[1 << 14; 4]; NCTX],
++        }
++    }
++    fn reset(&mut self) {
++        let keep = (self.bits, self.lits, self.pred, self.miss, self.pred2);
++        *self = State::new();
++        (self.bits, self.lits, self.pred, self.miss, self.pred2) = keep;
++    }
++}
++
++thread_local! {
++    static ST: RefCell<Option<Box<State>>> = const { RefCell::new(None) };
++    static PENDING_RESET: RefCell<bool> = const { RefCell::new(true) };
++}
++
++/// A new literal model was set up (start of a block): reset the variants at the next literal.
++pub fn reset() {
++    PENDING_RESET.with(|r| *r.borrow_mut() = true);
++}
++
++#[inline]
++fn upd(v: &mut u16, hit: bool, rate: u32) {
++    let x = *v as i32;
++    let x = if hit { x + ((65535 - x) >> rate) } else { x - (x >> rate) };
++    *v = x.clamp(64, 65472) as u16;
++}
++
++#[inline]
++fn upd_row(row: &mut Row, sym: usize, rate: u32, min: u32) {
++    let mut others = 0u32;
++    for (k, v) in row.iter_mut().enumerate() {
++        let x = *v as u32;
++        let x = if k == sym { 0 } else { (x - ((x * rate) >> 16)).max(min) };
++        *v = x as u16;
++        others += x;
++    }
++    row[sym] = (65536 - others) as u16;
++}
++
++/// Cost of `sym` among the bases other than those in `excl` (bit set), probabilities `row`.
++#[inline]
++fn cost_among(row: &[u32; 4], sym: usize, excl: u32) -> f64 {
++    let mut tot = 0u32;
++    for (k, &v) in row.iter().enumerate() {
++        if excl >> k & 1 == 0 {
++            tot += v;
++        }
++    }
++    bits_w(((row[sym] as u64 * 4096) / tot.max(1) as u64) as u32)
++}
++
++/// Observe one literal before the model is updated. `row` and `ctx`: the frequency row in use
++/// and its context; `fctx`: the hit flag's context; `p12`: its probability in use (12 bits);
++/// `pred`, `p2`: the first and second diagonal's bases (4 = none); `actual`: bits the model in
++/// use spends on it; `bucket2`: the probability bucket of `p2` in `row`.
++#[allow(clippy::too_many_arguments)]
++#[inline(never)]
++pub fn observe(row: &Row, ctx: usize, fctx: usize, p12: u32, pred: u8, p2: u8, bucket2: usize, sym: u8, actual: f64) {
++    ST.with(|st| {
++        let mut st = st.borrow_mut();
++        let st = st.get_or_insert_with(|| Box::new(State::new()));
++        if PENDING_RESET.with(|r| std::mem::replace(&mut *r.borrow_mut(), false)) {
++            st.reset();
++        }
++        let s = sym as usize;
++        st.lits += 1;
++        let r32 = [row[0] as u32, row[1] as u32, row[2] as u32, row[3] as u32];
++        let rf = st.rf[ctx];
++        let blend = [(r32[0] + rf[0] as u32) / 2, (r32[1] + rf[1] as u32) / 2, (r32[2] + rf[2] as u32) / 2, (r32[3] + rf[3] as u32) / 2];
++        st.bits[0] += actual;
++        if pred >= 4 {
++            for v in 1..N {
++                st.bits[v] += if v == 5 || v == 8 { cost_among(&blend, s, 0) } else { actual };
++            }
++        } else {
++            st.pred += 1;
++            let pr = pred as usize;
++            let hit = s == pr;
++            if !hit {
++                st.miss += 1;
++            }
++            let has2 = p2 < 4;
++            if has2 {
++                st.pred2 += 1;
++            }
++            let agree = if !has2 { 0 } else if p2 == pred { 1 } else { 2 };
++            let p_in = p12 as f32 / 4096.0;
++            let flag_bits = |p: f32| if hit { bits_p(p) } else { bits_p(1.0 - p) };
++            // the miss branch: 3-way from rows, or the second expert first
++            let rest3 = |r: &[u32; 4]| cost_among(r, s, 1 << pr);
++            let use2 = has2 && p2 != pred;
++            let e2c = (st.h2 & 0xFF) as usize * 16 + bucket2;
++            let rest_e = |r: &[u32; 4], f2: u16| -> f64 {
++                if !use2 {
++                    return rest3(r);
++                }
++                let q = (f2 >> 4) as f32 / 4096.0;
++                if s == p2 as usize {
++                    bits_p(q)
++                } else {
++                    bits_p(1.0 - q) + cost_among(r, s, (1 << pr) | (1 << p2))
++                }
++            };
++            let actual_rest = actual - flag_bits(p_in);
++            // F1
++            let p1 = (st.ff[fctx] as f32 + st.fs[fctx] as f32) / 131072.0;
++            // F2
++            let c4 = ctx & 0xFF;
++            let (a2, j2, w2) = st.apm2.p(c4, p_in.clamp(0.001, 0.999));
++            let pf2 = (p_in + 3.0 * a2) / 4.0;
++            // 6
++            let (a6, j6, w6) = st.apm6.p(c4, p1.clamp(0.001, 0.999));
++            let pf6 = (p1 + 3.0 * a6) / 4.0;
++            // F3
++            let c3 = agree * FLAG_CTX + fctx;
++            let p3 = st.f3[c3] as f32 / 65536.0;
++            // 8
++            let p8a = (st.f8f[c3] as f32 + st.f8s[c3] as f32) / 131072.0;
++            let (a8, j8, w8) = st.apm8.p(c4, p8a.clamp(0.001, 0.999));
++            let pf8 = (p8a + 3.0 * a8) / 4.0;
++
++            let miss_rest = if hit { 0.0 } else { actual_rest };
++            st.bits[1] += flag_bits(p1) + miss_rest;
++            st.bits[2] += flag_bits(pf2) + miss_rest;
++            st.bits[3] += flag_bits(p3) + miss_rest;
++            st.bits[4] += flag_bits(p_in) + if hit { 0.0 } else { rest_e(&r32, st.e1[e2c]) };
++            st.bits[5] += flag_bits(p_in) + if hit { 0.0 } else { rest3(&blend) };
++            st.bits[6] += flag_bits(pf6) + miss_rest;
++            st.bits[7] += flag_bits(p3) + if hit { 0.0 } else { rest_e(&r32, st.e1[e2c]) };
++            st.bits[8] += flag_bits(pf8) + if hit { 0.0 } else { rest_e(&blend, st.e8[e2c]) };
++
++            // updates
++            upd(&mut st.ff[fctx], hit, 4);
++            upd(&mut st.fs[fctx], hit, 7);
++            st.apm2.update(c4, j2, w2, hit);
++            st.apm6.update(c4, j6, w6, hit);
++            upd(&mut st.f3[c3], hit, 5);
++            upd(&mut st.f8f[c3], hit, 4);
++            upd(&mut st.f8s[c3], hit, 7);
++            st.apm8.update(c4, j8, w8, hit);
++            if !hit && use2 {
++                let h = s == p2 as usize;
++                upd(&mut st.e1[e2c], h, 5);
++                upd(&mut st.e8[e2c], h, 5);
++                st.h2 = (st.h2 << 1) | h as u32;
++            }
++        }
++        let mut r = st.rf[ctx];
++        upd_row(&mut r, s, 2048, 32);
++        st.rf[ctx] = r;
++    });
++}
++
++/// Add this thread's counts to the totals.
++pub fn flush() {
++    ST.with(|st| {
++        if let Some(st) = st.borrow_mut().as_mut() {
++            let mut t = TOTAL.lock().unwrap();
++            for v in 0..N {
++                t.bits[v] += st.bits[v];
++                st.bits[v] = 0.0;
++            }
++            ORACLE.with(|o| {
++                let mut o = o.borrow_mut();
++                t.miss_hit2 += o.0;
++                t.miss_hit_any += o.1;
++                *o = (0, 0);
++            });
++            t.lits += st.lits;
++            t.pred += st.pred;
++            t.miss += st.miss;
++            t.pred2 += st.pred2;
++            st.lits = 0;
++            st.pred = 0;
++            st.miss = 0;
++            st.pred2 = 0;
++        }
++    });
++}
++
++/// Print the totals (to stderr).
++pub fn report() {
++    let t = TOTAL.lock().unwrap();
++    eprintln!("[probe] literals {} predicted {} ({:.1}%) missed {} ({:.1}% of predicted) second diagonal present {} ({:.1}% of predicted)", t.lits, t.pred, 100.0 * t.pred as f64 / t.lits.max(1) as f64, t.miss, 100.0 * t.miss as f64 / t.pred.max(1) as f64, t.pred2, 100.0 * t.pred2 as f64 / t.pred.max(1) as f64);
++    eprintln!("[probe] after a miss: second diagonal right {} ({:.1}% of misses), any of diagonals 2-4 right {} ({:.1}%)", t.miss_hit2, 100.0 * t.miss_hit2 as f64 / t.miss.max(1) as f64, t.miss_hit_any, 100.0 * t.miss_hit_any as f64 / t.miss.max(1) as f64);
++    for v in 0..N {
++        eprintln!("[probe] {:28} {:>16.0} bytes  {:+.3}%  {:.4} bits/literal", NAMES[v], t.bits[v] / 8.0, 100.0 * (t.bits[v] / t.bits[0] - 1.0), t.bits[v] / t.lits.max(1) as f64);
++    }
++}
+diff --git a/gcompress/src/main.rs b/gcompress/src/main.rs
+index eef4c42..5a5ffb5 100644
+--- a/gcompress/src/main.rs
++++ b/gcompress/src/main.rs
+@@ -486,7 +486,10 @@ fn at_least<const MIN: usize>(s: &str) -> std::result::Result<usize, String> {
+ }
+ 
+ fn main() {
+-    if let Err(e) = run() {
++    let r = run();
++    #[cfg(feature = "probe")]
++    gcompress::gseq::probe::report();
++    if let Err(e) = r {
+         // A closed pipe (e.g. `gcompress extract ... -c | head`) is not an error.
+         let broken_pipe = e
+             .chain()
