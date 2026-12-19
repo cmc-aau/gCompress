@@ -1553,3 +1553,33 @@ builds 1.3–5x as long, so it was not adopted (§20.3). The header transform is
 trades a little decode speed for a little size. Larger pooled packs and the heavier literal models buy size
 directly with query time. The savings were measured one at a time; whether they add up when combined was not
 measured. The current defaults are a reasonable place to stop.
+
+## 21. Rust 1.100 (2026-12-19)
+
+gCompress now builds with Rust 1.100.1, the latest stable release, instead of 1.91.0: `rust-version = "1.100"`
+in `Cargo.toml`, and `gcompress/rust-toolchain.toml` pins 1.100.1, which rustup installs on first use. No source
+change was needed: the code compiles without warnings, clippy (`--all-targets`) reports nothing, and the 64 tests
+pass. The edition stays 2021.
+
+Both compilers built commit 3ce0a26. Each test ran the two binaries alternately, in random order, on the sparse
+set of §20 (738 genomes, 2.46 Gbp, 12 pooled packs), on a host with a load of 7–30 from other work. Raw timings:
+`bench/review/rust_1.100_bench.tsv`.
+
+| Test | Runs each | Rust 1.91.0 | Rust 1.100.1 | Change |
+|---|---|---|---|---|
+| `build -t 16`: CPU time | 3 | 380–385 s | 366–372 s | −3.2% |
+| `build -t 16`: wall time | 3 | 37.5–40.2 s | 36.4–43.9 s | within noise |
+| `build -t 16`: peak memory | 3 | 6.6 GB | 6.6 GB | none |
+| `extract --all --null -t 1`: CPU time | 6 | 34.07–34.38 s | 34.20–34.40 s | +0.2% (median), within the spread |
+| `extract --all --null -t 16`: CPU time | 9 | 34.6–36.0 s | 34.7–36.0 s | +0.6% (median), within the spread |
+| `verify -t 16`: CPU time | 2 | 35.2–35.4 s | 35.4–35.7 s | +0.6% |
+| `extract --genome --null -t 4`, 10 pooled genomes: total wall | 1 | 14.39 s | 14.44 s | +0.3% |
+| `extract --taxon g__… --null -t 16`, 5 genera: total wall | 1 | 9.30 s | 9.34 s | +0.4% |
+| `list --genome`, 10 genomes: total wall | 1 | 0.10 s | 0.10 s | none |
+| Compiling gCompress (`cargo build --release`, 16 jobs) | 1 | 19.1 s | 17.1 s | −10% |
+| Binary | | 5.10 MB | 5.13 MB | +0.6% |
+
+The archives are the same: every stream has the same size to the byte, and the genomes and MD5s listed match.
+The files differ in byte order from 42 MB on, as two builds with the same compiler do (packs are written as they
+finish), and in one byte of the catalogue, which holds the build time. Encoding takes 3% less CPU time with the
+new compiler; decoding is as fast as before, within the spread of repeated runs.

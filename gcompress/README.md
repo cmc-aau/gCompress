@@ -19,7 +19,7 @@ See `../docs/DESIGN.md` §4.4, §11–§13, §19.
 ## Build
 
 ```bash
-cargo build --release      # binary: target/release/gcompress (Rust 1.89 or later)
+cargo build --release      # binary: target/release/gcompress (Rust 1.100 or later; rust-toolchain.toml selects it)
 cargo test --release
 ```
 

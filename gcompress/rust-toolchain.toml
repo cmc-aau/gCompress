@@ -1,0 +1,5 @@
+# The Rust release gCompress is built and measured with (DESIGN.md §21). rustup installs it on first use.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"
