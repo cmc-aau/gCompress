@@ -678,7 +678,7 @@ fn metadata_columns_quick_verify_and_memory_budget() {
     assert_eq!(text(&["list", &archive, "--columns", "species", "--no-header", "--taxon", "g__G9"]), "G9 delta\n".repeat(4));
     assert_eq!(text(&["list", &archive, "--contigs", "--genome", "GCF_000000005.1"]).lines().next(), Some("accession\tcontig\tlength\tdescription"));
     let bad = gcompress(&["list", &archive, "--columns", "accession,size"]);
-    assert!(bad.status.code() == Some(2) && String::from_utf8_lossy(&bad.stderr).contains("known: accession, pack"));
+    assert!(bad.status.code() == Some(1) && String::from_utf8_lossy(&bad.stderr).contains("no column \"size\""), "{}", String::from_utf8_lossy(&bad.stderr));
     assert_eq!(gcompress(&["list", &archive, "--columns", "md5", "--long"]).status.code(), Some(2));
 
     // completions name the commands
@@ -803,4 +803,154 @@ fn subset_compact_and_old_versions() {
     // (but for the note of the step in the catalogue)
     assert!(std::fs::metadata(&twice).unwrap().len().abs_diff(std::fs::metadata(&sub).unwrap().len()) < 64);
     assert_eq!(text(&["list", &twice, "--long"]), text(&["list", &sub, "--long"]));
+}
+
+fn text_of(args: &[&str]) -> String {
+    String::from_utf8(ok(args)).unwrap()
+}
+
+fn fails(args: &[&str], message: &str) {
+    let out = gcompress(args);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains(message), "gcompress {args:?}: expected an error with {message:?}, got: {err}");
+}
+
+#[test]
+fn tables_where_sql_and_their_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    write_genomes(d, 0..12, "genomes.tsv");
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    // a table with GTDB's prefixes, every type, missing values, and a row for a genome not in the archive
+    let mut meta = String::from("accession\tcompleteness\tcontamination\tcountry\trep\tdate\tgenus\n");
+    for i in 0..12 {
+        let country = ["Denmark", "Spain", "none", "Denmark: Aarhus"][i % 4];
+        meta.push_str(&format!("RS_GCF_{i:09}.1\t{}\t{}\t{country}\t{}\t2020-01-{:02}\tX{}\n", 90 + i, i % 3, if i % 4 == 0 { "t" } else { "f" }, i + 1, i % 2));
+    }
+    meta.push_str("GB_GCA_999999999.1\t50\t9\tFrance\tf\t2020-02-01\tX0\n");
+    std::fs::write(d.join("meta.tsv"), &meta).unwrap();
+    let (a, plain) = (p("a.gcz"), p("plain.gcz"));
+    ok(&["build", "-g", &p("genomes.tsv"), "-o", &plain, "-q"]);
+    assert!(line(&text_of(&["info", &plain]), "Created").contains("catalogue v3"), "no tables: still version 3");
+    let build = gcompress(&["build", "-g", &p("genomes.tsv"), "-o", &a, "--table", &format!("metadata={}", p("meta.tsv"))]);
+    assert!(build.status.success() && String::from_utf8_lossy(&build.stderr).contains("1 row for genomes not in the archive was left out"));
+    let info = text_of(&["info", &a]);
+    assert!(line(&info, "Created").contains("catalogue v4"), "{info}");
+    assert!(line(&info, "Table").contains("metadata: 12 rows, 7 columns"), "{info}");
+    assert_eq!(
+        text_of(&["table", "schema", &a, "metadata"]),
+        "column\ttype\tmissing\naccession\ttext\t0\ncompleteness\tinteger\t0\ncontamination\tinteger\t0\ncountry\ttext\t3\nrep\tboolean\t0\ndate\tdate\t0\ngenus\ttext\t0\n"
+    );
+    let genomes_schema = text_of(&["table", "schema", &a, "genomes"]);
+    assert!(
+        genomes_schema.contains("\ncompleteness\tinteger\ttable metadata\n") && genomes_schema.contains("\nmetadata_genus\ttext\ttable metadata\n"),
+        "a name the catalogue has is prefixed: {genomes_schema}"
+    );
+    let summary = text_of(&["table", "schema", &a, "metadata", "--summary"]);
+    assert!(summary.contains("90 to 101") && summary.contains("2020-01-01 to 2020-01-12") && summary.contains("\"Denmark\" (3)"), "{summary}");
+
+    // --where alone, narrowing --taxon, with --all; --sql; --list - from stdin
+    let w = "completeness >= 95 AND country LIKE 'Denmark%'";
+    // genomes come in catalogue order
+    let sorted = |t: String| -> Vec<String> {
+        let mut v: Vec<String> = t.lines().map(String::from).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(sorted(text_of(&["list", &a, "--where", w])), ["GCF_000000007.1", "GCF_000000008.1", "GCF_000000011.1"]);
+    assert_eq!(text_of(&["list", &a, "--where", w, "--all"]), text_of(&["list", &a, "--where", w]));
+    assert_eq!(sorted(text_of(&["list", &a, "--taxon", "s__G9 delta", "--where", w])), ["GCF_000000008.1", "GCF_000000011.1"]);
+    assert_eq!(text_of(&["list", &a, "--where", "country IS NULL", "--columns", "accession,country,rep,date", "--no-header"]).lines().count(), 3);
+    assert_eq!(text_of(&["list", &a, "--genome", "GCF_000000004.1", "--columns", "accession,rep,date,metadata_genus,genus,verbatim", "--no-header"]), "GCF_000000004.1\tt\t2020-01-05\tX0\tG1\tno\n");
+    assert_eq!(sorted(text_of(&["list", &a, "--sql", "SELECT accession FROM metadata ORDER BY completeness DESC LIMIT 2"])), ["GCF_000000010.1", "GCF_000000011.1"]);
+    let mut child =
+        Command::new(env!("CARGO_BIN_EXE_gcompress")).args(["list", &a, "--list", "-", "--where", "rep"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"GCF_000000004.1\nRS_GCF_000000005.1\n").unwrap();
+    assert_eq!(String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap(), "GCF_000000004.1\n");
+    let none = gcompress(&["list", &a, "--where", "completeness > 1000"]);
+    assert!(none.status.success() && none.stdout.is_empty() && String::from_utf8_lossy(&none.stderr).contains("No genomes match"));
+
+    // sql: grouping, window functions, CSV
+    assert_eq!(text_of(&["sql", &a, "SELECT genus, count(*) AS n, sum(rep) FROM genomes GROUP BY genus ORDER BY genus"]), "genus\tn\tsum(rep)\nG1\t8\t2\nG9\t4\t1\n");
+    assert_eq!(
+        text_of(&[
+            "sql",
+            &a,
+            "--no-header",
+            "SELECT accession FROM (SELECT accession, row_number() OVER (PARTITION BY species ORDER BY completeness DESC) AS r FROM genomes) WHERE r = 1 ORDER BY accession"
+        ]),
+        "GCF_000000009.1\nGCF_000000010.1\nGCF_000000011.1\n"
+    );
+    assert_eq!(text_of(&["sql", &a, "--csv", "SELECT 'a,b' AS x, 1.5 AS y, NULL AS z"]), "x,y,z\n\"a,b\",1.5,\n");
+    // only reading is allowed, one statement, and a misspelt column gets a suggestion
+    for (bad, why) in [
+        ("ATTACH 'x.db' AS x", "not authorized"),
+        ("DELETE FROM genomes", "may not be modified"),
+        ("PRAGMA table_info(genomes)", "not authorized"),
+        ("CREATE TABLE t(x)", "not authorized"),
+        ("SELECT load_extension('x')", "not authorized"),
+    ] {
+        fails(&["sql", &a, bad], why);
+    }
+    fails(&["sql", &a, "SELECT 1; SELECT 2"], "");
+    fails(&["list", &a, "--where", "completenes > 1"], "did you mean completeness");
+    assert!(!d.join("x.db").exists());
+
+    // table add: a second table from CSV with another key; replace, merge, drop, export
+    std::fs::write(d.join("extra.csv"), "id,note\nGCF_000000001.1,\"one, two\"\nGCF_000000002.1,\"say \"\"hi\"\"\"\n").unwrap();
+    ok(&["table", "add", &a, "extra", &p("extra.csv"), "--key", "id", "-q"]);
+    fails(&["table", "add", &a, "extra", &p("extra.csv"), "--key", "id"], "--replace or --merge");
+    fails(&["table", "add", &a, "Bad-Name", &p("extra.csv")], "invalid table name");
+    fails(&["table", "add", &a, "genomes", &p("extra.csv")], "is taken");
+    assert_eq!(text_of(&["table", "export", &a, "extra"]), "accession\tnote\nGCF_000000001.1\tone, two\nGCF_000000002.1\tsay \"hi\"\n");
+    std::fs::write(d.join("more.tsv"), "accession\tnote\tscore\nGCF_000000002.1\tchanged\t7\nGCF_000000003.1\tnew\t1\n").unwrap();
+    ok(&["table", "add", &a, "extra", &p("more.tsv"), "--merge", "-q"]);
+    assert_eq!(text_of(&["table", "export", &a, "extra"]), "accession\tnote\tscore\nGCF_000000001.1\tone, two\t\nGCF_000000002.1\tchanged\t7\nGCF_000000003.1\tnew\t1\n");
+    ok(&["table", "add", &a, "extra", &p("more.tsv"), "--replace", "--types", "score=real", "-q"]);
+    assert_eq!(text_of(&["table", "schema", &a, "extra"]), "column\ttype\tmissing\naccession\ttext\t0\nnote\ttext\t0\nscore\treal\t0\n");
+    assert_eq!(text_of(&["list", &a, "--where", "score > 5"]), "GCF_000000002.1\n");
+    assert_eq!(text_of(&["table", "export", &a, "metadata", "--columns", "accession,rep", "--no-header"]).lines().next(), Some("GCF_000000000.1\tt"));
+    let unused = text_of(&["info", &a]);
+    assert!(line(&unused, "catalogues").contains("replaced or dropped tables"), "{unused}");
+
+    // subset keeps the rows of the genomes it keeps; compact keeps every table; both verify
+    let (sub, comp) = (p("sub.gcz"), p("comp.gcz"));
+    ok(&["subset", &a, "--where", "rep", "-o", &sub, "-q"]);
+    assert_eq!(sorted(text_of(&["table", "export", &sub, "metadata", "--columns", "accession", "--no-header"])), ["GCF_000000000.1", "GCF_000000004.1", "GCF_000000008.1"]);
+    assert_eq!(text_of(&["table", "export", &sub, "extra", "--no-header"]), "");
+    ok(&["compact", &a, "-o", &comp, "-q"]);
+    assert!(line(&text_of(&["info", &comp]), "Unused").ends_with("none"));
+    assert_eq!(text_of(&["sql", &comp, "SELECT * FROM genomes"]), text_of(&["sql", &a, "SELECT * FROM genomes"]));
+    for x in [&a, &sub, &comp] {
+        ok(&["verify", x, "-q"]);
+        ok(&["verify", x, "--quick", "-q"]);
+    }
+
+    // appends keep the tables; removed genomes are restored past a dropped table's blob
+    std::fs::write(d.join("rm.txt"), "GCF_000000003.1\nGCF_000000006.1\n").unwrap();
+    ok(&["append", &a, "--remove", &p("rm.txt"), "-q"]);
+    ok(&["table", "drop", &a, "extra", "-q"]);
+    fails(&["table", "drop", &a, "extra"], "no table");
+    assert_eq!(text_of(&["list", &a, "--where", "completeness IS NOT NULL"]).lines().count(), 10);
+    let restored = gcompress(&["append", &a, "-g", &p("genomes.tsv")]);
+    assert!(String::from_utf8_lossy(&restored.stderr).contains("2 restored"), "{}", String::from_utf8_lossy(&restored.stderr));
+    assert_eq!(text_of(&["list", &a, "--where", "completeness IS NOT NULL"]).lines().count(), 12);
+    ok(&["verify", &a, "-q"]);
+    // append --table replaces the table
+    std::fs::write(d.join("meta2.tsv"), "accession\tcompleteness\nGCF_000000001.1\t1\n").unwrap();
+    ok(&["append", &a, "--table", &format!("metadata={}", p("meta2.tsv")), "-q"]);
+    assert_eq!(text_of(&["sql", &a, "--no-header", "SELECT count(*), sum(completeness) FROM metadata"]), "1\t1\n");
+
+    // a damaged table is found by verify and by queries that read it, and does not stop genome extraction
+    let ar = gcompress::archive::Archive::open(std::path::Path::new(&comp)).unwrap();
+    let t = ar.catalog.tables.iter().find(|t| t.name == "metadata").unwrap().clone();
+    drop(ar);
+    let mut bytes = std::fs::read(&comp).unwrap();
+    bytes[(t.offset + t.len / 2) as usize] ^= 0x40;
+    std::fs::write(&comp, &bytes).unwrap();
+    fails(&["verify", &comp, "--quick"], "checksum mismatch in table metadata");
+    // (a query reads only the columns it names, each checked by its own checksum)
+    fails(&["sql", &comp, "SELECT * FROM metadata"], "checksum mismatch");
+    ok(&["extract", &comp, "--all", "--null", "--verify", "-q"]);
+    ok(&["list", &comp, "--columns", "accession,genus"]);
 }

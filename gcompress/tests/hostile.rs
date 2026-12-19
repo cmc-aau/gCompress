@@ -293,7 +293,15 @@ fn mutation_fuzz() {
     let seed: u64 = std::env::var("GCOMPRESS_FUZZ_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0x1234_5678_9abc_def1);
     let mut r = Rng(seed | 1);
     let base = dna(&mut r, 3000);
-    let genomes: Vec<Vec<u8>> = (0..5).map(|i| if i == 3 { b"raw\r\n".to_vec() } else { fasta(&mut r, &base) }).collect();
+    let genomes: Vec<Vec<u8>> = (0..5)
+        .map(|i| {
+            if i == 3 {
+                b"raw\r\n".to_vec()
+            } else {
+                fasta(&mut r, &base)
+            }
+        })
+        .collect();
     let total: usize = genomes.iter().map(|g| g.len()).sum();
     let source = || genomes.iter().map(|g| Ok(g.clone()));
     for anchors in [0usize, 2] {
@@ -382,7 +390,43 @@ fn mutation_fuzz() {
     let big = Catalog {
         meta: vec![("release".into(), "R1".into())],
         taxa: (0..40).map(|i| format!("d__B;p__P{};s__X {i}", i % 3)).collect(),
-        genomes: (0..120).map(|i| GenomeEntry { accession: format!("GCF_{i:09}.1"), taxon: i % 40, pack: i / 100, index: i % 100, raw_size: 1 << 22, seq_len: 4_000_000, n_records: i, md5: [i as u8; 16], raw_mode: i % 9 == 0 }).collect(),
+        genomes: (0..120)
+            .map(|i| GenomeEntry {
+                accession: format!("GCF_{i:09}.1"),
+                taxon: i % 40,
+                pack: i / 100,
+                index: i % 100,
+                raw_size: 1 << 22,
+                seq_len: 4_000_000,
+                n_records: i,
+                md5: [i as u8; 16],
+                raw_mode: i % 9 == 0,
+            })
+            .collect(),
+        // a table directory too (catalogue version 4)
+        tables: (0..2)
+            .map(|k| gcompress::table::TableEntry {
+                name: format!("t{k}"),
+                offset: 16,
+                len: 50,
+                xxh3: 9,
+                rows: 120,
+                columns: vec![
+                    gcompress::table::ColumnInfo {
+                        name: "accession".into(),
+                        ty: gcompress::table::ColType::Text,
+                        nulls: 0,
+                    },
+                    gcompress::table::ColumnInfo {
+                        name: "x".into(),
+                        ty: gcompress::table::ColType::Real,
+                        nulls: 7,
+                    },
+                ],
+                source: "a.tsv".into(),
+                added: "2026".into(),
+            })
+            .collect(),
         ..catalog.clone()
     };
     assert_eq!(Catalog::from_stored(&big.to_stored().unwrap()).unwrap().genomes.len(), 120);
@@ -393,7 +437,16 @@ fn mutation_fuzz() {
         for _ in 0..1 + r.below(3) {
             let k = r.below(s.len());
             match r.below(10) {
-                0 => s[k].1 = [0, 1, s[k].1.wrapping_add(1), s[k].1.saturating_sub(1), u64::MAX, 1 << 40][r.below(6)],
+                0 => {
+                    s[k].1 = [
+                        0,
+                        1,
+                        s[k].1.wrapping_add(1),
+                        s[k].1.saturating_sub(1),
+                        u64::MAX,
+                        1 << 40,
+                    ][r.below(6)]
+                }
                 1 => s[k].0 = r.below(7) as u8,
                 2 => {
                     s.remove(k);

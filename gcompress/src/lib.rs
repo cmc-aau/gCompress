@@ -74,6 +74,9 @@ pub mod order;
 pub mod pack;
 pub mod plan;
 pub mod progress;
+#[cfg(feature = "sql")]
+pub mod sql;
+pub mod table;
 pub mod tar;
 pub mod timestamp;
 pub mod varint;

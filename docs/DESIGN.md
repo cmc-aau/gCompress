@@ -61,7 +61,8 @@ A single file, append-friendly (zip-like footer), made of independent **packs** 
 ├ pack 0 ┐
 ├ pack 1 │  each independently decodable (except an optional dependency on one reference pack)
 ├ …      ┘
-├ catalogue (zstd): genome table, taxonomy table, pack table, string pools
+├ table blobs (optional): per-genome metadata, one zstd frame per column (§23, docs/METADATA.md)
+├ catalogue (zstd): genome table, taxonomy table, pack table, string pools, table directory
 └ footer: catalogue offset/len, xxh3 checksum, version
 ```
 
@@ -1354,6 +1355,15 @@ exceptions, one line each, marked with `#[allow(unsafe_code)]`:
   intrinsics that take no pointer are safe inside a function compiled for AVX2, and the message words are read
   from slices.
 
+A third place came with the metadata tables (§23): **`src/sql.rs`**, which has `#![allow(unsafe_code)]` for the
+whole file. `rusqlite`'s virtual-table interface declares two of its traits `unsafe` (`VTab` and
+`VTabCursor`), because SQLite holds the table and cursor structs behind raw pointers and the
+implementation must keep their layout (`#[repr(C)]`, the SQLite base struct first). The file also declares the
+table `Send`, which `rusqlite` requires of a module's data; the connection is used on one thread. No raw pointer
+is dereferenced in gCompress's own code: values go to SQLite through `rusqlite`'s safe `Context::set_result`.
+Without the virtual table, SQL would need the table loaded into SQLite first, which §3 of `docs/METADATA.md`
+measured at 3.3 s and 1.2 GB per query.
+
 Both could go only at a price. Without prefetching, or with an ordinary read in its place, decoding a pooled
 pack took 16% longer (one thread, five runs: 5.22 s against 6.08 s and 6.05 s), a mixed pack 13% and a pack of
 one species 5%; building 40 genomes of a pooled pack took 13.2 s against 19.8 s (+50%), and of a mixed pack
@@ -1622,3 +1632,30 @@ The new build used less CPU time but took an hour longer, for three reasons:
 
 Peak memory rose from 106 GB to 248 GB because 64 packs, not 48, could be in memory at once, and the budget allowed
 it. `--max-memory` caps it, at the cost of build time.
+
+## 23. Metadata tables and SQL selection (2026-12-20)
+
+Built to the design in `docs/METADATA.md`, which gives the details, the measurements and where the build differs
+from the draft. In short:
+
+- **Tables in the archive.** `build --table NAME=FILE…`, `append --table`, `table add`, `table drop`,
+  `table export`, `table schema [--summary]`. TSV or CSV, plain, gzip or zstd; several files stacked by column
+  name; types inferred (integer, real, boolean, date, text) or set with `--types`. The user names every table;
+  nothing knows GTDB's columns. Each table is a blob between the packs and the catalogue, one zstd-19 frame per
+  column, typed (byte planes for integers, scaled decimals for reals, dictionaries for repetitive text).
+- **Catalogue version 4** adds a last section, the table directory (name, place, checksum, rows, column names,
+  types and missing counts, source). An archive without tables is still written as version 3, so older builds
+  read it.
+- **SQL.** SQLite (`rusqlite` 0.44, bundled; cargo feature `sql`, on by default) reads the catalogue and the
+  tables through virtual tables, decoding only the columns a query names. `genomes` has a row per genome with
+  the catalogue's columns and every table's. `--where EXPR` narrows `--taxon`, `--genome`, `--list` and `--sql`,
+  or filters all genomes; `--sql QUERY` selects the accessions a query returns; `gcompress sql` prints a query's
+  result. The connection is locked down: no `ATTACH`, defensive mode, and an authorizer that allows only reads.
+- **`subset`, `compact`, `verify`, `info`, `list --columns`** know about tables; replaced or dropped tables are
+  unused space that `compact` reclaims, and the removed-genome walk of §17.1 steps over table blobs.
+- **Python.** `Archive.tables`, `Archive.table(name)`, `Archive.sql(query)`, `Archive.accessions(where=…)` and
+  `Archive.genomes(where=…)`.
+
+On R232's metadata (901,341 rows, 113 columns, 1.19 GB of TSV): stored in 138.5 MB (Parquet 121.5 MB), added in
+30.5 s with 4.4 GB peak memory; a `--where` filter takes 0.4–0.65 s for the whole process, of which 0.2 s is
+opening the catalogue; a window function over all genomes 2.5 s. Binary 3.9 → 6.4 MB stripped.

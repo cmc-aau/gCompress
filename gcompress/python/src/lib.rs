@@ -6,16 +6,21 @@
 //! fasta = ar.get("GCF_000005845.2")                       # bytes
 //! for accession, taxonomy, fasta in ar.genomes(taxon="g__Escherichia"):
 //!     ...
+//! t = ar.table("metadata")                                # a stored table of metadata
+//! df = t.to_pandas()                                      # or t["column"], t.to_polars()
+//! keep = ar.accessions(where="checkm2_completeness >= 95") # SQL, as `--where`
+//! counts = ar.sql("SELECT genus, count(*) FROM genomes GROUP BY genus").to_dict()
 //! ```
 //!
 //! Decoding runs on gCompress's thread pool with the interpreter lock released.
 
 use gcompress_core::archive::{Archive as Core, GenomeStream, Region};
+use gcompress_core::table::{format_date, Cell, GenomeView, LoadedTable};
 use pyo3::exceptions::{PyIOError, PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyDict, PyString};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 fn runtime(e: anyhow::Error) -> PyErr {
     PyRuntimeError::new_err(format!("{e:#}"))
@@ -26,11 +31,155 @@ fn runtime(e: anyhow::Error) -> PyErr {
 struct Archive {
     inner: Arc<Core>,
     path: String,
+    /// The catalogue joined with the tables, loaded on the first query.
+    view: OnceLock<Arc<GenomeView>>,
 }
 
 impl Archive {
     fn id(&self, accession: &str) -> PyResult<u32> {
         self.inner.catalog.lookup(&[accession])[0].ok_or_else(|| PyKeyError::new_err(format!("accession not in archive: {accession}")))
+    }
+
+    fn view(&self, py: Python<'_>) -> PyResult<Arc<GenomeView>> {
+        if let Some(v) = self.view.get() {
+            return Ok(v.clone());
+        }
+        let v = py.allow_threads(|| GenomeView::new(self.inner.clone())).map_err(runtime)?;
+        Ok(self.view.get_or_init(|| Arc::new(v)).clone())
+    }
+
+    /// The genomes of `ids` (all when `None`) for which the SQL expression `expr` is true.
+    fn ids_where(&self, py: Python<'_>, ids: Option<Vec<u32>>, expr: &str) -> PyResult<Vec<u32>> {
+        let view = self.view(py)?;
+        let mut found = py.allow_threads(|| gcompress_core::sql::Sql::open(view, ids).and_then(|s| s.ids_where(expr))).map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+        found.sort_unstable();
+        Ok(found)
+    }
+}
+
+fn cell_to_py(py: Python<'_>, c: Cell) -> PyResult<PyObject> {
+    Ok(match c {
+        Cell::Null => py.None(),
+        Cell::Int(v) => v.into_pyobject(py)?.into_any().unbind(),
+        Cell::Real(v) => v.into_pyobject(py)?.into_any().unbind(),
+        Cell::Bool(b) => b.into_pyobject(py)?.to_owned().into_any().unbind(),
+        Cell::Date(d) => PyString::new(py, &format_date(d)).into_any().unbind(),
+        Cell::Text(s) => PyString::new(py, s).into_any().unbind(),
+        Cell::Owned(s) => PyString::new(py, &s).into_any().unbind(),
+    })
+}
+
+/// A value of an SQL result.
+enum SqlValue {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+enum TableData {
+    Stored(Arc<LoadedTable>),
+    /// Columns of an SQL result.
+    Result(Vec<Vec<SqlValue>>),
+}
+
+/// A table of columns by name, each a list: a stored table (`Archive.table`) or the result of
+/// a query (`Archive.sql`). Columns are converted to Python values when asked for.
+#[pyclass(module = "gcompress")]
+struct Table {
+    names: Vec<String>,
+    rows: usize,
+    data: TableData,
+    label: String,
+}
+
+impl Table {
+    fn position(&self, name: &str) -> PyResult<usize> {
+        self.names.iter().position(|n| n == name).ok_or_else(|| PyKeyError::new_err(format!("no column {name:?} in {}", self.label)))
+    }
+
+    fn column_list(&self, py: Python<'_>, i: usize) -> PyResult<Vec<PyObject>> {
+        match &self.data {
+            TableData::Stored(t) => {
+                let c = py.allow_threads(|| t.column(i)).map_err(runtime)?;
+                (0..self.rows).map(|r| cell_to_py(py, c.cell(r))).collect()
+            }
+            TableData::Result(cols) => cols[i]
+                .iter()
+                .map(|v| {
+                    Ok(match v {
+                        SqlValue::Null => py.None(),
+                        SqlValue::Int(x) => x.into_pyobject(py)?.into_any().unbind(),
+                        SqlValue::Real(x) => x.into_pyobject(py)?.into_any().unbind(),
+                        SqlValue::Text(x) => PyString::new(py, x).into_any().unbind(),
+                        SqlValue::Blob(x) => PyBytes::new(py, x).into_any().unbind(),
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    fn dict<'py>(&self, py: Python<'py>, columns: Option<Vec<String>>) -> PyResult<Bound<'py, PyDict>> {
+        let idx: Vec<usize> = match columns {
+            Some(c) => c.iter().map(|n| self.position(n)).collect::<PyResult<_>>()?,
+            None => (0..self.names.len()).collect(),
+        };
+        if let TableData::Stored(t) = &self.data {
+            py.allow_threads(|| t.preload(&idx)).map_err(runtime)?;
+        }
+        let d = PyDict::new(py);
+        for i in idx {
+            d.set_item(&self.names[i], self.column_list(py, i)?)?;
+        }
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl Table {
+    /// Column names.
+    #[getter]
+    fn columns(&self) -> Vec<String> {
+        self.names.clone()
+    }
+
+    fn __len__(&self) -> usize {
+        self.rows
+    }
+
+    fn __contains__(&self, name: &str) -> bool {
+        self.names.iter().any(|n| n == name)
+    }
+
+    /// A column as a list: int, float, bool, str (dates as "YYYY-MM-DD") or None.
+    fn __getitem__(&self, py: Python<'_>, name: &str) -> PyResult<Vec<PyObject>> {
+        let i = self.position(name)?;
+        self.column_list(py, i)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("gcompress.Table({}, {} rows, {} columns)", self.label, self.rows, self.names.len())
+    }
+
+    /// The columns (all, or those named) as a dict of lists.
+    #[pyo3(signature = (columns=None))]
+    fn to_dict<'py>(&self, py: Python<'py>, columns: Option<Vec<String>>) -> PyResult<Bound<'py, PyDict>> {
+        self.dict(py, columns)
+    }
+
+    /// A pandas DataFrame of the columns (all, or those named). Needs pandas.
+    #[pyo3(signature = (columns=None))]
+    fn to_pandas(&self, py: Python<'_>, columns: Option<Vec<String>>) -> PyResult<PyObject> {
+        let d = self.dict(py, columns)?;
+        Ok(py.import("pandas")?.getattr("DataFrame")?.call1((d,))?.unbind())
+    }
+
+    /// A polars DataFrame of the columns (all, or those named). Needs polars.
+    #[pyo3(signature = (columns=None))]
+    fn to_polars(&self, py: Python<'_>, columns: Option<Vec<String>>) -> PyResult<PyObject> {
+        let d = self.dict(py, columns)?;
+        Ok(py.import("polars")?.getattr("DataFrame")?.call1((d,))?.unbind())
     }
 }
 
@@ -43,7 +192,7 @@ impl Archive {
     fn new(path: &str, max_memory: Option<u64>) -> PyResult<Self> {
         let mut ar = Core::open(path.as_ref()).map_err(|e| PyIOError::new_err(format!("{e:#}")))?;
         ar.max_memory = max_memory.filter(|&m| m > 0);
-        Ok(Archive { inner: Arc::new(ar), path: path.to_string() })
+        Ok(Archive { inner: Arc::new(ar), path: path.to_string(), view: OnceLock::new() })
     }
 
     fn __len__(&self) -> usize {
@@ -64,14 +213,73 @@ impl Archive {
         self.inner.catalog.meta.iter().cloned().collect()
     }
 
-    /// Accessions of all genomes, or of those in `taxon` (e.g. "g__Escherichia").
-    #[pyo3(signature = (taxon=None))]
-    fn accessions(&self, taxon: Option<&str>) -> Vec<String> {
+    /// Accessions of all genomes, or of those in `taxon` (e.g. "g__Escherichia"), and of
+    /// those for which the SQL expression `where` is true (as `--where`: any column of the
+    /// catalogue or of the archive's tables, e.g. "checkm2_completeness >= 95").
+    #[pyo3(signature = (taxon=None, r#where=None))]
+    fn accessions(&self, py: Python<'_>, taxon: Option<&str>, r#where: Option<&str>) -> PyResult<Vec<String>> {
         let c = &self.inner.catalog;
-        match taxon {
-            Some(t) => c.genomes_in_taxon(t).into_iter().map(|id| c.genomes[id as usize].accession.clone()).collect(),
-            None => c.genomes.iter().map(|g| g.accession.clone()).collect(),
+        let mut ids: Option<Vec<u32>> = taxon.map(|t| c.genomes_in_taxon(t));
+        if let Some(w) = r#where {
+            ids = Some(self.ids_where(py, ids, w)?);
         }
+        Ok(match ids {
+            Some(ids) => ids.into_iter().map(|id| c.genomes[id as usize].accession.clone()).collect(),
+            None => c.genomes.iter().map(|g| g.accession.clone()).collect(),
+        })
+    }
+
+    /// Names of the tables of metadata in the archive.
+    #[getter]
+    fn tables(&self) -> Vec<String> {
+        self.inner.catalog.tables.iter().map(|t| t.name.clone()).collect()
+    }
+
+    /// A stored table of metadata, by name. Its columns are decoded when first used.
+    fn table(&self, py: Python<'_>, name: &str) -> PyResult<Table> {
+        let Some(e) = self.inner.catalog.tables.iter().find(|t| t.name == name) else {
+            return Err(PyKeyError::new_err(format!("no table {name:?} (tables: {})", self.tables().join(", "))));
+        };
+        let t = py.allow_threads(|| LoadedTable::load(&self.inner, e)).map_err(runtime)?;
+        Ok(Table { names: t.names(), rows: t.rows(), label: format!("table {name}"), data: TableData::Stored(Arc::new(t)) })
+    }
+
+    /// Run an SQL query: `genomes` has a row per genome with the catalogue's columns and every
+    /// table's, and each table is there by its own name. Returns a Table of the result.
+    fn sql(&self, py: Python<'_>, query: &str) -> PyResult<Table> {
+        let view = self.view(py)?;
+        let (names, cols) = py
+            .allow_threads(|| -> anyhow::Result<(Vec<String>, Vec<Vec<SqlValue>>)> {
+                let sql = gcompress_core::sql::Sql::open(view, None)?;
+                let mut names = Vec::new();
+                let mut cols: Vec<Vec<SqlValue>> = Vec::new();
+                sql.query(
+                    query,
+                    |n| {
+                        names = n.to_vec();
+                        Ok(())
+                    },
+                    |row| {
+                        use gcompress_core::sql::ValueRef;
+                        cols.resize_with(row.as_ref().column_count(), Vec::new);
+                        for (i, col) in cols.iter_mut().enumerate() {
+                            col.push(match row.get_ref(i)? {
+                                ValueRef::Null => SqlValue::Null,
+                                ValueRef::Integer(x) => SqlValue::Int(x),
+                                ValueRef::Real(x) => SqlValue::Real(x),
+                                ValueRef::Text(t) => SqlValue::Text(String::from_utf8_lossy(t).into_owned()),
+                                ValueRef::Blob(b) => SqlValue::Blob(b.to_vec()),
+                            });
+                        }
+                        Ok(())
+                    },
+                )?;
+                cols.resize_with(names.len(), Vec::new);
+                Ok((names, cols))
+            })
+            .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+        let rows = cols.first().map_or(0, |c| c.len());
+        Ok(Table { names, rows, label: "query result".into(), data: TableData::Result(cols) })
     }
 
     /// One tuple per genome (all, or those in `taxon`): accession, taxonomy, size of the
@@ -106,10 +314,11 @@ impl Archive {
     }
 
     /// Iterate over genomes as (accession, taxonomy, fasta bytes): those in `taxon`, those
-    /// listed in `accessions`, both, or every genome when neither is given. Genomes arrive in
-    /// no particular order. With `verify`, each is checked against its MD5.
-    #[pyo3(signature = (taxon=None, accessions=None, verify=false))]
-    fn genomes(&self, taxon: Option<&str>, accessions: Option<Vec<String>>, verify: bool) -> PyResult<GenomeIter> {
+    /// listed in `accessions`, both, or every genome when neither is given; then only those
+    /// for which the SQL expression `where` is true. Genomes arrive in no particular order.
+    /// With `verify`, each is checked against its MD5.
+    #[pyo3(signature = (taxon=None, accessions=None, r#where=None, verify=false))]
+    fn genomes(&self, py: Python<'_>, taxon: Option<&str>, accessions: Option<Vec<String>>, r#where: Option<&str>, verify: bool) -> PyResult<GenomeIter> {
         let c = &self.inner.catalog;
         let mut ids: Vec<u32> = Vec::new();
         if taxon.is_none() && accessions.is_none() {
@@ -127,6 +336,9 @@ impl Archive {
         }
         ids.sort_unstable();
         ids.dedup();
+        if let Some(w) = r#where {
+            ids = self.ids_where(py, Some(ids), w)?;
+        }
         Ok(GenomeIter { stream: Mutex::new(self.inner.stream(ids, verify)) })
     }
 
@@ -191,6 +403,7 @@ fn set_threads(n: usize) -> bool {
 fn gcompress(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Archive>()?;
     m.add_class::<GenomeIter>()?;
+    m.add_class::<Table>()?;
     m.add_function(wrap_pyfunction!(set_threads, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())

@@ -57,6 +57,16 @@ gcompress extract gtdb.gcz --genome GCF_000005845.2 -c
 gcompress extract gtdb.gcz --list accessions.txt -O out/ --verify
 gcompress extract gtdb.gcz --all --null                        # decode throughput test
 
+# tables of per-genome metadata (see "Metadata tables and SQL" below); the user names each table
+gcompress build -g genomes.tsv -o gtdb.gcz --table metadata=bac120_metadata_r232.tsv.gz,ar53_metadata_r232.tsv.gz
+gcompress table add gtdb.gcz checkm checkm.csv --key genome_id  # add another table, keyed by its genome_id column
+gcompress table schema gtdb.gcz metadata --summary             # columns, types, missing values, ranges
+gcompress extract gtdb.gcz --taxon g__Escherichia -O out/ \
+    --where "checkm2_completeness >= 95 AND checkm2_contamination < 5 AND ncbi_country LIKE 'Denmark%'"
+gcompress list  gtdb.gcz --where "gtdb_representative AND ssu_length >= 1400" --columns accession,species,ssu_length
+gcompress sql   gtdb.gcz "SELECT genus, count(*) AS n FROM genomes GROUP BY genus ORDER BY n DESC LIMIT 20"
+csvtk filter2 -t -f '$checkm2_completeness >= 95' metadata.tsv | cut -f1 | gcompress extract gtdb.gcz --list - -O out/
+
 gcompress info  gtdb.gcz                                       # one-screen summary (below)
 gcompress list  gtdb.gcz --taxon "s__Escherichia coli" --long  # table with a header row
 gcompress list  gtdb.gcz --columns accession,species,bases,md5 --no-header
@@ -146,6 +156,68 @@ release an archive was built from. `info` shows them as `Metadata` lines and `st
 `meta.KEY`. `append --meta KEY=VALUE` sets or replaces a value and `append --meta KEY=` removes
 one; `-g` may be left out when only metadata or `--remove` is given. Metadata needs the current
 catalogue layout, which any append writes.
+
+### Metadata tables and SQL
+
+An archive can hold tables of per-genome metadata, each with a name the user chooses: GTDB's
+metadata, a table of one's own, or several, added over time. Nothing in gCompress knows any
+column; [`docs/METADATA.md`](../docs/METADATA.md) has the design and the measurements.
+
+```bash
+gcompress table add    gtdb.gcz NAME FILE...  [--key COLUMN] [--types col=TYPE,...] [--replace | --merge]
+gcompress table drop   gtdb.gcz NAME
+gcompress table export gtdb.gcz NAME [-o FILE] [--columns a,b,...] [--no-header]   # TSV
+gcompress table schema gtdb.gcz [NAME | genomes] [--summary]
+```
+
+- A table is read from TSV, or CSV when the file name says so (`.csv`, `.csv.gz`), plain, gzip
+  or zstd. Several files are stacked by column name, so GTDB's bacterial and archaeal files
+  become one table. One row per genome, keyed by the column `--key` names (default `accession`,
+  else the first column); `RS_`/`GB_` prefixes are dropped. Rows for genomes not in the archive
+  are left out with a warning; duplicate keys are an error.
+- Types are inferred: integer, real, boolean (`t`/`f`, `true`/`false`, `yes`/`no`, ...), date
+  (`YYYY-MM-DD`), else text. Empty cells, `none`, `NA` and `N/A` are missing values.
+  `--types col=TYPE` sets a column's type.
+- `table add` refuses a name already in the archive unless `--replace` (swap it) or `--merge`
+  (new rows replace old ones for the same genome; other rows and all columns are kept) is
+  given. `build --table NAME=FILE[,FILE...]` and `append --table` add or replace one. Like an
+  `append`, a table write goes after the last footer, so an interrupted one changes nothing.
+- `append` leaves tables alone: bringing them up to a new release is the user's job. A replaced
+  or dropped table is unused space that `info` reports and `compact` reclaims. `subset` and
+  `compact` keep the rows of the genomes they keep; `verify` decodes every table (`--quick`
+  checks their checksums).
+
+**Selecting genomes with SQL.** Every command that selects genomes (`extract`, `list`, `subset`)
+also takes:
+
+| Option | Selects |
+|---|---|
+| `--where EXPR` | the genomes for which the SQL expression is true; with `--taxon`, `--genome`, `--list` or `--sql`, only among those |
+| `--sql QUERY` | the accessions in the first column of the query's result |
+| `--list -` | accessions read from stdin, e.g. from another tool |
+
+`gcompress sql ARCHIVE QUERY [--csv] [--no-header]` prints any query's result. Queries see the
+table `genomes`, a row per genome with the catalogue's columns (those of `list --columns`, below;
+`order` must be written `"order"`) and every table's columns, a column that two tables share
+being named `TABLE_COLUMN`; and each table by its own name. `table schema ARCHIVE genomes`
+lists them all, and `list --columns` takes any of them. SQL is SQLite's, with joins, grouping and
+window functions:
+
+```bash
+# the best genome of each genus by CheckM2 quality, as a tar stream
+gcompress extract gtdb.gcz --tar -c --sql "
+  SELECT accession FROM (
+    SELECT accession, row_number() OVER (PARTITION BY genus
+             ORDER BY checkm2_completeness - 5 * checkm2_contamination DESC) AS r
+    FROM genomes) WHERE r = 1" > best_per_genus.tar
+```
+
+A query can only read: it cannot attach or write a file, change a setting or load an
+extension. Only the columns a query names are read and decoded. On GTDB R232 (901,341 genomes, a
+113-column table of 138.5 MB) a `--where` takes 0.4–0.65 s for the whole command, and a window
+function over every genome 2.5 s. The SQL support can be left out of a build with
+`cargo build --release --no-default-features` (tables still work; `--where`, `--sql` and `sql`
+do not).
 
 ### Subset and compact
 
@@ -272,7 +344,8 @@ options keep them apart:
 ```
 superblock 16 B  "GCZARCH1" | u32 version | u32 reserved
 packs            decodable on their own, or after one reference pack; offsets in the catalogue
-catalogue        "GCZC" | u8 3 | section table | sections, each a zstd frame
+tables           optional: "GCZT" | u8 1 | rows | columns | column directory | one zstd frame per column
+catalogue        "GCZC" | u8 3 or 4 | section table | sections, each a zstd frame
 footer 40 B      "GCZFOOT1" | catalogue offset | length | xxh3 | u32 version | u32 reserved
 ```
 
@@ -282,7 +355,9 @@ chunks of 32,768. A genome chunk is laid out by column: accession lengths, acces
 pack, index in pack, FASTA bytes, bases, contigs, flags, MD5. Each section is compressed on its
 own, so the chunks are decompressed and parsed in parallel: the catalogue of GTDB R232
 (901,341 genomes, 27 MB) loads in 0.02 s on 96 threads and 0.03 s on 8, against 0.24 s for the
-layout before it, and is 13% smaller.
+layout before it, and is 13% smaller. Version 4 adds a last section, the directory of the
+archive's tables (name, place, checksum, rows, column names, types and missing counts); an
+archive without tables is still written as version 3, which older builds read.
 
 Container version 1 has catalogue version 1 or 2: one zstd frame over a single record stream
 (version 2 adds each pack's reference pack). gCompress reads it, and an `append` or `compact`

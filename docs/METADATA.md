@@ -1,8 +1,9 @@
-# Genome metadata tables and SQL selection: design (draft, 2026-12-19)
+# Genome metadata tables and SQL selection (design 2026-12-19, built 2026-12-20)
 
-Not built yet. This document proposes how gCompress stores tables of per-genome metadata in an archive, and how
-a set of genomes is then chosen with SQL over them. Every number is from R232 on this host; the probes behind
-them are described in §8.
+Built. This document describes how gCompress stores tables of per-genome metadata in an archive, and how a set
+of genomes is then chosen with SQL over them. It was written as a design, measured with probes (§8), and then
+built; §10 lists where the build differs from the draft, with your answers to its questions, and §5.5 and §6
+give the numbers measured with the built code on R232's metadata. Every number is from R232 on this host.
 
 **In short.** Two layers.
 
@@ -45,7 +46,8 @@ R232's two GTDB metadata files (bacteria and archaea), joined:
 | TSV, zstd −19 | 168 MB |
 | Parquet, typed, zstd 19 | 121.5 MB |
 | Probe column store (typed columns, zstd 19 per column, no dictionaries) | 163.6 MB |
-| Share of the 133 GB archive | 0.09–0.12% |
+| **gCompress table as built** (§4.1: dictionaries, byte planes, decimal reals) | **138.5 MB** |
+| Share of the 133 GB archive | 0.10% |
 
 The archive's catalogue already holds, per genome: accession, taxonomy, pack and index, FASTA bytes, bases,
 contigs, MD5 and whether it is stored verbatim. Those are available to SQL without any table (§5.2). It does
@@ -94,7 +96,8 @@ compiler.
 - **The cost of SQLite** is speed on whole-table work. Filters take 0.2–0.6 s against 0.06–0.14 s, and a
   window function over all 900,000 rows takes 2.4 s against 0.3–0.7 s, on one thread. In the probe, decoding
   the columns took more than half of a filter's time (0.21 s of 0.35 s), and most of that was building one
-  string object per accession, which a real decoder would not do.
+  string object per accession, which a real decoder would not do. (As built, a filter takes 0.4–0.65 s for
+  the whole process, of which 0.2 s is opening R232's catalogue, which the probe did not do; §5.5.)
 - **What is given up** is a standard file format inside the archive. Tables are exported as TSV, which any of
   the engines above converts to Parquet in one command (§5.1).
 
@@ -110,7 +113,7 @@ A table is stored as a **blob** between the packs and the catalogue, the way a p
 ```
 superblock
 pack 0 … pack N
-table blob "gtdb"        ← new
+table blob "metadata"    ← new
 catalogue (sections)     ← new section kind 5: the table directory
 footer
 ```
@@ -124,27 +127,36 @@ column 0 (always the accession): one zstd frame
 column 1 … column N: one zstd frame each
 ```
 
+Every frame starts with a flag byte and, when some values are missing, a presence bitmap (one bit per row);
+then come the present values:
+
 | Type | Encoding inside the zstd frame |
 |---|---|
-| integer (also boolean, as 0/1) | null bitmap, then the values as zigzag varints |
-| real | null bitmap, then IEEE 754 doubles |
-| text | null bitmap, then either the strings with their lengths, or, when fewer than a quarter of the values are distinct, a dictionary and indexes into it |
+| integer (also boolean, as 0/1) | zigzag, in **byte planes**: the width (bytes the largest value needs), then the lowest byte of every value, then the next byte of every value, and so on |
+| real | when every value is a decimal of at most 15 digits after the point (as numbers read from text are), the number of digits k and the values times 10^k as integers in byte planes; otherwise the IEEE 754 bits in byte planes |
+| text | either the strings' lengths and then their bytes, or, when fewer than a quarter of the values are distinct, a dictionary and the dictionary index of every value |
 | date | as integer: days since 1970-01-01, shown as `YYYY-MM-DD` |
 
-Each column is its own zstd frame, so a query reads and decodes only the columns it names. Dictionaries
-should bring the size from the probe's 164 MB down to near Parquet's 122 MB, since many text columns repeat
-(taxonomy strings, CheckM models, countries). The reader follows the rules of DESIGN §19.1: every count and
-length is checked against the bytes that hold it before anything is allocated.
+Each column is its own zstd frame (level 19), so a query reads and decodes only the columns it names. Byte
+planes put bytes of like entropy together, which zstd compresses better than varints; the decimal form stores
+`54.71225475460901` as an integer rather than as the double nearest to it. On R232's metadata, against the
+probe's 163.6 MB: dictionaries and byte planes gave 146.8 MB, and the decimal reals 138.5 MB (Parquet:
+121.5 MB). By type: text 57.1 MB, integers 58.1 MB, reals 20.2 MB, dates 2.7 MB, booleans 0.4 MB. The largest
+columns are `gc_percentage` and `coding_density` (6.0 and 5.6 MB, 15 significant digits each) and text that
+differs on every row (`ncbi_strain_identifiers`, `ncbi_assembly_name`, `accession`: 3–4.5 MB each).
+
+The reader follows the rules of DESIGN §19.1: every count and length is checked against the bytes that hold
+it before anything is allocated, and each frame's xxh3 is checked before it is decompressed.
 
 The catalogue gets one new section, the **table directory**, with one entry per table:
 
 | Field | Example |
 |---|---|
-| name | `gtdb` (lowercase letters, digits, `_`; a valid SQL identifier) |
+| name | `metadata` (lowercase letters, digits, `_`, at most 64; a valid SQL identifier, not `genomes`, not starting `sqlite_`) |
 | offset, length, xxh3 | where the blob is in the file, and its checksum |
 | rows, columns | 901,341; 113 |
-| schema | column names and types, so `table schema` and `info` need not read the blob |
-| source | the input file's name, size and time, and when it was added |
+| schema | column names, types and missing counts, so `table schema` and `info` need not read the blob |
+| source, added | the input files' names (and, after `--merge`, both tables'), and when it was added |
 
 The directory is a few kilobytes, so opening the archive costs the same as today. The blob is read only when
 a query names the table.
@@ -160,10 +172,13 @@ Column 0 holds accessions, taken from the column `--key` names. On import they a
 already normalises them (`normalize_accession` trims spaces and drops a leading `RS_` or `GB_`, the prefixes GTDB
 adds; other accessions pass unchanged), and the column is named `accession`.
 
-- Rows whose accession is not in the archive are dropped, with a count in the warning.
+- Rows whose accession is not in the archive, and rows with no accession, are dropped, with a count in a
+  warning.
 - Genomes with no row are allowed; they read as NULLs.
-- Duplicate keys are an error.
-- Rows are stored in catalogue order (pack, then index), so the rows of one taxon sit together.
+- Duplicate keys are an error, naming both lines.
+- A column other than the key may not be named `accession`.
+- Rows are stored in the order of the input. (The draft proposed catalogue order; nothing gained from it was
+  measurable, since a query reads a whole column either way.)
 
 ### 4.3 Types
 
@@ -174,13 +189,16 @@ are read as NULL. `--types col=TYPE,…` overrides a column. No other library is
 ### 4.4 Commands that write tables
 
 ```
-gcompress build  -g genomes.tsv -o r232.gcz --table gtdb=bac120_metadata_r232.tsv.gz,ar53_metadata_r232.tsv.gz
-gcompress append r232.gcz -g new.tsv --table gtdb=bac120_metadata_r233.tsv.gz,ar53_metadata_r233.tsv.gz
-gcompress table add    r232.gcz gtdb FILE…   [--key accession] [--types …] [--replace | --merge]
-gcompress table drop   r232.gcz gtdb
-gcompress table export r232.gcz gtdb [-o gtdb.tsv]       # TSV, header included
-gcompress table schema r232.gcz [gtdb]                    # from the directory; no blob read
+gcompress build  -g genomes.tsv -o r232.gcz --table metadata=bac120_metadata_r232.tsv.gz,ar53_metadata_r232.tsv.gz
+gcompress append r232.gcz -g new.tsv --table metadata=bac120_metadata_r233.tsv.gz,ar53_metadata_r233.tsv.gz
+gcompress table add    r232.gcz metadata FILE…   [--key accession] [--types col=TYPE,…] [--replace | --merge]
+gcompress table drop   r232.gcz metadata
+gcompress table export r232.gcz metadata [-o metadata.tsv] [--columns …] [--no-header]   # TSV
+gcompress table schema r232.gcz [metadata | genomes] [--summary]   # without --summary, from the directory alone
 ```
+
+Every table is named by the user: an archive can hold several, added over time, and nothing in gCompress
+gives one name a meaning. `metadata` is used for GTDB's table in these examples.
 
 - `--key COLUMN` names the column of accessions (default: `accession`, else the first column).
 - `--table NAME=FILE[,FILE…]` takes TSV or CSV (by extension), plain, gzip or zstd. Several files are stacked
@@ -193,16 +211,23 @@ gcompress table schema r232.gcz [gtdb]                    # from the directory; 
   previous state, and `repair` trims it).
 - A replaced or dropped table's old blob becomes unused space, which `info` reports and `compact` removes, as
   for old catalogues.
-- `--replace` (the default) swaps the table. `--merge` keeps the old rows for genomes the new file does not
-  mention and takes the new rows for the rest, with the union of the columns. With GTDB, where every release
-  ships a full table, `--replace` is the right choice.
+- `table add` refuses a name that is already in the archive unless `--replace` or `--merge` is given.
+  `--replace` swaps the table. `--merge` keeps the old rows for genomes the new file does not mention and takes
+  the new rows for the rest, with the union of the columns. With GTDB, where every release ships a full
+  table, `--replace` is the right choice. `append --table` and `build --table` replace.
+- `append` leaves tables as they are. Keeping a table in step with a new release is the user's job (`append
+  --table`, or `table add --replace`); rows for genomes the append removes read as nothing, since `genomes`
+  holds only the genomes in the catalogue.
 
 ### 4.5 Other commands
 
 - `subset` and `compact` rewrite each table to the genomes they keep (decode, filter, encode; seconds).
-- `verify` checks each blob's xxh3 and each column's, decodes every column, and checks the keys are unique.
-- `info` lists the tables: name, rows, columns, stored size.
-- `list --columns` gains table columns, e.g. `--columns accession,species,checkm2_completeness`.
+- `verify` checks each blob's xxh3 and each column's and decodes every column; `verify --quick` checks the
+  checksums only.
+- `info` lists the tables (name, rows, columns, stored size, source, when added), and counts the blobs of
+  replaced and dropped tables as unused space that `compact` reclaims.
+- `list --columns` gains every column of `genomes`, e.g. `--columns accession,species,checkm2_completeness`;
+  tables are read only when one of their columns is named.
 
 ## 5. Querying
 
@@ -211,30 +236,38 @@ gcompress table schema r232.gcz [gtdb]                    # from the directory; 
 Everything a programmer needs, with no query engine in gCompress:
 
 ```
-gcompress table export r232.gcz gtdb > gtdb.tsv            # TSV, header included
-gcompress table export r232.gcz gtdb --columns accession,checkm2_completeness,ncbi_country
+gcompress table export r232.gcz metadata > metadata.tsv            # TSV, header included
+gcompress table export r232.gcz metadata --columns accession,checkm2_completeness,ncbi_country
 gcompress extract r232.gcz --list - -O out/ < accessions.txt   # any list, from any tool
 ```
 
 ```python
 import gcompress
 ar = gcompress.Archive("r232.gcz")
-t = ar.table("gtdb")                      # dict of column name -> list; t.to_pandas() / t.to_polars() if installed
+ar.tables                                 # ['metadata']
+t = ar.table("metadata")                  # t.columns, t["checkm2_completeness"], t.to_dict(), t.to_pandas(), t.to_polars()
 keep = [a for a, c in zip(t["accession"], t["checkm2_completeness"]) if c is not None and c >= 95]
 for accession, taxonomy, fasta in ar.genomes(accessions=keep): ...
+# or with SQL, as on the command line
+keep = ar.accessions(where="checkm2_completeness >= 95", taxon="g__Escherichia")
+for accession, taxonomy, fasta in ar.genomes(where="checkm2_completeness >= 95"): ...
+ar.sql("SELECT genus, count(*) AS n FROM genomes GROUP BY genus").to_pandas()
 ```
 
 ```
-duckdb -noheader -list -c "SELECT accession FROM read_csv('gtdb.tsv') WHERE checkm2_completeness >= 95" \
+duckdb -noheader -list -c "SELECT accession FROM read_csv('metadata.tsv') WHERE checkm2_completeness >= 95" \
   | gcompress extract r232.gcz --list - -O out/
-csvtk filter2 -t -f '$checkm2_completeness >= 95' gtdb.tsv | cut -f1 | gcompress extract r232.gcz --list - -O out/
+csvtk filter2 -t -f '$checkm2_completeness >= 95' metadata.tsv | cut -f1 | gcompress extract r232.gcz --list - -O out/
 ```
 
-- `--list -` (accessions from stdin) is new: today `--list` opens its argument as a file, so `/dev/stdin`
-  works on Linux but `-` does not.
-- `Archive.table` in the Python module (`python/`, PyO3) returns the decoded columns; `to_pandas()` and
+- `--list -` reads accessions from stdin.
+- `Archive.table` and `Archive.sql` in the Python module (`python/`, PyO3) return a `Table` of decoded columns
+  (integers, floats, booleans, and dates as `YYYY-MM-DD` strings; `None` where missing); `to_pandas()` and
   `to_polars()` convert when those packages are installed, so the module itself gains no dependency.
-- Export writes the values as stored (NULL as an empty cell), so a table goes out as it came in.
+- Export writes the values as stored (NULL as an empty cell; a tab or line break inside a value as a space),
+  so a table goes out as it came in, but for the spelling of missing values and accessions without `RS_`/`GB_`.
+  On R232's metadata every other cell matched the input, but for 24 e-values written `1.44e-7` instead of
+  `1.44e-07`. CSV comes from `gcompress sql --csv`.
 
 ### 5.2 Layer 2: what SQL sees
 
@@ -248,14 +281,17 @@ answers from its own arrays. Nothing is copied into SQLite.
     in SQL and has to be written `"order"`);
   - every column of every table, under its own name, or `TABLE_COLUMN` where two tables share a name. A genome
     with no row in a table reads NULL there.
-- **one virtual table per stored table**, by its name (`gtdb`), with `accession` and its own columns, for
+- **one virtual table per stored table**, by its name (`metadata`), with `accession` and its own columns, for
   queries that want only that table.
+
+`gcompress table schema ARCHIVE genomes` lists every column of `genomes` with its type and where it comes from.
 
 Because a table's rows are matched to genomes by accession when it is opened, `genomes` already is the
 catalogue joined with every table: `--where` needs no SQL join, and `IS NULL` finds genomes that have no row.
 
-Columns are decoded the first time SQLite asks for one, so a query pays only for the columns it uses. Removed
-genomes are not in `genomes`.
+Columns are decoded before SQLite reads them, in parallel, when the query's text names them, and otherwise the
+first time SQLite asks for one; so a query pays only for the columns it uses. Removed genomes are not in
+`genomes`.
 
 ### 5.3 Selecting genomes
 
@@ -266,11 +302,11 @@ The shared `Selection` options (`--all`, `--taxon`, `--genome`, `--list`) gain t
 --sql QUERY      any query; its first column is taken as accessions
 ```
 
-`--where EXPR` runs `SELECT accession FROM genomes WHERE (EXPR)`. When it is given with `--taxon`, `--genome`
-or `--list`, it **narrows** them: the result is the genomes they select for which EXPR is also true. (Those
-three add to each other today; `--where` is a filter, not another source.) The virtual table then scans only
-those genomes, so a `--where` inside one genus looks at a few thousand rows, not 900,000. Alone, it filters all
-genomes.
+`--where EXPR` runs `SELECT rowid FROM genomes WHERE (EXPR)`. When it is given with `--taxon`, `--genome`,
+`--list` or `--sql`, it **narrows** them: the result is the genomes they select for which EXPR is also true.
+(Those four add to each other; `--where` is a filter, not another source.) The virtual table then scans only
+those genomes, so a `--where` inside one genus looks at a few thousand rows, not 900,000. Alone, or with
+`--all`, it filters all genomes. `--where` and `--sql` cannot be combined with `--region`.
 
 ```
 # complete, clean E. coli from Denmark
@@ -292,8 +328,8 @@ gcompress subset r232.gcz --where "mimag_high_quality" -o r232_hq.gcz
 ```
 
 With `--sql`, an accession the query returns that the archive lacks is reported the way `--list` reports one.
-A query that returns no genomes is a warning, as an empty `--taxon` is today, and `subset` refuses it ("no
-genomes selected").
+A query that returns no genomes is a warning ("No genomes match --where.", "The query returned no genomes."),
+as an empty `--taxon` is, and `subset` refuses it ("no genomes selected").
 
 ### 5.4 Exploring
 
@@ -307,38 +343,51 @@ gcompress sql r232.gcz --csv "…" > out.csv
 before extracting. It is the same connection as `--sql`, so a query can be tried here and then passed to
 `extract`.
 
-To help someone write a filter without knowing the table, `gcompress table schema r232.gcz gtdb --summary`
-lists each column with its type, how many values are missing, and its range (numbers, dates) or most common
-values (text). `--help` for `--where` shows three examples. A misspelt column name gets the closest names in
-the error message.
+To help someone write a filter without knowing the table, `gcompress table schema r232.gcz metadata --summary`
+lists each column with its type, how many values are missing, and its range (numbers, dates) or the number of
+distinct values and the most common ones (text, booleans); `table schema r232.gcz genomes --summary` does the
+same for every column of `genomes`. `--help` for `--where` shows three examples. A misspelt column name gets
+the closest names in the error message, and points to `table schema ARCHIVE genomes`.
 
 ### 5.5 How a query runs
 
-1. Open the archive as today (catalogue only: 0.12 s for R232).
-2. For each table, read its blob with one positioned read, check its xxh3, decode the accession column, and
-   match each row to a genome id (an array of 901,341 row numbers, NULL where a genome has no row).
-3. Register the virtual tables; restrict `genomes` to the genomes `--taxon`, `--genome` or `--list` selected,
-   if any.
-4. Lock the connection down (§5.6), then run the query. A column is decoded the first time SQLite reads it.
-5. Turn the returned accessions into genome ids with `Catalog::lookup`, which already serves `--list`, and
-   continue down the existing path (`extract`, `list`, `subset`).
+1. Open the archive as today (catalogue only).
+2. For each table, read its directory (the start of the blob) and check it against the catalogue's entry;
+   decode the accession column and match each row to a genome id (an array of 901,341 row numbers, none where
+   a genome has no row), through a hash map of the table's keys probed in parallel. The rest of the blob is
+   read a column at a time, when a column is decoded, so a query reads only the frames it uses; each frame's
+   own xxh3 is checked then. (The draft read the whole blob and checked its xxh3: 0.12 s for 138 MB.)
+3. Register the virtual tables; restrict `genomes` to the genomes `--taxon`, `--genome`, `--list` or `--sql`
+   selected, if any.
+4. Lock the connection down (§5.6), decode the columns the query names in parallel, then run the query.
+5. Continue down the existing path (`extract`, `list`, `subset`) with the genome ids `--where` returns, or
+   with the accessions `--sql` returns, resolved as `--list` resolves them.
 
 Steps 2–4 are skipped when no `--where`, `--sql` or table column is used, so other commands are unchanged.
 
-Measured in the SQLite probe (§8), the whole process, warm page cache:
+Measured with the built code on R232 (901,341 genomes, the 113-column table), the whole process, warm page
+cache, median of three; for comparison, the SQLite probe of §8:
 
-| Query | Time | Of which decoding columns | Resident memory |
+| Query | As built | Resident memory | Probe |
 |---|---|---|---|
-| CheckM2 and country filter (4 columns), 3,176 genomes | 0.35–0.37 s | 0.21 s | 124 MB |
-| Text search over two text columns (`LIKE '%soil%'`), 17,387 genomes | 0.60 s | 0.35 s | 174 MB |
-| One accession | 0.19 s | 0.10 s | 70 MB |
-| Representatives with a long 16S gene, 68,578 genomes | 0.24 s | 0.16 s | 97 MB |
-| Best genome per species (window function over all rows) | 2.4 s | 0.53 s | 337 MB |
+| Open only (`list` without tables) | 0.21 s | 242 MB | |
+| CheckM2 and country filter (4 columns), 3,176 genomes | 0.65 s | 249 MB | 0.35–0.37 s, 124 MB |
+| Text search over two text columns (`LIKE '%soil%'`), 17,387 genomes | 0.61 s | 249 MB | 0.60 s, 174 MB |
+| One accession, every column (`sql "SELECT * FROM metadata WHERE accession = …"`) | 0.45 s | 240 MB | 0.19 s, 70 MB |
+| Representatives with a long 16S gene, 68,578 genomes | 0.48 s | 244 MB | 0.24 s, 97 MB |
+| `--taxon f__Enterobacteriaceae --where "checkm2_completeness >= 99"`, 136,253 genomes | 0.42 s | 241 MB | |
+| Best genome per species (window function over all rows), 199,924 genomes | 2.48 s | 306 MB | 2.4 s, 337 MB |
+| `sql` count and mean by genus over all genomes | 1.08 s | 236 MB | |
+| `list --columns accession,species,checkm2_completeness,ncbi_country`, all genomes | 0.97 s | 242 MB | |
+| `table export` (all 113 columns, 1.19 GB of TSV) | 2.05 s | 2.8 GB | |
+| `table schema metadata --summary` | 2.56 s | 3.0 GB | |
+| Python: `Archive(…)`, then `accessions(where=…)` for the filter above | 0.14 s, then 0.38 s | | |
 
-So a `--where` on R232 should add about 0.3–0.6 s to today's 0.12 s open, less within a taxon. Against what
-usually follows (`extract` of the 3,176 genomes is minutes of decoding) that is small; for `list` and
-`gcompress sql` it is the whole cost. The probe decoded one string object per accession; a decoder that keeps
-strings in one buffer should take most of the decoding time away.
+The probe opened no catalogue; as built, 0.2 s of every query is opening R232's (genome table, taxonomy,
+packs), and matching the table's 901,341 keys to genomes takes about 0.1 s. So `--where` adds 0.2–0.45 s to
+the open, less within a taxon. Against what usually follows (`extract` of the 3,176 genomes is minutes of
+decoding) that is small; for `list` and `gcompress sql` it is the whole cost. Export and the summary decode
+every column and so hold the whole table (2.8–3.0 GB); they format and summarise in parallel.
 
 ### 5.6 Safety
 
@@ -349,18 +398,21 @@ strings in one buffer should take most of the decoding time away.
   `rusqlite` default); `SQLITE_LIMIT_ATTACHED` is set to 0; `SQLITE_DBCONFIG_DEFENSIVE` is on; and an
   authorizer refuses `ATTACH`, `PRAGMA` and any write. That makes `--sql` safe to pass through scripts that
   build queries from other people's input.
-- **Runaway queries.** A progress handler lets Ctrl-C interrupt a long query.
-- **Query errors** are SQLite's messages, with a hint to use `gcompress table schema` for column names.
+- **Runaway queries.** Ctrl-C ends a query as it ends any command; nothing is written by one.
+- **Query errors** are SQLite's messages, with the closest column names for a misspelt one and a hint to use
+  `gcompress table schema ARCHIVE genomes`; a refused statement says that queries may only read.
+- **Unsafe code.** The `rusqlite` virtual-table interface requires `unsafe impl` of its traits; `sql.rs` is
+  the third place in gCompress that allows `unsafe` (DESIGN §19.8).
 
 ## 6. Costs, summarised
 
 | | Cost |
 |---|---|
-| Archive size | about 120–165 MB for R232's GTDB metadata (0.09–0.12%); measured 163.6 MB without dictionaries |
+| Archive size | 138.5 MB for R232's GTDB metadata (0.10% of the archive), against 121.5 MB as Parquet |
 | Opening an archive, all commands that do not use tables | none: the directory is a few kB of the catalogue |
-| A `--where` query on R232 | about 0.3–0.6 s on top of today's 0.12 s open; less inside a taxon; a few seconds for window functions over all genomes |
-| `build`/`append`/`table add` with R232's metadata | tens of seconds to parse 1.19 GB of TSV and compress 113 columns, in parallel (not measured as such; the probe took 245 s with 16 threads at zstd 19, and level 19 can be lowered with little loss) |
-| Binary, stripped | 3.9 MB → about 6.6 MB |
+| A `--where` query on R232 | 0.2–0.45 s on top of the 0.2 s open; less inside a taxon; 2.5 s for a window function over all genomes |
+| `table add` with R232's metadata (1.19 GB TSV) | 30.5 s, 191 CPU s, 4.4 GB peak memory: about 2 GB holds the text as read, and each of at most 16 threads holds one typed column and a zstd-19 context (on 96 threads it was 33 s and 7.0 GB; on 8, 44 s and 3.2 GB) |
+| Binary, stripped | 3.9 MB → 6.4 MB |
 | Compiling gCompress | about a minute more (SQLite's C), with the system compiler |
 
 ## 7. Alternatives considered
@@ -402,27 +454,49 @@ checkm2_completeness - 5 * checkm2_contamination DESC) = 1`.
 
 The probes lived in the session's scratch directory and are not kept.
 
-## 9. Implementation steps
+## 9. Implementation
 
-1. `--list -` (stdin). Useful now, with any external tool.
-2. Layer 1, the column store: writer with type inference and dictionaries, hardened reader; catalogue version
-   4 with the table directory; `--table`, `table add`, `table drop`, `table export`, `table schema
-   [--summary]`; `Archive.table` in the Python module; `info`, `verify`, `compact`, `subset`. Tests: round
-   trip of every type and NULL, crash during a table write, version 3 still written without tables, hostile
-   blobs and directory entries.
+All built, in `src/table.rs` (column store, reading TSV and CSV, `GenomeView`), `src/sql.rs` (the SQLite
+virtual tables), `src/catalog.rs` (version 4, the table directory), `src/archive.rs` (writing tables in
+`build`, `append`, `subset`, `compact`; `verify`; unused space) and `src/main.rs` (commands), and in the
+Python module.
+
+1. `--list -` (stdin).
+2. Layer 1, the column store: writer with type inference, dictionaries, byte planes and decimal reals,
+   hardened reader; catalogue version 4 with the table directory; `--table`, `table add`, `table drop`,
+   `table export`, `table schema [--summary]`; `Archive.table` in the Python module; `info`, `verify`,
+   `compact`, `subset`. Tests: round trip of every type and NULL, both real encodings, version 3 still written
+   without tables, every single-byte change to a blob caught, and the table directory in the catalogue fuzz
+   (`tests/hostile.rs`).
 3. Layer 2, SQLite: the `genomes` and per-table virtual tables, `--where`, `--sql`, `gcompress sql`, the
-   lockdown of §5.6, `list --columns` with table columns.
-4. R232: add the GTDB metadata as table `gtdb` to the rebuilt archive with `table add`, and measure §5.5 and §6
-   again on the real thing.
+   lockdown of §5.6, `list --columns` with table columns; `Archive.accessions(where=…)`, `Archive.sql` and
+   `Archive.genomes(where=…)` in the Python module. `tests/cli.rs` covers the lifecycle: build with a table,
+   queries, `table add` from CSV with `--key`, `--merge`, `--replace --types`, subset, compact, removal, drop,
+   restore past a dropped blob, `append --table`, and a damaged blob.
+4. R232: measured on a copy of the R232 catalogue with sparse packs (§5.5, §6). The table is not yet in the
+   shared R232 archives, which are read-only here; adding it is one command:
+   `gcompress table add r232.gcz metadata bac120_metadata_r232.tsv.gz ar53_metadata_r232.tsv.gz`.
 
-## 10. Questions for you
+## 10. Decisions, and where the build differs from the draft
 
-1. Is SQLite's speed on whole-table work (2.4 s for a window function over all genomes, against 0.3 s with
-   DuckDB) acceptable for a 2.7 MB engine instead of a 50 MB one?
-2. Is TSV export enough for layer 1, now that the table inside is no longer Parquet? (Parquet export would add
-   the `parquet` crate: about 10–20 MB, estimated from the 19.8 MB probe that also held `arrow` kernels and `sqlparser`.)
-3. `--where` together with `--taxon` narrows the selection (§5.3). Is that the reading you expect?
-4. Name of the GTDB table in the R232 archive: `gtdb` (proposed), `meta` or `metadata`? Nothing in gCompress
-   depends on the name.
-5. Should `append` to a new release require a new table when the archive has one, so that metadata cannot
-   silently go stale against the new taxonomy?
+Your answers to the draft's questions:
+
+1. **SQLite's speed** on whole-table work (2.5 s for a window function over all genomes, against 0.3 s with
+   DuckDB) is acceptable for a 2.7 MB engine instead of a 50 MB one.
+2. **TSV export** is enough; no Parquet export. (`gcompress sql --csv` writes CSV.)
+3. **`--where` narrows** `--taxon`, `--genome` and `--list` (and `--sql`).
+4. **Nothing GTDB-specific, and the user names every table.** An archive can hold several tables, added over
+   time, so there is no default name; GTDB's table is called `metadata` in the examples.
+5. **`append` does not require a new table.** Keeping metadata in step with a release is the user's job.
+
+Where the build differs from the draft:
+
+- `table add` refuses an existing name unless `--replace` or `--merge` is given (the draft made `--replace`
+  the default).
+- Rows are stored in input order, not catalogue order (§4.2).
+- Integers and reals are stored in byte planes, reals as scaled decimals where exact (§4.1): 138.5 MB, not
+  the hoped-for "near Parquet's 122 MB".
+- A query reads the table's directory and then only the frames it decodes, each checked by its own xxh3,
+  instead of reading and checking the whole blob (§5.5).
+- `table schema genomes` lists the columns of `genomes`; `table export` takes `--columns` and `--no-header`.
+- There is no progress handler: Ctrl-C ends a query as it ends any command.

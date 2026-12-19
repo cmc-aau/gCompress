@@ -3,9 +3,11 @@
 //! As stored in an archive (version 3) it is a table of sections followed by the sections,
 //! each its own zstd frame: a head, the pack table, and the taxonomy strings and the genome
 //! table in chunks. The chunks are decompressed and parsed in parallel, and a genome chunk is
-//! laid out by column. Versions 1 and 2 are one zstd frame over a single record stream;
-//! they are still read.
+//! laid out by column. Version 4 adds a last section, the directory of the archive's tables
+//! of metadata (`crate::table`); an archive without tables is still written as version 3.
+//! Versions 1 and 2 are one zstd frame over a single record stream; they are still read.
 
+use crate::table::TableEntry;
 use crate::varint::{Reader, Writer};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -13,13 +15,15 @@ use std::collections::HashMap;
 
 pub const CATALOG_MAGIC: &[u8; 4] = b"GCZC";
 /// Version 1: no reference packs. Version 2 adds each pack's reference pack. Version 3 is the
-/// sectioned layout and adds free-form metadata.
+/// sectioned layout and adds free-form metadata. Version 4 adds the table directory.
 pub const CATALOG_VERSION: u8 = 3;
+pub const CATALOG_VERSION_TABLES: u8 = 4;
 
 const SEC_HEAD: u8 = 1;
 const SEC_PACKS: u8 = 2;
 const SEC_TAXA: u8 = 3;
 const SEC_GENOMES: u8 = 4;
+const SEC_TABLES: u8 = 5;
 /// Entries per taxonomy and per genome chunk.
 const TAXA_CHUNK: usize = 16_384;
 const GENOME_CHUNK: usize = 32_768;
@@ -70,6 +74,8 @@ pub struct Catalog {
     pub taxa: Vec<String>,
     pub packs: Vec<PackEntry>,
     pub genomes: Vec<GenomeEntry>,
+    /// Tables of per-genome metadata (catalogue version 4).
+    pub tables: Vec<TableEntry>,
 }
 
 /// Compress sections and put the section table in front: the stored form of a catalogue.
@@ -79,7 +85,11 @@ pub fn pack_sections(sections: &[(u8, u64, Vec<u8>)]) -> Result<Vec<u8>> {
     let packed: Vec<Vec<u8>> = sections.par_iter().map(|(_, _, raw)| zstd::bulk::compress(raw, SECTION_LEVEL)).collect::<std::io::Result<_>>()?;
     let mut w = Writer::new();
     w.fixed(CATALOG_MAGIC);
-    w.u8(CATALOG_VERSION);
+    w.u8(if sections.iter().any(|s| s.0 == SEC_TABLES) {
+        CATALOG_VERSION_TABLES
+    } else {
+        CATALOG_VERSION
+    });
     w.uvar(sections.len() as u64);
     for ((kind, items, _), z) in sections.iter().zip(&packed) {
         w.u8(*kind);
@@ -176,6 +186,13 @@ impl Catalog {
             }
             sections.push((SEC_GENOMES, chunk.len() as u64, w.buf));
         }
+        if !self.tables.is_empty() {
+            let mut w = Writer::new();
+            for t in &self.tables {
+                t.write(&mut w);
+            }
+            sections.push((SEC_TABLES, self.tables.len() as u64, w.buf));
+        }
         sections
     }
 
@@ -188,7 +205,7 @@ impl Catalog {
         let mut r = Reader::new(data);
         r.fixed(4)?;
         let v = r.u8()?;
-        if v != CATALOG_VERSION {
+        if v != CATALOG_VERSION && v != CATALOG_VERSION_TABLES {
             bail!("unsupported catalogue version {v}");
         }
         // the section table: kind, items, stored length (3 bytes at least per section)
@@ -210,6 +227,15 @@ impl Catalog {
         if !r.is_empty() {
             bail!("trailing bytes in catalogue");
         }
+        // version 4 ends with the table directory
+        let table_sec = if v == CATALOG_VERSION_TABLES {
+            match sections.pop() {
+                Some((SEC_TABLES, items, z)) => Some((items, z)),
+                _ => bail!("unexpected catalogue sections"),
+            }
+        } else {
+            None
+        };
         let kinds: Vec<u8> = sections.iter().map(|s| s.0).collect();
         let n_taxa_sec = kinds.iter().filter(|&&k| k == SEC_TAXA).count();
         let n_gen_sec = kinds.iter().filter(|&&k| k == SEC_GENOMES).count();
@@ -337,6 +363,24 @@ impl Catalog {
             Ok(())
         })?;
         c.genomes = genomes;
+        if let Some((items, z)) = table_sec {
+            let raw = unzstd(z)?;
+            let mut r = Reader::new(&raw);
+            // an entry takes 20 bytes at least
+            if items == 0 || items > (raw.len() / 20) as u64 {
+                bail!("catalogue table directory holds fewer entries than it claims");
+            }
+            for _ in 0..items {
+                c.tables.push(TableEntry::read(&mut r)?);
+            }
+            if !r.is_empty() {
+                bail!("trailing bytes in catalogue table directory");
+            }
+            let mut names = std::collections::HashSet::new();
+            if let Some(t) = c.tables.iter().find(|t| !names.insert(t.name.as_str())) {
+                bail!("catalogue names table {} twice", t.name);
+            }
+        }
         Ok(c)
     }
 
@@ -517,7 +561,14 @@ pub fn nested_dir(accession: &str) -> Option<String> {
     let (prefix, rest) = accession.split_once('_')?;
     let digits = rest.split('.').next()?;
     let ok = prefix.len() == 3 && prefix.bytes().all(|b| b.is_ascii_uppercase()) && digits.len() == 9 && digits.bytes().all(|b| b.is_ascii_digit());
-    ok.then(|| format!("{prefix}/{}/{}/{}", &digits[..3], &digits[3..6], &digits[6..]))
+    ok.then(|| {
+        format!(
+            "{prefix}/{}/{}/{}",
+            &digits[..3],
+            &digits[3..6],
+            &digits[6..]
+        )
+    })
 }
 
 pub fn normalize_accession(a: &str) -> &str {
@@ -541,6 +592,7 @@ mod tests {
             created: "now".into(),
             params: "p".into(),
             meta: vec![],
+            tables: vec![],
             taxa: vec![
                 "d__Bacteria;p__P;c__C;o__O;f__F;g__Escherichia;s__Escherichia coli".into(),
                 "d__Bacteria;p__P;c__C;o__O;f__F;g__Escherichia_A;s__Escherichia_A sp1".into(),
@@ -598,7 +650,20 @@ mod tests {
                 raw_mode: i % 11 == 0,
             })
             .collect();
-        Catalog { version: 0, tool_version: "gcompress 9".into(), created: "2026".into(), params: "p=1".into(), meta: vec![("release".into(), "R232".into()), ("note".into(), "a b = c".into())], taxa, packs, genomes }
+        Catalog {
+            version: 0,
+            tool_version: "gcompress 9".into(),
+            created: "2026".into(),
+            params: "p=1".into(),
+            meta: vec![
+                ("release".into(), "R232".into()),
+                ("note".into(), "a b = c".into()),
+            ],
+            taxa,
+            packs,
+            genomes,
+            tables: vec![],
+        }
     }
 
     #[test]
@@ -609,7 +674,61 @@ mod tests {
             let stored = c.to_stored().unwrap();
             let d = Catalog::from_stored(&stored).unwrap();
             assert_eq!(d.version, 3);
-            assert_eq!(format!("{:?}", (&d.tool_version, &d.created, &d.params, &d.meta, &d.taxa, &d.packs, &d.genomes)), format!("{:?}", (&c.tool_version, &c.created, &c.params, &c.meta, &c.taxa, &c.packs, &c.genomes)), "{n} genomes");
+            // with a table, version 4, read back the same
+            let mut t = c.clone();
+            t.tables.push(crate::table::TableEntry {
+                name: "meta".into(),
+                offset: 16,
+                len: 100,
+                xxh3: 5,
+                rows: n as u64,
+                columns: vec![
+                    crate::table::ColumnInfo {
+                        name: "accession".into(),
+                        ty: crate::table::ColType::Text,
+                        nulls: 0,
+                    },
+                    crate::table::ColumnInfo {
+                        name: "x".into(),
+                        ty: crate::table::ColType::Boolean(2),
+                        nulls: 3,
+                    },
+                ],
+                source: "a.tsv".into(),
+                added: "2026".into(),
+            });
+            let st = t.to_stored().unwrap();
+            assert_eq!(st[4], 4);
+            let dt = Catalog::from_stored(&st).unwrap();
+            assert_eq!((dt.version, &dt.tables), (4, &t.tables));
+            assert_eq!(dt.genomes.len(), n);
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    (
+                        &d.tool_version,
+                        &d.created,
+                        &d.params,
+                        &d.meta,
+                        &d.taxa,
+                        &d.packs,
+                        &d.genomes
+                    )
+                ),
+                format!(
+                    "{:?}",
+                    (
+                        &c.tool_version,
+                        &c.created,
+                        &c.params,
+                        &c.meta,
+                        &c.taxa,
+                        &c.packs,
+                        &c.genomes
+                    )
+                ),
+                "{n} genomes"
+            );
             // the layout older builds wrote reads back the same, without the metadata
             let old = Catalog::from_stored(&zstd::bulk::compress(&c.serialize(), 3).unwrap()).unwrap();
             assert_eq!(old.version, if c.packs.iter().any(|p| p.ref_pack.is_some()) { 2 } else { 1 });

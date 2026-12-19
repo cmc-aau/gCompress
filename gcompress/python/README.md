@@ -35,6 +35,27 @@ ar.fetch("GCF_000005845.2", "NC_000913.3", 1001, 2000)   # str; positions from 1
 ar.fetch("GCF_000005845.2", "NC_000913.3")               # the whole contig
 ```
 
+Tables of per-genome metadata (`gcompress table add`, `build --table`) and SQL over them, as on
+the command line (`--where`, `gcompress sql`):
+
+```python
+ar.tables                                  # ["metadata"]
+t = ar.table("metadata")                   # a Table; columns are decoded when first used
+t.columns                                  # ["accession", "checkm2_completeness", ...]
+t["checkm2_completeness"]                  # list: int, float, bool, str (dates as "YYYY-MM-DD"), None if missing
+t.to_dict(), t.to_pandas(), t.to_polars()  # all, or columns=[...]; pandas or polars if installed
+
+ar.accessions(where="checkm2_completeness >= 95 AND ncbi_country LIKE 'Denmark%'")
+ar.accessions(taxon="g__Escherichia", where="contigs = 1")   # `where` narrows `taxon`
+for accession, taxonomy, fasta in ar.genomes(taxon="g__Escherichia", where="checkm2_completeness >= 99"):
+    ...
+ar.sql("SELECT genus, count(*) AS n FROM genomes GROUP BY genus ORDER BY n DESC").to_pandas()
+```
+
+`where` and `sql` see the table `genomes`, a row per genome with the catalogue's columns
+(`accession`, `bases`, `contigs`, `genus`, ...) and every table's, and each table by its own name.
+A bad query raises `ValueError`.
+
 A missing accession raises `KeyError`, a bad region `ValueError`, a file that cannot be opened
 `OSError`, and damage found while decoding `RuntimeError`.
 

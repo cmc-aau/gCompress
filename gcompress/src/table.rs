@@ -1,0 +1,1823 @@
+//! Tables of per-genome metadata: reading TSV and CSV files, the column store an archive keeps
+//! them in, and the genome view that joins them to the catalogue (docs/METADATA.md).
+//!
+//! A table is stored as one blob between the packs and the catalogue, and named in the
+//! catalogue's table directory ([`TableEntry`]):
+//!
+//! ```text
+//! "GCZT" | u8 version | uvar rows | uvar columns
+//! per column: str name | u8 type | uvar missing values | uvar stored length | u64le xxh3
+//! per column: its stored bytes, one zstd frame
+//! ```
+//!
+//! Column 0 is the key, `accession`. Inside a frame: a flag byte (bit 0: some values are
+//! missing), then if so a presence bitmap (one bit per row, set where a value is present),
+//! then the present values:
+//!
+//! - integer, boolean (0/1) and date (days since 1970-01-01): zigzag-encoded, as *byte
+//!   planes*: a width byte (the bytes the largest value needs), then the lowest byte of every
+//!   value, then the next byte of every value, and so on. Planes put bytes of similar entropy
+//!   together, which zstd compresses better than varints.
+//! - real: a mode byte. Mode 1, when every value is a decimal with at most 15 digits after
+//!   the point (as numbers read from text are): the number of digits k, then the values times
+//!   10^k as integers, in byte planes. Mode 0: the IEEE 754 bits, in byte planes.
+//! - text: a mode byte, then either the length of every value and their bytes (mode 0), or a
+//!   dictionary (count, lengths, bytes) and the dictionary index of every value (mode 1).
+//!
+//! Every count and length is checked against the bytes that hold it before anything is
+//! allocated, as in the catalogue and pack readers (DESIGN §19.1).
+
+use crate::archive::Archive;
+use crate::catalog::normalize_accession;
+use crate::varint::{Reader, Writer};
+use anyhow::{anyhow, bail, Context, Result};
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use xxhash_rust::xxh3::xxh3_64;
+
+pub const TABLE_MAGIC: &[u8; 4] = b"GCZT";
+const TABLE_VERSION: u8 = 1;
+/// zstd level of the column frames.
+const COLUMN_LEVEL: i32 = 19;
+/// Columns are encoded on this many threads at most: each holds a column and a zstd context,
+/// so memory grows with threads while time hardly does past this (R232's 1.2 GB table: 3.2 GB
+/// and 44 s on 8 threads, 4.2 GB and 35 s on 16, 7.0 GB and 33 s on 96).
+const ENCODE_THREADS: usize = 16;
+/// Upper bound on a decompressed column frame.
+const MAX_COLUMN_BYTES: u64 = 1 << 31;
+/// Cells read as a missing value (NULL).
+pub const NULL_SPELLINGS: [&str; 4] = ["", "none", "NA", "N/A"];
+/// The spellings of true and false a boolean column may use; the column keeps its own.
+const BOOL_SPELLINGS: [(&str, &str); 7] = [("t", "f"), ("true", "false"), ("True", "False"), ("TRUE", "FALSE"), ("yes", "no"), ("Yes", "No"), ("YES", "NO")];
+/// Name of the key column, and of the virtual table over the catalogue.
+pub const KEY: &str = "accession";
+pub const GENOMES: &str = "genomes";
+
+fn is_null(s: &str) -> bool {
+    NULL_SPELLINGS.contains(&s)
+}
+
+// ---------------------------------------------------------------------------------------------
+// types and the table directory
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColType {
+    Integer,
+    Real,
+    /// With the index of its spelling in [`BOOL_SPELLINGS`].
+    Boolean(u8),
+    Date,
+    Text,
+}
+
+impl ColType {
+    pub fn code(self) -> u8 {
+        match self {
+            ColType::Integer => 1,
+            ColType::Real => 2,
+            ColType::Date => 3,
+            ColType::Text => 4,
+            ColType::Boolean(k) => 16 + k,
+        }
+    }
+
+    pub fn from_code(c: u8) -> Result<ColType> {
+        Ok(match c {
+            1 => ColType::Integer,
+            2 => ColType::Real,
+            3 => ColType::Date,
+            4 => ColType::Text,
+            c if (16..16 + BOOL_SPELLINGS.len() as u8).contains(&c) => ColType::Boolean(c - 16),
+            _ => bail!("unknown column type {c}"),
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ColType::Integer => "integer",
+            ColType::Real => "real",
+            ColType::Boolean(_) => "boolean",
+            ColType::Date => "date",
+            ColType::Text => "text",
+        }
+    }
+
+    /// A type named on the command line (`--types col=TYPE`). A boolean takes its spelling
+    /// from the data, so it is given here with spelling 0.
+    pub fn parse(s: &str) -> Result<ColType> {
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "integer" | "int" => ColType::Integer,
+            "real" | "float" | "double" => ColType::Real,
+            "boolean" | "bool" => ColType::Boolean(0),
+            "date" => ColType::Date,
+            "text" | "string" => ColType::Text,
+            other => bail!("unknown type {other:?} (known: integer, real, boolean, date, text)"),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnInfo {
+    pub name: String,
+    pub ty: ColType,
+    /// Rows where the value is missing.
+    pub nulls: u64,
+}
+
+/// A table as the catalogue's table directory names it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TableEntry {
+    pub name: String,
+    pub offset: u64,
+    pub len: u64,
+    pub xxh3: u64,
+    pub rows: u64,
+    pub columns: Vec<ColumnInfo>,
+    /// Where it came from: the files read.
+    pub source: String,
+    /// When it was added (ISO 8601, UTC).
+    pub added: String,
+}
+
+impl TableEntry {
+    pub fn write(&self, w: &mut Writer) {
+        w.str(&self.name);
+        w.uvar(self.offset);
+        w.uvar(self.len);
+        w.u64le(self.xxh3);
+        w.uvar(self.rows);
+        w.uvar(self.columns.len() as u64);
+        for c in &self.columns {
+            w.str(&c.name);
+            w.u8(c.ty.code());
+            w.uvar(c.nulls);
+        }
+        w.str(&self.source);
+        w.str(&self.added);
+    }
+
+    pub fn read(r: &mut Reader) -> Result<TableEntry> {
+        let mut t = TableEntry { name: r.str()?, offset: r.uvar()?, len: r.uvar()?, xxh3: r.u64le()?, rows: r.uvar()?, ..Default::default() };
+        // a column takes 3 bytes at least: name length, type, missing count
+        let n = r.count(3)?;
+        for _ in 0..n {
+            t.columns.push(ColumnInfo { name: r.str()?, ty: ColType::from_code(r.u8()?)?, nulls: r.uvar()? });
+        }
+        t.source = r.str()?;
+        t.added = r.str()?;
+        check_table_name(&t.name)?;
+        if t.columns.first().is_none_or(|c| c.name != KEY) {
+            bail!("table {}: the first column is not `{KEY}`", t.name);
+        }
+        Ok(t)
+    }
+}
+
+/// A table name is a lowercase SQL identifier: letters, digits and `_`, starting with a letter.
+/// `genomes` is taken by the virtual table over the catalogue.
+pub fn check_table_name(name: &str) -> Result<()> {
+    let ok = name.len() <= 64
+        && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !name.starts_with("sqlite_");
+    if !ok {
+        bail!("invalid table name {name:?}: use lowercase letters, digits and '_', starting with a letter");
+    }
+    if name == GENOMES {
+        bail!("the table name `{GENOMES}` is taken (it names the catalogue in SQL)");
+    }
+    Ok(())
+}
+
+/// A table ready to be written into an archive: its directory entry (offset not yet set) and
+/// its blob.
+pub struct NewTable {
+    pub entry: TableEntry,
+    pub blob: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// decoded columns
+
+/// Strings stored end to end.
+#[derive(Clone, Default, Debug)]
+pub struct Strings {
+    data: String,
+    ends: Vec<usize>,
+}
+
+impl Strings {
+    fn push(&mut self, s: &str) {
+        self.data.push_str(s);
+        self.ends.push(self.data.len());
+    }
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+    pub fn get(&self, i: usize) -> &str {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.data[start..self.ends[i]]
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Values {
+    /// Integers, booleans (0/1) and dates (days since 1970-01-01), one per row.
+    Int(Vec<i64>),
+    Real(Vec<f64>),
+    /// The distinct strings, and for every row the index of its string.
+    Text(Strings, Vec<u32>),
+}
+
+/// One column, decoded: a value for every row, and which rows have none.
+#[derive(Clone, Debug)]
+pub struct Column {
+    pub ty: ColType,
+    /// `true` where the value is missing; empty when none is.
+    missing: Vec<bool>,
+    pub values: Values,
+}
+
+/// One value of a column, typed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cell<'a> {
+    Null,
+    Int(i64),
+    Real(f64),
+    Bool(bool),
+    /// Days since 1970-01-01.
+    Date(i64),
+    Text(&'a str),
+    Owned(String),
+}
+
+impl Column {
+    pub fn len(&self) -> usize {
+        match &self.values {
+            Values::Int(v) => v.len(),
+            Values::Real(v) => v.len(),
+            Values::Text(_, v) => v.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn is_null(&self, row: usize) -> bool {
+        !self.missing.is_empty() && self.missing[row]
+    }
+    pub fn null_count(&self) -> u64 {
+        self.missing.iter().filter(|&&m| m).count() as u64
+    }
+
+    pub fn cell(&self, row: usize) -> Cell<'_> {
+        if self.is_null(row) {
+            return Cell::Null;
+        }
+        match (&self.values, self.ty) {
+            (Values::Int(v), ColType::Boolean(_)) => Cell::Bool(v[row] != 0),
+            (Values::Int(v), ColType::Date) => Cell::Date(v[row]),
+            (Values::Int(v), _) => Cell::Int(v[row]),
+            (Values::Real(v), _) => Cell::Real(v[row]),
+            (Values::Text(s, idx), _) => Cell::Text(s.get(idx[row] as usize)),
+        }
+    }
+
+    /// The value as text, as `table export` writes it; nothing for a missing value.
+    pub fn write_text(&self, row: usize, out: &mut String) {
+        use std::fmt::Write;
+        match self.cell(row) {
+            Cell::Null => {}
+            Cell::Int(v) => {
+                let _ = write!(out, "{v}");
+            }
+            Cell::Real(v) => write_real(v, out),
+            Cell::Bool(b) => {
+                let (t, f) = match self.ty {
+                    ColType::Boolean(k) => BOOL_SPELLINGS[k as usize],
+                    _ => ("t", "f"),
+                };
+                out.push_str(if b { t } else { f });
+            }
+            Cell::Date(d) => out.push_str(&format_date(d)),
+            Cell::Text(s) => out.push_str(s),
+            Cell::Owned(s) => out.push_str(&s),
+        }
+    }
+
+    /// The rows `keep`, in that order.
+    fn take(&self, keep: &[u32]) -> Column {
+        let missing = if self.missing.is_empty() { Vec::new() } else { keep.iter().map(|&r| self.missing[r as usize]).collect() };
+        let values = match &self.values {
+            Values::Int(v) => Values::Int(keep.iter().map(|&r| v[r as usize]).collect()),
+            Values::Real(v) => Values::Real(keep.iter().map(|&r| v[r as usize]).collect()),
+            Values::Text(s, idx) => Values::Text(s.clone(), keep.iter().map(|&r| idx[r as usize]).collect()),
+        };
+        Column { ty: self.ty, missing, values }
+    }
+}
+
+/// A real as text: the shortest form that reads back as the same number, in exponent form
+/// only when it is very large or very small.
+pub fn write_real(v: f64, out: &mut String) {
+    use std::fmt::Write;
+    let a = v.abs();
+    if a != 0.0 && !(1e-6..1e16).contains(&a) {
+        let _ = write!(out, "{v:e}");
+    } else {
+        let _ = write!(out, "{v}");
+    }
+}
+
+/// Days since 1970-01-01 of a valid date `YYYY-MM-DD`.
+pub fn parse_date(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<i64> { b[r.clone()].iter().all(u8::is_ascii_digit).then(|| s[r].parse().ok()).flatten() };
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days_in = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !(1..=12).contains(&m) || d < 1 || d > days_in[m as usize - 1] {
+        return None;
+    }
+    // days from civil (H. Hinnant)
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+pub fn format_date(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+// ---------------------------------------------------------------------------------------------
+// type inference and parsing of cells
+
+/// An integer as written by a program: an optional '-', no leading zeros, fits 64 bits.
+fn parse_int(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) || (digits.len() > 1 && digits.starts_with('0')) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// A decimal number: digits, '.', an exponent and signs only (so not "inf" or "nan"), and no
+/// leading zeros (so "007" stays text, as an identifier would).
+fn parse_real(s: &str) -> Option<f64> {
+    if !s.bytes().any(|b| b.is_ascii_digit()) || !s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-')) {
+        return None;
+    }
+    let b = s.trim_start_matches(['-', '+']).as_bytes();
+    if b.len() > 1 && b[0] == b'0' && b[1].is_ascii_digit() {
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn bool_spelling(s: &str) -> Option<(u8, bool)> {
+    BOOL_SPELLINGS.iter().enumerate().find_map(|(k, (t, f))| (s == *t).then_some((k as u8, true)).or((s == *f).then_some((k as u8, false))))
+}
+
+/// The type of a column from all its values: integer, else real, else boolean, else date,
+/// else text. A column with no values is text.
+fn infer(cells: &[&str]) -> ColType {
+    let (mut int, mut real, mut date) = (true, true, true);
+    let mut boolean: Option<u8> = None;
+    let mut bool_ok = true;
+    let mut any = false;
+    for s in cells.iter().filter(|s| !is_null(s)) {
+        any = true;
+        int = int && parse_int(s).is_some();
+        real = real && (int || parse_real(s).is_some());
+        date = date && parse_date(s).is_some();
+        if bool_ok {
+            match (bool_spelling(s), boolean) {
+                (Some((k, _)), None) => boolean = Some(k),
+                (Some((k, _)), Some(b)) if k == b => {}
+                _ => bool_ok = false,
+            }
+        }
+        if !int && !real && !date && !bool_ok {
+            return ColType::Text;
+        }
+    }
+    match () {
+        _ if !any => ColType::Text,
+        _ if int => ColType::Integer,
+        _ if real => ColType::Real,
+        _ if bool_ok => ColType::Boolean(boolean.unwrap_or(0)),
+        _ if date => ColType::Date,
+        _ => ColType::Text,
+    }
+}
+
+/// Parse the cells of a column as `ty`. `rows` gives the input row of each cell, for errors.
+fn parse_column(name: &str, ty: ColType, cells: &[&str], rows: &dyn Fn(usize) -> String) -> Result<Column> {
+    let n = cells.len();
+    let missing: Vec<bool> = cells.iter().map(|s| is_null(s)).collect();
+    let missing = if missing.iter().any(|&m| m) { missing } else { Vec::new() };
+    let bad = |i: usize| {
+        anyhow!(
+            "column {name:?}, {}: {:?} is not {}",
+            rows(i),
+            cells[i],
+            match ty {
+                ColType::Integer => "an integer",
+                ColType::Real => "a number",
+                ColType::Boolean(_) => "a boolean (t/f, true/false or yes/no, spelt the same way throughout)",
+                ColType::Date => "a date (YYYY-MM-DD)",
+                ColType::Text => "text",
+            }
+        )
+    };
+    let present = |i: usize| missing.is_empty() || !missing[i];
+    let (ty, values) = match ty {
+        ColType::Integer | ColType::Date => {
+            let mut v = vec![0i64; n];
+            for i in (0..n).filter(|&i| present(i)) {
+                v[i] = if ty == ColType::Date { parse_date(cells[i]) } else { parse_int(cells[i]) }.ok_or_else(|| bad(i))?;
+            }
+            (ty, Values::Int(v))
+        }
+        ColType::Real => {
+            let mut v = vec![0f64; n];
+            for i in (0..n).filter(|&i| present(i)) {
+                v[i] = parse_real(cells[i]).ok_or_else(|| bad(i))?;
+            }
+            (ty, Values::Real(v))
+        }
+        ColType::Boolean(_) => {
+            let mut v = vec![0i64; n];
+            let mut spelling = None;
+            for i in (0..n).filter(|&i| present(i)) {
+                let (k, b) = bool_spelling(cells[i]).ok_or_else(|| bad(i))?;
+                if *spelling.get_or_insert(k) != k {
+                    return Err(bad(i));
+                }
+                v[i] = i64::from(b);
+            }
+            (ColType::Boolean(spelling.unwrap_or(0)), Values::Int(v))
+        }
+        ColType::Text => {
+            let mut s = Strings::default();
+            let mut ids: HashMap<&str, u32> = HashMap::new();
+            let mut idx = vec![0u32; n];
+            for i in (0..n).filter(|&i| present(i)) {
+                idx[i] = *ids.entry(cells[i]).or_insert_with(|| {
+                    s.push(cells[i]);
+                    (s.len() - 1) as u32
+                });
+            }
+            (ty, Values::Text(s, idx))
+        }
+    };
+    Ok(Column { ty, missing, values })
+}
+
+// ---------------------------------------------------------------------------------------------
+// encoding
+
+/// Powers of ten, all exact as doubles.
+const POW10: [f64; 16] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15];
+
+/// Values as byte planes: the width in bytes, then byte 0 of every value, byte 1 of every value...
+fn write_planes(w: &mut Writer, vals: &[u64]) {
+    let width = vals.iter().map(|v| (64 - v.leading_zeros()).div_ceil(8)).max().unwrap_or(0) as usize;
+    w.u8(width as u8);
+    let mut plane = vec![0u8; vals.len()];
+    for k in 0..width {
+        for (p, v) in plane.iter_mut().zip(vals) {
+            *p = (v >> (8 * k)) as u8;
+        }
+        w.fixed(&plane);
+    }
+}
+
+fn read_planes(r: &mut Reader, n: usize) -> Result<Vec<u64>> {
+    let width = r.u8()? as usize;
+    if width > 8 {
+        bail!("byte planes {width} wide");
+    }
+    let bytes = r.fixed(n.checked_mul(width).context("planes overflow")?)?;
+    let mut out = vec![0u64; n];
+    for k in 0..width {
+        for (o, &b) in out.iter_mut().zip(&bytes[k * n..(k + 1) * n]) {
+            *o |= u64::from(b) << (8 * k);
+        }
+    }
+    Ok(out)
+}
+
+/// The digits after the point that every value needs, if each is `n / 10^k` for an integer
+/// `n` below 2^53, read back exactly.
+fn decimal_digits(vals: &[f64]) -> Option<usize> {
+    (0..POW10.len()).find(|&k| {
+        vals.iter().all(|&v| {
+            let n = (v * POW10[k]).round();
+            // through i64, as the decoder does: -0.0 comes back as 0.0, so it is not taken
+            n.abs() < 9_007_199_254_740_992.0 && ((n as i64) as f64 / POW10[k]).to_bits() == v.to_bits()
+        })
+    })
+}
+
+fn zigzag(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+fn unzigzag(v: u64) -> i64 {
+    ((v >> 1) as i64) ^ -((v & 1) as i64)
+}
+
+/// A column's frame before compression.
+fn encode_column(c: &Column) -> Vec<u8> {
+    let mut w = Writer::new();
+    let n = c.len();
+    let has_missing = c.missing.iter().any(|&m| m);
+    w.u8(u8::from(has_missing));
+    if has_missing {
+        let mut bits = vec![0u8; n.div_ceil(8)];
+        for (i, &m) in c.missing.iter().enumerate() {
+            if !m {
+                bits[i / 8] |= 1 << (i % 8);
+            }
+        }
+        w.fixed(&bits);
+    }
+    let rows = (0..n).filter(|&i| !c.is_null(i));
+    match &c.values {
+        Values::Int(v) => write_planes(&mut w, &rows.map(|i| zigzag(v[i])).collect::<Vec<_>>()),
+        Values::Real(v) => {
+            let vals: Vec<f64> = rows.map(|i| v[i]).collect();
+            match decimal_digits(&vals) {
+                Some(k) => {
+                    w.u8(1);
+                    w.u8(k as u8);
+                    write_planes(&mut w, &vals.iter().map(|&x| zigzag((x * POW10[k]).round() as i64)).collect::<Vec<_>>());
+                }
+                None => {
+                    w.u8(0);
+                    write_planes(&mut w, &vals.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+                }
+            }
+        }
+        Values::Text(s, idx) => {
+            let rows: Vec<usize> = rows.collect();
+            // a dictionary when values repeat: fewer than a quarter are distinct
+            let mut used = vec![false; s.len()];
+            rows.iter().for_each(|&i| used[idx[i] as usize] = true);
+            let distinct = used.iter().filter(|&&u| u).count();
+            if distinct * 4 < rows.len() {
+                // only the strings in use, numbered in order of first use
+                let mut new_id = vec![u32::MAX; s.len()];
+                let mut dict: Vec<u32> = Vec::with_capacity(distinct);
+                for &i in &rows {
+                    let k = idx[i] as usize;
+                    if new_id[k] == u32::MAX {
+                        new_id[k] = dict.len() as u32;
+                        dict.push(k as u32);
+                    }
+                }
+                w.u8(1);
+                w.uvar(dict.len() as u64);
+                dict.iter().for_each(|&k| w.uvar(s.get(k as usize).len() as u64));
+                dict.iter().for_each(|&k| w.fixed(s.get(k as usize).as_bytes()));
+                rows.iter().for_each(|&i| w.uvar(u64::from(new_id[idx[i] as usize])));
+            } else {
+                w.u8(0);
+                rows.iter().for_each(|&i| w.uvar(s.get(idx[i] as usize).len() as u64));
+                rows.iter().for_each(|&i| w.fixed(s.get(idx[i] as usize).as_bytes()));
+            }
+        }
+    }
+    w.buf
+}
+
+/// A column, encoded and compressed, with its directory entry.
+fn frame(name: &str, c: &Column) -> Result<(ColumnInfo, Vec<u8>)> {
+    let z = zstd::bulk::compress(&encode_column(c), COLUMN_LEVEL)?;
+    Ok((ColumnInfo { name: name.to_string(), ty: c.ty, nulls: c.null_count() }, z))
+}
+
+/// Run `f` on a pool of at most [`ENCODE_THREADS`] threads.
+fn encode_pool<T: Send>(f: impl FnOnce() -> T + Send) -> Result<T> {
+    let n = rayon::current_num_threads().min(ENCODE_THREADS);
+    Ok(rayon::ThreadPoolBuilder::new().num_threads(n).build()?.install(f))
+}
+
+/// The blob of a table whose column 0 is the key, and its directory entry.
+fn encode_table(name: &str, names: &[String], cols: &[Column], source: &str) -> Result<NewTable> {
+    let rows = cols.first().map_or(0, |c| c.len());
+    let parts: Vec<(ColumnInfo, Vec<u8>)> = encode_pool(|| names.par_iter().zip(cols).map(|(n, c)| frame(n, c)).collect::<Result<_>>())??;
+    assemble(name, rows, parts, source)
+}
+
+fn assemble(name: &str, rows: usize, parts: Vec<(ColumnInfo, Vec<u8>)>, source: &str) -> Result<NewTable> {
+    let mut w = Writer::new();
+    w.fixed(TABLE_MAGIC);
+    w.u8(TABLE_VERSION);
+    w.uvar(rows as u64);
+    w.uvar(parts.len() as u64);
+    let mut columns = Vec::with_capacity(parts.len());
+    let mut frames = Vec::with_capacity(parts.len());
+    for (info, z) in parts {
+        w.str(&info.name);
+        w.u8(info.ty.code());
+        w.uvar(info.nulls);
+        w.uvar(z.len() as u64);
+        w.u64le(xxh3_64(&z));
+        columns.push(info);
+        frames.push(z);
+    }
+    for z in &frames {
+        w.fixed(z);
+    }
+    let blob = w.buf;
+    let entry =
+        TableEntry { name: name.to_string(), offset: 0, len: blob.len() as u64, xxh3: xxh3_64(&blob), rows: rows as u64, columns, source: source.to_string(), added: crate::timestamp::now_iso() };
+    Ok(NewTable { entry, blob })
+}
+
+// ---------------------------------------------------------------------------------------------
+// decoding
+
+struct StoredColumn {
+    name: String,
+    ty: ColType,
+    nulls: u64,
+    start: usize,
+    len: usize,
+    xxh3: u64,
+}
+
+/// A hasher for string keys: xxh3, much faster than the default for a million accessions.
+#[derive(Clone, Copy, Default)]
+pub struct FastHash;
+
+impl std::hash::BuildHasher for FastHash {
+    type Hasher = FastHasher;
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher(0)
+    }
+}
+
+pub struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = xxhash_rust::xxh3::xxh3_64_with_seed(bytes, self.0);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Where a table's column frames are: in memory, or in the archive at an offset.
+enum Frames {
+    Mem(Vec<u8>),
+    File(std::fs::File, u64),
+}
+
+/// A table's blob, its directory parsed; columns are decoded on demand.
+pub struct StoredTable {
+    frames: Frames,
+    pub rows: usize,
+    cols: Vec<StoredColumn>,
+}
+
+impl StoredTable {
+    /// Parse a blob. `max_rows` bounds the rows it may claim: a table has a row for a genome
+    /// of the archive at most, so the number of genomes in its packs.
+    pub fn parse(bytes: Vec<u8>, max_rows: u64) -> Result<StoredTable> {
+        let (rows, cols) = Self::directory(&bytes, bytes.len() as u64, max_rows)?;
+        Ok(StoredTable { frames: Frames::Mem(bytes), rows, cols })
+    }
+
+    /// The blob of `len` bytes at `offset` in `file`, reading only its directory now and each
+    /// column's frame when it is decoded. The checksum over the whole blob is not checked:
+    /// each frame has its own, and the caller compares the directory with the catalogue's.
+    pub fn open(file: std::fs::File, offset: u64, len: u64, max_rows: u64) -> Result<StoredTable> {
+        use std::os::unix::fs::FileExt;
+        let mut want = len.min(64 << 10);
+        loop {
+            let mut head = vec![0u8; want as usize];
+            file.read_exact_at(&mut head, offset)?;
+            match Self::directory(&head, len, max_rows) {
+                Ok((rows, cols)) => return Ok(StoredTable { frames: Frames::File(file, offset), rows, cols }),
+                // a directory longer than what was read: read more
+                Err(_) if want < len => want = len.min(want * 16),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Parse the directory at the start of `head`, the first bytes of a blob of `len` bytes.
+    fn directory(head: &[u8], len: u64, max_rows: u64) -> Result<(usize, Vec<StoredColumn>)> {
+        let mut r = Reader::new(head);
+        if r.fixed(4)? != TABLE_MAGIC {
+            bail!("not a table");
+        }
+        let v = r.u8()?;
+        if v != TABLE_VERSION {
+            bail!("unsupported table version {v}");
+        }
+        let rows = r.uvar()?;
+        if rows > max_rows || rows >= u64::from(u32::MAX) {
+            bail!("table claims {rows} rows, more than the archive has genomes");
+        }
+        // a column's directory entry takes 12 bytes at least
+        let n = r.count(12)?;
+        let mut cols = Vec::with_capacity(n);
+        let mut total = 0u64;
+        for _ in 0..n {
+            let (name, ty, nulls, len, xxh3) = (r.str()?, ColType::from_code(r.u8()?)?, r.uvar()?, r.uvar()?, r.u64le()?);
+            if nulls > rows {
+                bail!("column {name}: more missing values than rows");
+            }
+            total = total.checked_add(len).context("column lengths overflow")?;
+            cols.push(StoredColumn { name, ty, nulls, start: 0, len: len as usize, xxh3 });
+        }
+        if Some(total) != len.checked_sub(r.pos() as u64) {
+            bail!("column lengths do not add up to the blob");
+        }
+        let mut at = r.pos();
+        for c in cols.iter_mut() {
+            c.start = at;
+            at += c.len;
+        }
+        if cols.first().is_none_or(|c| c.name != KEY || c.ty != ColType::Text || c.nulls != 0) {
+            bail!("the first column is not a complete `{KEY}` column");
+        }
+        let mut seen = HashSet::new();
+        if let Some(c) = cols.iter().find(|c| !seen.insert(c.name.as_str())) {
+            bail!("column {} appears twice", c.name);
+        }
+        Ok((rows as usize, cols))
+    }
+
+    /// Whether the directory says what the catalogue's entry for the table says.
+    pub fn matches(&self, e: &TableEntry) -> bool {
+        self.rows as u64 == e.rows && self.cols.len() == e.columns.len() && self.cols.iter().zip(&e.columns).all(|(c, i)| c.name == i.name && c.ty == i.ty && c.nulls == i.nulls)
+    }
+
+    pub fn n_columns(&self) -> usize {
+        self.cols.len()
+    }
+    pub fn name(&self, i: usize) -> &str {
+        &self.cols[i].name
+    }
+    pub fn ty(&self, i: usize) -> ColType {
+        self.cols[i].ty
+    }
+    pub fn names(&self) -> Vec<String> {
+        self.cols.iter().map(|c| c.name.clone()).collect()
+    }
+
+    /// Decode column `i`, checking its checksum and every count in it.
+    pub fn decode(&self, i: usize) -> Result<Column> {
+        let c = &self.cols[i];
+        self.decode_inner(i).with_context(|| format!("column {}", c.name))
+    }
+
+    fn decode_inner(&self, i: usize) -> Result<Column> {
+        use std::os::unix::fs::FileExt;
+        let c = &self.cols[i];
+        let read;
+        let z: &[u8] = match &self.frames {
+            Frames::Mem(b) => &b[c.start..c.start + c.len],
+            Frames::File(f, offset) => {
+                let mut buf = vec![0u8; c.len];
+                f.read_exact_at(&mut buf, offset + c.start as u64)?;
+                read = buf;
+                &read
+            }
+        };
+        if xxh3_64(z) != c.xxh3 {
+            bail!("checksum mismatch");
+        }
+        let mut raw = Vec::new();
+        zstd::stream::read::Decoder::new(z)?.take(MAX_COLUMN_BYTES + 1).read_to_end(&mut raw)?;
+        if raw.len() as u64 > MAX_COLUMN_BYTES {
+            bail!("column is too large");
+        }
+        let n = self.rows;
+        let mut r = Reader::new(&raw);
+        let flags = r.u8()?;
+        if flags > 1 {
+            bail!("unknown flags {flags}");
+        }
+        let missing: Vec<bool> = if flags == 1 {
+            let bits = r.fixed(n.div_ceil(8))?;
+            if !n.is_multiple_of(8) && bits[n / 8] >> (n % 8) != 0 {
+                bail!("presence bits set past the last row");
+            }
+            (0..n).map(|i| bits[i / 8] & (1 << (i % 8)) == 0).collect()
+        } else {
+            Vec::new()
+        };
+        let nulls = missing.iter().filter(|&&m| m).count();
+        if nulls as u64 != c.nulls {
+            bail!("missing values do not match the directory");
+        }
+        let present = n - nulls;
+        let is_present = |i: usize| missing.is_empty() || !missing[i];
+        // spread the present values over the rows
+        let spread = |vals: Vec<u64>| -> Vec<u64> {
+            if missing.is_empty() {
+                return vals;
+            }
+            let mut out = vec![0u64; n];
+            let mut it = vals.into_iter();
+            for (i, o) in out.iter_mut().enumerate() {
+                if is_present(i) {
+                    *o = it.next().unwrap_or(0);
+                }
+            }
+            out
+        };
+        let values = match c.ty {
+            ColType::Integer | ColType::Date | ColType::Boolean(_) => {
+                let v: Vec<i64> = spread(read_planes(&mut r, present)?).into_iter().map(unzigzag).collect();
+                if matches!(c.ty, ColType::Boolean(_)) && v.iter().any(|x| !(0..=1).contains(x)) {
+                    bail!("boolean value out of range");
+                }
+                Values::Int(v)
+            }
+            ColType::Real => match r.u8()? {
+                0 => Values::Real(spread(read_planes(&mut r, present)?).into_iter().map(f64::from_bits).collect()),
+                1 => {
+                    let k = r.u8()? as usize;
+                    let p = *POW10.get(k).ok_or_else(|| anyhow!("{k} decimal digits"))?;
+                    Values::Real(spread(read_planes(&mut r, present)?).into_iter().map(|x| unzigzag(x) as f64 / p).collect())
+                }
+                m => bail!("unknown real mode {m}"),
+            },
+            ColType::Text => {
+                // every present value takes a byte at least
+                if present > r.remaining() {
+                    bail!("fewer values than rows");
+                }
+                let mode = r.u8()?;
+                let n_strings = match mode {
+                    0 => present,
+                    1 => r.count(1)?,
+                    _ => bail!("unknown text mode {mode}"),
+                };
+                if n_strings > r.remaining() {
+                    bail!("more strings than bytes");
+                }
+                let lens: Vec<usize> = (0..n_strings).map(|_| r.count(1)).collect::<Result<_>>()?;
+                let total: usize = lens.iter().sum();
+                let bytes = r.fixed(total)?;
+                let data = std::str::from_utf8(bytes).context("text is not UTF-8")?;
+                let mut ends = Vec::with_capacity(n_strings);
+                let mut at = 0;
+                for l in lens {
+                    at += l;
+                    if !data.is_char_boundary(at) {
+                        bail!("a string ends inside a character");
+                    }
+                    ends.push(at);
+                }
+                let strings = Strings { data: data.to_string(), ends };
+                let mut idx = vec![0u32; n];
+                let mut k = 0u32;
+                for i in (0..n).filter(|&i| is_present(i)) {
+                    idx[i] = if mode == 0 {
+                        k += 1;
+                        k - 1
+                    } else {
+                        let j = r.uvar()?;
+                        if j >= n_strings as u64 {
+                            bail!("dictionary index out of range");
+                        }
+                        j as u32
+                    };
+                }
+                Values::Text(strings, idx)
+            }
+        };
+        if !r.is_empty() {
+            bail!("trailing bytes");
+        }
+        Ok(Column { ty: c.ty, missing, values })
+    }
+
+    /// The whole table, decoded.
+    pub fn decode_all(&self) -> Result<Vec<Column>> {
+        (0..self.cols.len()).into_par_iter().map(|i| self.decode(i)).collect()
+    }
+}
+
+/// Keep the rows of a table whose accession is in `keep` (for `subset` and `compact`).
+/// `None` when every row is kept, so the blob can be copied as it is.
+pub fn filter_table(entry: &TableEntry, blob: Vec<u8>, max_rows: u64, keep: &HashSet<&str>) -> Result<Option<NewTable>> {
+    let t = StoredTable::parse(blob, max_rows)?;
+    let keys = t.decode(0)?;
+    let rows: Vec<u32> = (0..t.rows).filter(|&r| matches!(keys.cell(r), Cell::Text(a) if keep.contains(a))).map(|r| r as u32).collect();
+    if rows.len() == t.rows {
+        return Ok(None);
+    }
+    let cols: Vec<Column> = t.decode_all()?.iter().map(|c| c.take(&rows)).collect();
+    let mut nt = encode_table(&entry.name, &t.names(), &cols, &entry.source)?;
+    nt.entry.added = entry.added.clone();
+    Ok(Some(nt))
+}
+
+// ---------------------------------------------------------------------------------------------
+// reading TSV and CSV files
+
+/// One column as read: its cells end to end (4 GB of text at most).
+#[derive(Default)]
+struct RawColumn {
+    data: String,
+    ends: Vec<u32>,
+}
+
+impl RawColumn {
+    fn push(&mut self, s: &str) {
+        self.data.push_str(s);
+        self.ends.push(u32::try_from(self.data.len()).unwrap_or(u32::MAX));
+    }
+    fn check(&self, name: &str) -> Result<()> {
+        if self.data.len() >= u32::MAX as usize {
+            bail!("column {name} holds more than 4 GB of text");
+        }
+        Ok(())
+    }
+    fn get(&self, i: usize) -> &str {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        &self.data[start..self.ends[i] as usize]
+    }
+}
+
+/// Tables as read from files, every value still text. Several files are stacked by column
+/// name; a column a file lacks is missing for its rows.
+#[derive(Default)]
+pub struct RawTable {
+    pub names: Vec<String>,
+    cols: Vec<RawColumn>,
+    pub rows: usize,
+    /// For each row, its file (index into `files`) and line, for messages.
+    origin: Vec<(u32, u64)>,
+    pub files: Vec<String>,
+}
+
+fn open_text(path: &Path) -> Result<Box<dyn BufRead>> {
+    let mut f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut magic = [0u8; 4];
+    let n = f.read(&mut magic)?;
+    let head = std::io::Cursor::new(magic[..n].to_vec()).chain(f);
+    Ok(if n >= 2 && magic[..2] == [0x1f, 0x8b] {
+        Box::new(BufReader::with_capacity(1 << 20, flate2::read::MultiGzDecoder::new(head)))
+    } else if n == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
+        Box::new(BufReader::with_capacity(1 << 20, zstd::stream::read::Decoder::new(head)?))
+    } else {
+        Box::new(BufReader::with_capacity(1 << 20, head))
+    })
+}
+
+/// Is `path` CSV (by its name: `.csv`, `.csv.gz`, `.csv.zst`)? Otherwise it is TSV.
+fn is_csv(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    [".csv", ".csv.gz", ".csv.zst"].iter().any(|e| name.ends_with(e))
+}
+
+/// Read one record: a line of TSV, or a CSV record (which may span lines inside quotes).
+/// Returns the line it ended on.
+fn read_record(r: &mut dyn BufRead, csv: bool, line: &mut u64, buf: &mut Vec<u8>, fields: &mut Vec<String>) -> Result<bool> {
+    fields.clear();
+    buf.clear();
+    if r.read_until(b'\n', buf)? == 0 {
+        return Ok(false);
+    }
+    *line += 1;
+    let trim = |b: &mut Vec<u8>| {
+        if b.last() == Some(&b'\n') {
+            b.pop();
+        }
+        if b.last() == Some(&b'\r') {
+            b.pop();
+        }
+    };
+    if !csv {
+        trim(buf);
+        let s = std::str::from_utf8(buf).map_err(|_| anyhow!("line {line} is not UTF-8"))?;
+        fields.extend(s.split('\t').map(str::to_string));
+        return Ok(true);
+    }
+    // CSV (RFC 4180): fields in double quotes may hold commas, quotes (doubled) and line breaks
+    loop {
+        let quotes = buf.iter().filter(|&&b| b == b'"').count();
+        if quotes % 2 == 0 {
+            break;
+        }
+        if r.read_until(b'\n', buf)? == 0 {
+            bail!("line {line}: a quoted field is not closed");
+        }
+        *line += 1;
+    }
+    trim(buf);
+    let s = std::str::from_utf8(buf).map_err(|_| anyhow!("line {line} is not UTF-8"))?;
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, quoted) {
+            ('"', true) if chars.peek() == Some(&'"') => {
+                chars.next();
+                cur.push('"');
+            }
+            ('"', true) => quoted = false,
+            ('"', false) => quoted = true,
+            (',', false) => fields.push(std::mem::take(&mut cur)),
+            (c, _) => cur.push(c),
+        }
+    }
+    fields.push(cur);
+    Ok(true)
+}
+
+impl RawTable {
+    /// Read and stack `paths`: TSV, or CSV by name; plain, gzip or zstd.
+    pub fn read(paths: &[PathBuf]) -> Result<RawTable> {
+        let mut t = RawTable::default();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        for (fi, path) in paths.iter().enumerate() {
+            let ctx = || format!("reading {}", path.display());
+            let mut r = open_text(path).with_context(ctx)?;
+            let csv = is_csv(path);
+            let (mut line, mut buf, mut fields) = (0u64, Vec::new(), Vec::new());
+            if !read_record(&mut *r, csv, &mut line, &mut buf, &mut fields).with_context(ctx)? {
+                bail!("{} is empty", path.display());
+            }
+            let mut map = Vec::with_capacity(fields.len());
+            let mut seen = HashSet::new();
+            for (k, name) in fields.iter().enumerate() {
+                let name = name.trim().trim_start_matches('\u{feff}');
+                let name = if name.is_empty() { format!("column_{}", k + 1) } else { name.to_string() };
+                if !seen.insert(name.clone()) {
+                    bail!("{}: column {name:?} appears twice in the header", path.display());
+                }
+                let at = *index.entry(name.clone()).or_insert_with(|| {
+                    t.names.push(name.clone());
+                    let mut c = RawColumn::default();
+                    // missing for the rows of earlier files
+                    (0..t.rows).for_each(|_| c.push(""));
+                    t.cols.push(c);
+                    t.cols.len() - 1
+                });
+                map.push(at);
+            }
+            let mut filled = vec![false; t.cols.len()];
+            t.files.push(path.display().to_string());
+            if !csv {
+                // TSV: cells go straight from the line into their columns
+                let in_file: HashSet<usize> = map.iter().copied().collect();
+                let absent: Vec<usize> = (0..t.cols.len()).filter(|c| !in_file.contains(c)).collect();
+                loop {
+                    buf.clear();
+                    if r.read_until(b'\n', &mut buf).with_context(ctx)? == 0 {
+                        break;
+                    }
+                    line += 1;
+                    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                        buf.pop();
+                    }
+                    if buf.is_empty() {
+                        continue;
+                    }
+                    let s = std::str::from_utf8(&buf).map_err(|_| anyhow!("{}, line {line}: not UTF-8", path.display()))?;
+                    let n = memchr::memchr_iter(b'\t', s.as_bytes()).count() + 1;
+                    if n != map.len() {
+                        bail!("{}, line {line}: {n} fields, but the header has {}", path.display(), map.len());
+                    }
+                    for (k, v) in s.split('\t').enumerate() {
+                        t.cols[map[k]].push(v);
+                    }
+                    for &c in &absent {
+                        t.cols[c].push("");
+                    }
+                    t.origin.push((fi as u32, line));
+                    t.rows += 1;
+                }
+                continue;
+            }
+            while read_record(&mut *r, csv, &mut line, &mut buf, &mut fields).with_context(ctx)? {
+                if fields.len() == 1 && fields[0].is_empty() {
+                    continue; // blank line
+                }
+                if fields.len() != map.len() {
+                    bail!("{}, line {line}: {} fields, but the header has {}", path.display(), fields.len(), map.len());
+                }
+                filled.iter_mut().for_each(|f| *f = false);
+                for (k, v) in fields.iter().enumerate() {
+                    t.cols[map[k]].push(v);
+                    filled[map[k]] = true;
+                }
+                for (c, &f) in t.cols.iter_mut().zip(&filled) {
+                    if !f {
+                        c.push("");
+                    }
+                }
+                t.origin.push((fi as u32, line));
+                t.rows += 1;
+            }
+        }
+        for (c, name) in t.cols.iter_mut().zip(&t.names) {
+            c.check(name)?;
+            c.data.shrink_to_fit();
+            c.ends.shrink_to_fit();
+        }
+        Ok(t)
+    }
+
+    fn origin(&self, row: usize) -> String {
+        let (f, l) = self.origin[row];
+        match self.files.get(f as usize) {
+            Some(name) if self.files.len() > 1 => format!("{name} line {l}"),
+            _ => format!("line {l}"),
+        }
+    }
+
+    /// A table decoded from an archive, back as text (for `table add --merge`).
+    pub fn from_columns(names: &[String], cols: &[Column]) -> RawTable {
+        let rows = cols.first().map_or(0, |c| c.len());
+        let mut t = RawTable { names: names.to_vec(), rows, files: vec!["the archive".into()], origin: (0..rows).map(|r| (0, r as u64 + 1)).collect(), ..Default::default() };
+        let mut s = String::new();
+        for c in cols {
+            let mut raw = RawColumn::default();
+            for r in 0..rows {
+                s.clear();
+                c.write_text(r, &mut s);
+                raw.push(&s);
+            }
+            t.cols.push(raw);
+        }
+        t
+    }
+
+    /// `self` with the rows of `newer` in place of its own for the same key, the rows of
+    /// `newer` with a new key added, and the columns of both. Both have the key in column 0.
+    pub fn merge(self, newer: RawTable) -> RawTable {
+        let replaced: HashSet<&str> = (0..newer.rows).map(|r| newer.cols[0].get(r)).collect();
+        let mut out = RawTable { files: newer.files.clone(), ..Default::default() };
+        let mut names = newer.names.clone();
+        for n in &self.names {
+            if !names.contains(n) {
+                names.push(n.clone());
+            }
+        }
+        out.names = names;
+        out.cols = (0..out.names.len()).map(|_| RawColumn::default()).collect();
+        let pos = |t: &RawTable| -> Vec<Option<usize>> { out.names.iter().map(|n| t.names.iter().position(|m| m == n)).collect() };
+        let (old_pos, new_pos) = (pos(&self), pos(&newer));
+        for r in (0..self.rows).filter(|&r| !replaced.contains(self.cols[0].get(r))) {
+            for (c, p) in out.cols.iter_mut().zip(&old_pos) {
+                c.push(p.map_or("", |p| self.cols[p].get(r)));
+            }
+            out.origin.push((u32::MAX, r as u64 + 1));
+        }
+        for r in 0..newer.rows {
+            for (c, p) in out.cols.iter_mut().zip(&new_pos) {
+                c.push(p.map_or("", |p| newer.cols[p].get(r)));
+            }
+            out.origin.push(newer.origin[r]);
+        }
+        out.rows = out.origin.len();
+        out
+    }
+
+    /// Put the key column first, named `accession`, with accessions normalised. `key` names it;
+    /// by default it is the column `accession`, else the first column.
+    pub fn set_key(&mut self, key: Option<&str>) -> Result<()> {
+        let k = match key {
+            Some(k) => self.names.iter().position(|n| n == k).ok_or_else(|| anyhow!("no column {k:?} for the key (columns: {})", self.names.join(", ")))?,
+            None => self.names.iter().position(|n| n == KEY).unwrap_or(0),
+        };
+        if self.names.is_empty() {
+            bail!("the table has no columns");
+        }
+        if k != 0 {
+            self.names.swap(0, k);
+            self.cols.swap(0, k);
+        }
+        if self.names.iter().skip(1).any(|n| n == KEY) {
+            bail!("the table has a column {KEY:?} that is not its key (the key is {:?}); rename it, or use --key {KEY}", self.names[0]);
+        }
+        self.names[0] = KEY.to_string();
+        let mut keys = RawColumn::default();
+        for r in 0..self.rows {
+            keys.push(normalize_accession(self.cols[0].get(r)));
+        }
+        self.cols[0] = keys;
+        Ok(())
+    }
+}
+
+/// What happened to the rows of a table being added.
+#[derive(Default, Debug)]
+pub struct ImportReport {
+    pub rows_read: usize,
+    pub rows_kept: usize,
+    /// Rows whose accession is not in the archive (dropped).
+    pub not_in_archive: usize,
+    /// Rows with no accession (dropped).
+    pub no_key: usize,
+}
+
+/// Turn `raw` (its key set with [`RawTable::set_key`]) into a table: the rows whose accession
+/// `in_archive` accepts, every column typed (by `types`, else inferred), and encoded.
+pub fn encode_raw(name: &str, raw: &RawTable, types: &[(String, ColType)], in_archive: &(dyn Fn(&str) -> bool + Sync), source: &str) -> Result<(NewTable, ImportReport)> {
+    check_table_name(name)?;
+    for (c, _) in types {
+        if !raw.names.iter().any(|n| n == c) || c == KEY {
+            bail!("--types: no column {c:?} to set the type of");
+        }
+    }
+    let mut rep = ImportReport { rows_read: raw.rows, ..Default::default() };
+    let mut seen: HashMap<&str, usize> = HashMap::with_capacity(raw.rows);
+    let mut keep: Vec<usize> = Vec::with_capacity(raw.rows);
+    for r in 0..raw.rows {
+        let a = raw.cols[0].get(r);
+        if a.is_empty() {
+            rep.no_key += 1;
+            continue;
+        }
+        if let Some(&first) = seen.get(a) {
+            bail!("accession {a} appears twice: {} and {}", raw.origin(first), raw.origin(r));
+        }
+        seen.insert(a, r);
+        if in_archive(a) {
+            keep.push(r);
+        } else {
+            rep.not_in_archive += 1;
+        }
+    }
+    rep.rows_kept = keep.len();
+    drop(seen);
+    // each column is typed, encoded and compressed in one go, so only a few are held at once
+    let parts: Vec<(ColumnInfo, Vec<u8>)> = encode_pool(|| {
+        (0..raw.names.len())
+            .into_par_iter()
+            .with_max_len(1)
+            .map(|c| {
+                let cells: Vec<&str> = keep.iter().map(|&r| raw.cols[c].get(r)).collect();
+                let ty = if c == 0 { ColType::Text } else { types.iter().find(|(n, _)| *n == raw.names[c]).map_or_else(|| infer(&cells), |t| t.1) };
+                let col = parse_column(&raw.names[c], ty, &cells, &|i| raw.origin(keep[i]))?;
+                drop(cells);
+                frame(&raw.names[c], &col)
+            })
+            .collect::<Result<_>>()
+    })??;
+    Ok((assemble(name, keep.len(), parts, source)?, rep))
+}
+
+// ---------------------------------------------------------------------------------------------
+// tables loaded from an archive, and the genome view
+
+/// A table of an archive: its blob read and checked, its key matched to genomes, its other
+/// columns decoded the first time they are asked for.
+pub struct LoadedTable {
+    pub entry: TableEntry,
+    stored: StoredTable,
+    cols: Vec<OnceLock<std::result::Result<Column, String>>>,
+    /// The row of each genome of the catalogue, `u32::MAX` where it has none.
+    pub genome_row: Vec<u32>,
+}
+
+impl LoadedTable {
+    pub fn load(ar: &Archive, entry: &TableEntry) -> Result<LoadedTable> {
+        let stored = ar.open_table(entry).with_context(|| format!("table {}", entry.name))?;
+        if !stored.matches(entry) {
+            bail!("table {}: the blob does not match the catalogue", entry.name);
+        }
+        let keys = stored.decode(0).with_context(|| format!("table {}", entry.name))?;
+        // keys are unique and normalised when the table is added; any other key matches no genome
+        let row_of: HashMap<&str, u32, FastHash> = {
+            let mut m = HashMap::with_capacity_and_hasher(stored.rows, FastHash);
+            for r in 0..stored.rows {
+                if let Cell::Text(a) = keys.cell(r) {
+                    m.insert(a, r as u32);
+                }
+            }
+            m
+        };
+        let genome_row: Vec<u32> = ar.catalog.genomes.par_iter().with_min_len(1 << 14).map(|g| row_of.get(g.accession.as_str()).copied().unwrap_or(u32::MAX)).collect();
+        drop(row_of);
+        let cols = (0..stored.n_columns()).map(|i| if i == 0 { OnceLock::from(Ok(keys.clone())) } else { OnceLock::new() }).collect();
+        Ok(LoadedTable { entry: entry.clone(), stored, cols, genome_row })
+    }
+
+    pub fn rows(&self) -> usize {
+        self.stored.rows
+    }
+    pub fn n_columns(&self) -> usize {
+        self.stored.n_columns()
+    }
+    pub fn column_name(&self, i: usize) -> &str {
+        self.stored.name(i)
+    }
+    pub fn column_type(&self, i: usize) -> ColType {
+        self.stored.ty(i)
+    }
+    pub fn names(&self) -> Vec<String> {
+        self.stored.names()
+    }
+    pub fn position(&self, name: &str) -> Option<usize> {
+        (0..self.n_columns()).find(|&i| self.column_name(i) == name)
+    }
+
+    /// Column `i`, decoded on first use.
+    pub fn column(&self, i: usize) -> Result<&Column> {
+        self.cols[i].get_or_init(|| self.stored.decode(i).map_err(|e| format!("table {}: {e:#}", self.entry.name))).as_ref().map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Decode the columns `idx` in parallel (they are otherwise decoded one at a time, as
+    /// they are first asked for).
+    pub fn preload(&self, idx: &[usize]) -> Result<()> {
+        idx.par_iter().try_for_each(|&i| self.column(i).map(|_| ()))
+    }
+}
+
+/// A column of the catalogue, as `list --columns` and SQL name it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CatColumn {
+    Accession,
+    Pack,
+    Index,
+    FastaBytes,
+    Contigs,
+    Bases,
+    Md5,
+    Verbatim,
+    Taxonomy,
+    /// One rank of the taxonomy, by its prefix letter.
+    Rank(char),
+}
+
+pub const CATALOG_COLUMNS: [(&str, CatColumn); 16] = [
+    ("accession", CatColumn::Accession),
+    ("pack", CatColumn::Pack),
+    ("index", CatColumn::Index),
+    ("fasta_bytes", CatColumn::FastaBytes),
+    ("contigs", CatColumn::Contigs),
+    ("bases", CatColumn::Bases),
+    ("md5", CatColumn::Md5),
+    ("verbatim", CatColumn::Verbatim),
+    ("taxonomy", CatColumn::Taxonomy),
+    ("domain", CatColumn::Rank('d')),
+    ("phylum", CatColumn::Rank('p')),
+    ("class", CatColumn::Rank('c')),
+    ("order", CatColumn::Rank('o')),
+    ("family", CatColumn::Rank('f')),
+    ("genus", CatColumn::Rank('g')),
+    ("species", CatColumn::Rank('s')),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViewColumn {
+    Catalog(CatColumn),
+    /// Table, column.
+    Table(usize, usize),
+}
+
+/// The catalogue joined with every table of an archive: one row per genome, with the
+/// catalogue's columns and every column of every table (missing where a genome has no row).
+/// A table column is named as in its table, or `TABLE_COLUMN` where that name is taken by a
+/// catalogue column or another table. This is what SQL calls `genomes`, and what
+/// `list --columns` reads.
+pub struct GenomeView {
+    pub archive: Arc<Archive>,
+    pub tables: Vec<LoadedTable>,
+    pub columns: Vec<(String, ViewColumn)>,
+}
+
+/// The columns of the genome view over `tables`, by name: the catalogue's, then every
+/// table's but its key, as `TABLE_COLUMN` where a name is taken.
+pub fn view_columns(tables: &[TableEntry]) -> Vec<(String, ViewColumn)> {
+    let mut columns: Vec<(String, ViewColumn)> = CATALOG_COLUMNS.iter().map(|(n, c)| (n.to_string(), ViewColumn::Catalog(*c))).collect();
+    let mut count: HashMap<String, usize> = HashMap::new();
+    for t in tables {
+        for c in t.columns.iter().skip(1) {
+            *count.entry(c.name.to_lowercase()).or_default() += 1;
+        }
+    }
+    for (ti, t) in tables.iter().enumerate() {
+        for (i, c) in t.columns.iter().enumerate().skip(1) {
+            let n = &c.name;
+            // SQL names are not case-sensitive
+            let clash = count[&n.to_lowercase()] > 1 || CATALOG_COLUMNS.iter().any(|c| c.0.eq_ignore_ascii_case(n));
+            let name = if clash { format!("{}_{n}", t.name) } else { n.clone() };
+            columns.push((name, ViewColumn::Table(ti, i)));
+        }
+    }
+    columns
+}
+
+impl GenomeView {
+    /// Load every table of `archive` (only their keys are decoded).
+    pub fn new(archive: Arc<Archive>) -> Result<GenomeView> {
+        let tables: Vec<LoadedTable> = archive.catalog.tables.par_iter().map(|e| LoadedTable::load(&archive, e)).collect::<Result<_>>()?;
+        let columns = view_columns(&archive.catalog.tables);
+        Ok(GenomeView { archive, tables, columns })
+    }
+
+    /// The catalogue's columns only; no table is read.
+    pub fn catalog_only(archive: Arc<Archive>) -> GenomeView {
+        let columns = view_columns(&[]);
+        GenomeView { archive, tables: Vec::new(), columns }
+    }
+
+    /// The value of column `col` for genome `id` as text, as `list` writes it (nothing when
+    /// it is missing).
+    pub fn write_text(&self, id: u32, col: ViewColumn, out: &mut String) -> Result<()> {
+        match col {
+            ViewColumn::Table(t, i) => {
+                let t = &self.tables[t];
+                let row = t.genome_row[id as usize];
+                if row != u32::MAX {
+                    t.column(i)?.write_text(row as usize, out);
+                }
+            }
+            ViewColumn::Catalog(CatColumn::Verbatim) => out.push_str(if self.archive.catalog.genomes[id as usize].raw_mode { "yes" } else { "no" }),
+            ViewColumn::Catalog(_) => match self.cell(id, col)? {
+                Cell::Int(v) => out.push_str(&v.to_string()),
+                Cell::Text(s) => out.push_str(s),
+                Cell::Owned(s) => out.push_str(&s),
+                _ => {}
+            },
+        }
+        Ok(())
+    }
+
+    pub fn find(&self, name: &str) -> Option<ViewColumn> {
+        self.columns.iter().find(|c| c.0 == name).or_else(|| self.columns.iter().find(|c| c.0.eq_ignore_ascii_case(name))).map(|c| c.1)
+    }
+
+    /// The names closest to `name`, for "did you mean" in error messages.
+    pub fn closest(&self, name: &str) -> Vec<String> {
+        closest(name, self.columns.iter().map(|c| c.0.as_str()))
+    }
+
+    /// The value of column `col` for genome `id`.
+    pub fn cell(&self, id: u32, col: ViewColumn) -> Result<Cell<'_>> {
+        let cat = &self.archive.catalog;
+        let g = &cat.genomes[id as usize];
+        Ok(match col {
+            ViewColumn::Catalog(c) => match c {
+                CatColumn::Accession => Cell::Text(&g.accession),
+                CatColumn::Pack => Cell::Int(i64::from(g.pack)),
+                CatColumn::Index => Cell::Int(i64::from(g.index)),
+                CatColumn::FastaBytes => Cell::Int(g.raw_size as i64),
+                CatColumn::Contigs => Cell::Int(i64::from(g.n_records)),
+                CatColumn::Bases => Cell::Int(g.seq_len as i64),
+                CatColumn::Md5 => Cell::Owned(g.md5.iter().map(|b| format!("{b:02x}")).collect()),
+                CatColumn::Verbatim => Cell::Bool(g.raw_mode),
+                CatColumn::Taxonomy => Cell::Text(&cat.taxa[g.taxon as usize]),
+                // the name without its "g__" prefix; empty when the taxonomy lacks the rank
+                CatColumn::Rank(r) => Cell::Text(rank_of(&cat.taxa[g.taxon as usize], r)),
+            },
+            ViewColumn::Table(t, i) => {
+                let t = &self.tables[t];
+                match t.genome_row[id as usize] {
+                    u32::MAX => Cell::Null,
+                    row => t.column(i)?.cell(row as usize),
+                }
+            }
+        })
+    }
+
+    /// Decode the table columns among `cols` in parallel, ahead of a scan.
+    pub fn preload(&self, cols: &[ViewColumn]) -> Result<()> {
+        cols.par_iter().try_for_each(|c| match c {
+            ViewColumn::Table(t, i) => self.tables[*t].column(*i).map(|_| ()),
+            ViewColumn::Catalog(_) => Ok(()),
+        })
+    }
+}
+
+/// The name of rank `r` in a taxonomy string, without its prefix ("" when it lacks the rank).
+pub fn rank_of(taxonomy: &str, r: char) -> &str {
+    taxonomy
+        .split(';')
+        .find_map(|t| {
+            let t = t.trim();
+            let mut c = t.chars();
+            (c.next() == Some(r) && t[r.len_utf8()..].starts_with("__")).then(|| &t[r.len_utf8() + 2..])
+        })
+        .unwrap_or("")
+}
+
+/// Up to three of `names` closest to `name` by edit distance (ignoring case), if any is close.
+pub fn closest<'a>(name: &str, names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    fn dist(a: &str, b: &str) -> usize {
+        let (a, b): (Vec<char>, Vec<char>) = (a.to_lowercase().chars().collect(), b.to_lowercase().chars().collect());
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        for i in 1..=a.len() {
+            let mut cur = vec![i; b.len() + 1];
+            for j in 1..=b.len() {
+                cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + usize::from(a[i - 1] != b[j - 1]));
+            }
+            prev = cur;
+        }
+        prev[b.len()]
+    }
+    let limit = (name.chars().count() / 3).max(2);
+    let mut scored: Vec<(usize, &str)> = names
+        .map(|n| {
+            let d = dist(name, n);
+            // a name that contains the word asked for counts as close too
+            let d = if n.to_lowercase().contains(&name.to_lowercase()) && name.len() >= 3 { d.min(1) } else { d };
+            (d, n)
+        })
+        .filter(|(d, _)| *d <= limit)
+        .collect();
+    scored.sort();
+    scored.into_iter().take(3).map(|(_, n)| n.to_string()).collect()
+}
+
+/// A summary of a column for `table schema --summary`: missing values, distinct values, and
+/// the range (numbers, dates) or the most common values (text, booleans).
+pub fn summarise(c: &Column) -> String {
+    let n = c.len();
+    let present: Vec<usize> = (0..n).filter(|&r| !c.is_null(r)).collect();
+    if present.is_empty() {
+        return "no values".into();
+    }
+    match (&c.values, c.ty) {
+        (Values::Int(v), ColType::Integer) => {
+            let (lo, hi) = present.iter().fold((i64::MAX, i64::MIN), |(lo, hi), &r| (lo.min(v[r]), hi.max(v[r])));
+            format!("{lo} to {hi}")
+        }
+        (Values::Int(v), ColType::Date) => {
+            let (lo, hi) = present.iter().fold((i64::MAX, i64::MIN), |(lo, hi), &r| (lo.min(v[r]), hi.max(v[r])));
+            format!("{} to {}", format_date(lo), format_date(hi))
+        }
+        (Values::Real(v), _) => {
+            let (lo, hi) = present.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &r| (lo.min(v[r]), hi.max(v[r])));
+            let (mut a, mut b) = (String::new(), String::new());
+            write_real(lo, &mut a);
+            write_real(hi, &mut b);
+            format!("{a} to {b}")
+        }
+        _ => {
+            let mut counts: HashMap<String, usize, FastHash> = HashMap::with_hasher(FastHash);
+            if let Values::Text(strings, idx) = &c.values {
+                // by reference first: most values repeat
+                let mut by_ref: HashMap<&str, usize, FastHash> = HashMap::with_hasher(FastHash);
+                for &r in &present {
+                    *by_ref.entry(strings.get(idx[r] as usize)).or_default() += 1;
+                }
+                counts.extend(by_ref.into_iter().map(|(k, v)| (k.to_string(), v)));
+            } else {
+                let mut s = String::new();
+                for &r in &present {
+                    s.clear();
+                    c.write_text(r, &mut s);
+                    *counts.entry(s.clone()).or_default() += 1;
+                }
+            }
+            let distinct = counts.len();
+            let mut top: Vec<(usize, String)> = counts.into_iter().map(|(k, v)| (v, k)).collect();
+            top.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let shown: Vec<String> = top
+                .iter()
+                .take(3)
+                .map(|(n, v)| {
+                    let v = if v.chars().count() > 40 { format!("{}…", v.chars().take(40).collect::<String>()) } else { v.clone() };
+                    format!("{v:?} ({n})")
+                })
+                .collect();
+            format!("{distinct} distinct; most common {}", shown.join(", "))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(text: &str, csv: bool) -> RawTable {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(if csv { "t.csv" } else { "t.tsv" });
+        std::fs::write(&p, text).unwrap();
+        RawTable::read(&[p]).unwrap()
+    }
+
+    fn roundtrip(t: &NewTable) -> (StoredTable, Vec<Column>) {
+        let s = StoredTable::parse(t.blob.clone(), 1 << 20).unwrap();
+        let cols = s.decode_all().unwrap();
+        (s, cols)
+    }
+
+    fn texts(c: &Column) -> Vec<String> {
+        (0..c.len())
+            .map(|r| {
+                let mut s = String::new();
+                c.write_text(r, &mut s);
+                s
+            })
+            .collect()
+    }
+
+    #[test]
+    fn inference() {
+        assert_eq!(infer(&["1", "-2", "", "none"]), ColType::Integer);
+        assert_eq!(infer(&["1", "2.5"]), ColType::Real);
+        assert_eq!(infer(&["1e5", "NA"]), ColType::Real);
+        assert_eq!(infer(&["007", "1"]), ColType::Text, "leading zeros are not numbers");
+        assert_eq!(infer(&["inf"]), ColType::Text);
+        assert_eq!(infer(&["99999999999999999999"]), ColType::Real);
+        assert_eq!(infer(&["t", "f", "t"]), ColType::Boolean(0));
+        assert_eq!(infer(&["True", "False"]), ColType::Boolean(2));
+        assert_eq!(infer(&["t", "false"]), ColType::Text, "mixed spellings");
+        assert_eq!(infer(&["2020-02-29", "1970-01-01"]), ColType::Date);
+        assert_eq!(infer(&["2021-02-29"]), ColType::Text);
+        assert_eq!(infer(&["", "none"]), ColType::Text);
+        for d in [-700_000, -1, 0, 1, 365, 18_000, 2_932_896] {
+            assert_eq!(parse_date(&format_date(d)), Some(d), "{d}");
+        }
+        assert_eq!(parse_date("1970-01-01"), Some(0));
+        assert_eq!(parse_date("2000-03-01"), Some(11_017));
+    }
+
+    #[test]
+    fn csv_and_tsv() {
+        let t = raw("accession,note,n\nGCF_1.1,\"a, \"\"quoted\"\"\nline\",3\r\nGCF_2.1,plain,\n", true);
+        assert_eq!(t.names, ["accession", "note", "n"]);
+        assert_eq!(t.rows, 2);
+        assert_eq!(t.cols[1].get(0), "a, \"quoted\"\nline");
+        assert_eq!(t.cols[2].get(1), "");
+        let t = raw("x\ty\n1\t\"q\"\n", false);
+        assert_eq!(t.cols[1].get(0), "\"q\"", "TSV has no quoting");
+    }
+
+    #[test]
+    fn stacking_merge_and_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.tsv"), dir.path().join("b.tsv.gz"));
+        std::fs::write(&a, "accession\tcomp\tflag\tdate\tcountry\nRS_GCF_1.1\t99.5\tt\t2020-01-02\tDenmark\nGB_GCA_2.1\t50\tf\tnone\tDenmark\n").unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, b"country\taccession\textra\nSpain\tGCF_3.1\tx\nFrance\tGCF_9.1\ty\n").unwrap();
+        std::fs::write(&b, gz.finish().unwrap()).unwrap();
+        let mut t = RawTable::read(&[a, b]).unwrap();
+        assert_eq!(t.names, ["accession", "comp", "flag", "date", "country", "extra"]);
+        t.set_key(None).unwrap();
+        let known = |a: &str| a != "GCF_9.1";
+        let (nt, rep) = encode_raw("meta", &t, &[], &known, "a.tsv").unwrap();
+        assert_eq!((rep.rows_read, rep.rows_kept, rep.not_in_archive), (4, 3, 1));
+        let tys: Vec<ColType> = nt.entry.columns.iter().map(|c| c.ty).collect();
+        assert_eq!(tys, [ColType::Text, ColType::Real, ColType::Boolean(0), ColType::Date, ColType::Text, ColType::Text]);
+        let (s, cols) = roundtrip(&nt);
+        assert_eq!(s.rows, 3);
+        assert_eq!(texts(&cols[0]), ["GCF_1.1", "GCA_2.1", "GCF_3.1"]);
+        assert_eq!(texts(&cols[1]), ["99.5", "50", ""]);
+        assert_eq!(texts(&cols[2]), ["t", "f", ""]);
+        assert_eq!(texts(&cols[3]), ["2020-01-02", "", ""]);
+        assert_eq!(texts(&cols[4]), ["Denmark", "Denmark", "Spain"]);
+        assert_eq!(cols[3].cell(0), Cell::Date(18_263));
+        assert_eq!(nt.entry.columns[3].nulls, 2);
+
+        // a forced type, and one the values do not fit
+        let (nt2, _) = encode_raw("meta", &t, &[("comp".into(), ColType::Text)], &known, "").unwrap();
+        assert_eq!(nt2.entry.columns[1].ty, ColType::Text);
+        let e = encode_raw("meta", &t, &[("country".into(), ColType::Integer)], &known, "").err().unwrap();
+        assert!(format!("{e:#}").contains("\"Denmark\" is not an integer"), "{e:#}");
+
+        // merge: new rows replace old ones by key, columns are the union
+        let old = RawTable::from_columns(&s.names(), &cols);
+        let mut newer = raw("accession\tcomp\tnew\nGCF_3.1\t70\tz\nGCF_4.1\t1\tw\n", false);
+        newer.set_key(None).unwrap();
+        let m = old.merge(newer);
+        let (nt3, _) = encode_raw("meta", &m, &[], &|_| true, "").unwrap();
+        let (_, c3) = roundtrip(&nt3);
+        assert_eq!(texts(&c3[0]), ["GCF_1.1", "GCA_2.1", "GCF_3.1", "GCF_4.1"]);
+        assert_eq!(texts(&c3[1]), ["99.5", "50", "70", "1"]);
+        let country = nt3.entry.columns.iter().position(|c| c.name == "country").unwrap();
+        assert_eq!(texts(&c3[country]), ["Denmark", "Denmark", "", ""]);
+
+        // filtering
+        let keep: HashSet<&str> = ["GCF_1.1", "GCF_3.1"].into_iter().collect();
+        let f = filter_table(&nt.entry, nt.blob.clone(), 1 << 20, &keep).unwrap().unwrap();
+        let (_, fc) = roundtrip(&f);
+        assert_eq!(texts(&fc[4]), ["Denmark", "Spain"]);
+        let all: HashSet<&str> = ["GCF_1.1", "GCA_2.1", "GCF_3.1"].into_iter().collect();
+        assert!(filter_table(&nt.entry, nt.blob.clone(), 1 << 20, &all).unwrap().is_none());
+    }
+
+    #[test]
+    fn keys_and_names() {
+        let mut t = raw("id\taccession\n1\tx\n", false);
+        assert!(t.set_key(Some("id")).is_err(), "another column is named accession");
+        let mut t2 = raw("id\tv\nGCF_1.1\t1\nRS_GCF_1.1\t2\n", false);
+        t2.set_key(Some("id")).unwrap();
+        let e = encode_raw("meta", &t2, &[], &|_| true, "").err().unwrap();
+        assert!(format!("{e}").contains("appears twice"), "{e}");
+        let _ = &mut t;
+        for bad in ["", "Meta", "1x", "genomes", "a-b", "sqlite_x"] {
+            assert!(check_table_name(bad).is_err(), "{bad}");
+        }
+        check_table_name("gtdb_r232").unwrap();
+    }
+
+    #[test]
+    fn dictionary_and_large() {
+        let mut text = String::from("accession\tsp\tuniq\tx\n");
+        for i in 0..5000 {
+            text.push_str(&format!("G_{i}\tspecies {}\tu{i}\t{}\n", i % 7, if i % 3 == 0 { "".to_string() } else { format!("{}", i as f64 / 3.0) }));
+        }
+        let mut t = raw(&text, false);
+        t.set_key(None).unwrap();
+        let (nt, _) = encode_raw("big", &t, &[], &|_| true, "").unwrap();
+        let (_, cols) = roundtrip(&nt);
+        assert_eq!(texts(&cols[1])[4999], "species 1");
+        assert_eq!(texts(&cols[2])[17], "u17");
+        assert_eq!(cols[3].cell(1), Cell::Real(1.0 / 3.0));
+        assert!(cols[3].is_null(3));
+    }
+
+    #[test]
+    fn reals_and_planes() {
+        // decimals (mode 1), then values that are not (mode 0), with nulls among them
+        let decimals = ["54.71225475460901", "-3.5", "0", "1.44e-07", "", "100", "123456.789"];
+        let others = ["0.1", "-0.0", "1e300", "5e-324", "", "0.30000000000000004", "-7.25"];
+        let ints = ["0", "-1", "9223372036854775807", "-9223372036854775808", "", "255", "256"];
+        let mut text = String::from("accession\td\to\ti\n");
+        for (r, ((d, o), i)) in decimals.iter().zip(&others).zip(&ints).enumerate() {
+            text.push_str(&format!("G{r}\t{d}\t{o}\t{i}\n"));
+        }
+        let mut t = raw(&text, false);
+        t.set_key(None).unwrap();
+        let (nt, _) = encode_raw("r", &t, &[], &|_| true, "").unwrap();
+        let (_, cols) = roundtrip(&nt);
+        for (c, src) in [(1, &decimals), (2, &others)] {
+            assert_eq!(cols[c].ty, ColType::Real);
+            for (r, v) in src.iter().enumerate() {
+                match cols[c].cell(r) {
+                    Cell::Null => assert!(v.is_empty()),
+                    Cell::Real(x) => assert_eq!(x.to_bits(), v.parse::<f64>().unwrap().to_bits(), "{v}"),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        assert_eq!(cols[3].ty, ColType::Integer);
+        assert_eq!(texts(&cols[3]), ints);
+        assert_eq!(decimal_digits(&[1.44e-7, 54.71225475460901]), Some(14));
+        assert_eq!(decimal_digits(&[-0.0]), None);
+        assert_eq!(decimal_digits(&[0.1, 0.2]), Some(1));
+        assert_eq!(decimal_digits(&[1e300]), None);
+    }
+
+    #[test]
+    fn hostile_blobs() {
+        let mut t = raw("accession\tv\tw\nA\t1\tx\nB\t\ty\n", false);
+        t.set_key(None).unwrap();
+        let (nt, _) = encode_raw("t", &t, &[], &|_| true, "").unwrap();
+        // too many rows for the archive
+        assert!(StoredTable::parse(nt.blob.clone(), 1).is_err());
+        // every single-byte change is caught, by a check or the column checksums
+        for i in 0..nt.blob.len() {
+            let mut b = nt.blob.clone();
+            b[i] ^= 0x5a;
+            if let Ok(s) = StoredTable::parse(b, 1 << 20) {
+                let all = s.decode_all();
+                let same = all.as_ref().is_ok_and(|c| texts(&c[1]) == ["1", ""] && texts(&c[2]) == ["x", "y"] && texts(&c[0]) == ["A", "B"]);
+                assert!(all.is_err() || same || s.names() != ["accession", "v", "w"], "byte {i}");
+            }
+        }
+        // cut short anywhere
+        for cut in 0..nt.blob.len() {
+            assert!(StoredTable::parse(nt.blob[..cut].to_vec(), 1 << 20).and_then(|s| s.decode_all()).is_err(), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn rank_and_closest() {
+        assert_eq!(rank_of("d__Bacteria;p__P1;g__Esch;s__Esch coli", 'g'), "Esch");
+        assert_eq!(rank_of("d__Bacteria", 's'), "");
+        let names = ["checkm2_completeness", "checkm2_contamination", "genus", "gc_percentage"];
+        assert_eq!(closest("checkm2_completenes", names.iter().copied())[0], "checkm2_completeness");
+        assert_eq!(closest("completeness", names.iter().copied()), ["checkm2_completeness"]);
+        assert!(closest("zzzzzz", names.iter().copied()).is_empty());
+    }
+}

@@ -156,9 +156,9 @@ pub fn read_order(path: &Path) -> Result<HashMap<String, usize>> {
 
 /// Accessions from a list file (`extract --list`, `append --remove`, `--order`): the first
 /// tab-separated field of each line, without GTDB's `RS_`/`GB_` prefix. Blank lines and lines
-/// that start with `#` are skipped.
+/// that start with `#` are skipped. A path of `-` reads stdin.
 pub fn read_accessions(path: &Path) -> Result<Vec<String>> {
-    let f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let f: Box<dyn std::io::Read> = if path.as_os_str() == "-" { Box::new(std::io::stdin()) } else { Box::new(std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?) };
     let mut out = Vec::new();
     for line in BufReader::new(f).lines() {
         let line = line.with_context(|| format!("reading {}", path.display()))?;

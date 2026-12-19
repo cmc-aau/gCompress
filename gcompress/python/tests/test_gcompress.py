@@ -73,6 +73,7 @@ def main(path, binary):
             pass
         else:
             raise AssertionError("a bad region must raise ValueError")
+    check_tables(ar, path, binary)
     try:
         gcompress.Archive(path + ".missing")
     except OSError:
@@ -80,6 +81,53 @@ def main(path, binary):
     else:
         raise AssertionError("a missing file must raise OSError")
     print(f"ok: {len(ar)} genomes, {len(in_species)} in {species}, {len(contigs)} contigs in {first}")
+
+
+def check_tables(ar, path, binary):
+    """Tables, `where` and `sql` against `table export`, `list --where` and `gcompress sql`."""
+    names = cli(binary, "table", "schema", path).decode().splitlines()[1:]
+    assert ar.tables == [n.split("\t")[0] for n in names]
+    for name in ar.tables:
+        t = ar.table(name)
+        rows = [line.split("\t") for line in cli(binary, "table", "export", path, name).decode().splitlines()]
+        assert t.columns == rows[0] and len(t) == len(rows) - 1
+        d = t.to_dict()
+        for k, col in enumerate(t.columns):
+            values, cells = d[col], [r[k] for r in rows[1:]]
+            assert values == t[col]
+            for v, c in zip(values, cells):
+                if v is None:
+                    assert c == "", (col, c)
+                elif isinstance(v, bool):
+                    assert c in ("t", "f", "true", "false", "True", "False", "TRUE", "FALSE", "yes", "no", "Yes", "No", "YES", "NO"), (col, c)
+                elif isinstance(v, (int, float)):
+                    assert float(c) == v, (col, c, v)
+                else:
+                    assert c == v.replace("\t", " ").replace("\n", " ").replace("\r", " "), (col, c, v)
+        assert d == t.to_dict(t.columns)
+        try:
+            t["no such column"]
+        except KeyError:
+            pass
+        else:
+            raise AssertionError("a missing column must raise KeyError")
+    expr = "bases > 0 AND contigs >= 1"
+    want = cli(binary, "list", path, "--where", expr).decode().split()
+    assert ar.accessions(where=expr) == want
+    assert sorted(a for a, _, _ in ar.genomes(where=expr)) == sorted(want)
+    q = "SELECT genus, count(*) AS n, sum(bases) FROM genomes GROUP BY genus ORDER BY n DESC, genus"
+    r = ar.sql(q)
+    lines = cli(binary, "sql", path, q).decode().splitlines()
+    assert r.columns == lines[0].split("\t") and len(r) == len(lines) - 1
+    assert ["\t".join(map(str, row)) for row in zip(*(r[c] for c in r.columns))] == lines[1:]
+    for bad in ("SELECT nothing FROM genomes", "DELETE FROM genomes", "SELECT 1; SELECT 2"):
+        try:
+            ar.sql(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"{bad!r} must raise ValueError")
+    print(f"ok: tables {', '.join(ar.tables) or '(none)'}; {len(want)} genomes for --where")
 
 
 if __name__ == "__main__":

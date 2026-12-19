@@ -3,6 +3,7 @@
 //! ```text
 //! superblock (16 B): "GCZARCH1" | u32le format version | u32le reserved
 //! pack payloads (any order; offsets in the catalogue)
+//! table blobs, if any (`crate::table`; offsets in the catalogue's table directory)
 //! catalogue: `Catalog::to_stored()` (sections, each zstd-compressed)
 //! footer (40 B): "GCZFOOT1" | u64le catalogue offset | u64le catalogue length
 //!                | u64le xxh3 of compressed catalogue | u32le format version | u32le reserved
@@ -16,6 +17,7 @@
 use crate::catalog::{Catalog, GenomeEntry, PackEntry};
 use crate::pack::{self, CodecOptions, DecodedPack, GenomeMeta, StreamInfo};
 use crate::plan::InputGenome;
+use crate::table::{NewTable, TableEntry};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
@@ -67,6 +69,8 @@ pub struct BuildOptions {
     /// Memory budget in bytes: a pack is started only while the estimated memory of the packs
     /// being encoded stays within it. `None` starts a pack on every thread.
     pub max_memory: Option<u64>,
+    /// Tables of metadata to store (`build` only; `append` takes them in [`AppendOptions`]).
+    pub tables: Vec<NewTable>,
 }
 
 /// Estimated peak memory of encoding a pack of `bases` residues with `reference` reference
@@ -223,6 +227,7 @@ fn build_archive_at(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, o
     // genome table in plan order (pack, index) for locality
     genome_entries.sort_by_key(|g| (g.pack, g.index));
     summary.n_genomes = genome_entries.len();
+    let (tables, pos) = write_tables(&mut w, pos, &opts.tables)?;
     let catalog = Catalog {
         version: 0,
         tool_version: format!("gcompress {}", env!("CARGO_PKG_VERSION")),
@@ -232,6 +237,7 @@ fn build_archive_at(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, o
         taxa,
         packs: pack_entries,
         genomes: genome_entries,
+        tables,
     };
     summary.archive_bytes = write_catalog(&mut w, pos, &catalog)?;
     w.flush()?;
@@ -247,6 +253,22 @@ fn intern_taxon(taxa: &mut Vec<String>, ids: &mut HashMap<String, u32>, t: &str)
     taxa.push(t.to_string());
     ids.insert(t.to_string(), i);
     i
+}
+
+/// Write the blobs of `tables` from offset `pos`; returns their directory entries and the end
+/// offset.
+fn write_tables<W: Write>(w: &mut W, mut pos: u64, tables: &[NewTable]) -> Result<(Vec<TableEntry>, u64)> {
+    let mut names = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(tables.len());
+    for t in tables {
+        if !names.insert(t.entry.name.as_str()) {
+            bail!("table {} given twice", t.entry.name);
+        }
+        w.write_all(&t.blob).context("writing table")?;
+        out.push(TableEntry { offset: pos, len: t.blob.len() as u64, xxh3: xxh3_64(&t.blob), ..t.entry.clone() });
+        pos += t.blob.len() as u64;
+    }
+    Ok((out, pos))
 }
 
 /// Write the catalogue and footer at `pos`; returns the end offset.
@@ -427,6 +449,16 @@ pub struct AppendOptions {
     /// Removed genomes to list again, each with the taxonomy to give it. They come from
     /// [`Archive::restorable`], which has checked that the input still has the stored content.
     pub restore: Vec<RemovedGenome>,
+    /// Tables to store; each replaces the table of its name, if there is one.
+    pub tables: Vec<NewTable>,
+    /// Tables to drop, by name. Their blobs stay in the file, unused.
+    pub drop_tables: Vec<String>,
+}
+
+impl AppendOptions {
+    fn changes_tables(&self) -> bool {
+        !self.tables.is_empty() || !self.drop_tables.is_empty()
+    }
 }
 
 /// A contig of one genome, or part of one: `ACCESSION:CONTIG` or `ACCESSION:CONTIG:FROM-TO`,
@@ -502,6 +534,19 @@ pub struct AppendSummary {
     pub reclassified: Vec<(String, String, String)>,
     /// Only from [`preview_append`]: restored genomes as (accession, taxonomy, pack).
     pub restored_genomes: Vec<(String, String, u32)>,
+    /// Tables written, and tables dropped.
+    pub tables_written: usize,
+    pub tables_dropped: usize,
+}
+
+/// Every table to drop must exist.
+fn check_drop_tables(cat: &Catalog, aopts: &AppendOptions) -> Result<()> {
+    for d in &aopts.drop_tables {
+        if !cat.tables.iter().any(|t| &t.name == d) {
+            bail!("the archive has no table {d}");
+        }
+    }
+    Ok(())
 }
 
 /// Every genome to restore must still have a free place in its pack and an unused accession.
@@ -576,10 +621,11 @@ pub fn preview_append(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
         bail!("append: {} is already in the archive", g.accession);
     }
     check_restore(&ar.catalog, &aopts.restore)?;
+    check_drop_tables(&ar.catalog, aopts)?;
     let mut cat = ar.catalog.clone();
-    let mut sum = AppendSummary { old_bytes: ar.file_len, ..Default::default() };
+    let mut sum = AppendSummary { old_bytes: ar.file_len, tables_written: aopts.tables.len(), tables_dropped: aopts.drop_tables.len(), ..Default::default() };
     edit_catalog(&mut cat, aopts, &mut sum, true);
-    sum.unchanged = genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0 && sum.restored == 0;
+    sum.unchanged = genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0 && sum.restored == 0 && !aopts.changes_tables();
     sum.build.n_genomes = genomes.len();
     sum.build.n_packs = packs.len();
     sum.build.archive_bytes = ar.file_len;
@@ -760,6 +806,7 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
         bail!("append: {} is already in the archive (was it changed by another append?)", g.accession);
     }
     check_restore(&ar.catalog, &aopts.restore)?;
+    check_drop_tables(&ar.catalog, aopts)?;
     if opts.verify {
         ar.verify_restore(&aopts.restore)?;
     }
@@ -774,7 +821,7 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
     let mut taxon_id = edit_catalog(&mut cat, aopts, &mut sum, false);
     let old_meta = cat.meta.clone();
     merge_meta(&mut cat.meta, &opts.meta);
-    if genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0 && sum.restored == 0 && cat.meta == old_meta {
+    if genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0 && sum.restored == 0 && cat.meta == old_meta && !aopts.changes_tables() {
         // a new catalogue would only add dead space (31 MB each time on GTDB R232)
         sum.unchanged = true;
         sum.build.archive_bytes = old_len;
@@ -819,6 +866,11 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
         sum.build.n_genomes = ge.len();
         cat.packs.extend(pe);
         cat.genomes.extend(ge);
+        let (written, pos) = write_tables(&mut w, pos, &aopts.tables)?;
+        cat.tables.retain(|t| !aopts.drop_tables.contains(&t.name) && !written.iter().any(|n| n.name == t.name));
+        sum.tables_written = written.len();
+        sum.tables_dropped = aopts.drop_tables.len();
+        cat.tables.extend(written);
         cat.params = format!("{} | append {}: {}", cat.params, crate::timestamp::now_iso(), opts.params);
         let end = write_catalog(&mut w, pos, &cat)?;
         w.flush()?;
@@ -1014,6 +1066,9 @@ impl Archive {
         if let Some(i) = catalog.packs.iter().position(|p| p.offset < SUPERBLOCK_LEN || p.offset.checked_add(p.len).is_none_or(|end| end > packs_end)) {
             bail!("catalogue places pack {i} outside the archive");
         }
+        if let Some(t) = catalog.tables.iter().find(|t| t.offset < SUPERBLOCK_LEN || t.offset.checked_add(t.len).is_none_or(|end| end > packs_end)) {
+            bail!("catalogue places table {} outside the archive", t.name);
+        }
         let file_len = foot + FOOTER_LEN;
         // the footer in use says how the archive is laid out now: an append to an older
         // archive leaves the superblock as it was
@@ -1048,7 +1103,9 @@ impl Archive {
         }
         let mut known: std::collections::HashSet<(u32, u32)> = cat.genomes.iter().map(|g| (g.pack, g.index)).collect();
         // pack end -> pack start, to step back over the packs an append wrote
-        let pack_start: HashMap<u64, u64> = cat.packs.iter().filter(|p| p.len > 0).map(|p| (p.offset + p.len, p.offset)).collect();
+        // (table blobs lie there too, between an append's packs and its catalogue)
+        let mut pack_start: HashMap<u64, u64> =
+            cat.packs.iter().map(|p| (p.offset, p.len)).chain(cat.tables.iter().map(|t| (t.offset, t.len))).filter(|&(_, len)| len > 0).map(|(o, len)| (o + len, o)).collect();
         let mut end = self.file_len - FOOTER_LEN - self.catalog_bytes;
         while (out.len() as u64) < n_removed {
             while let Some(&start) = pack_start.get(&end) {
@@ -1058,9 +1115,17 @@ impl Archive {
             if end < SUPERBLOCK_LEN + FOOTER_LEN {
                 break;
             }
-            let Some(z) = catalog_at(&self.file, end - FOOTER_LEN, false)? else { break };
+            let Some(z) = catalog_at(&self.file, end - FOOTER_LEN, false)? else {
+                break;
+            };
             end -= FOOTER_LEN + z.len() as u64;
-            let Ok(old) = Catalog::from_stored(&z) else { break };
+            let Ok(old) = Catalog::from_stored(&z) else {
+                break;
+            };
+            // a table this catalogue had and a later one replaced
+            for t in old.tables.iter().filter(|t| t.len > 0 && t.offset.checked_add(t.len).is_some()) {
+                pack_start.entry(t.offset + t.len).or_insert(t.offset);
+            }
             for g in old.genomes {
                 let in_pack = cat.packs.get(g.pack as usize).is_some_and(|p| g.index < p.n_genomes);
                 if in_pack && known.insert((g.pack, g.index)) {
@@ -1089,7 +1154,9 @@ impl Archive {
         let found: Vec<Option<RemovedGenome>> = genomes
             .par_iter()
             .map(|g| {
-                let Some(candidates) = by_accession.get(crate::catalog::normalize_accession(&g.accession)) else { return Ok(None) };
+                let Some(candidates) = by_accession.get(crate::catalog::normalize_accession(&g.accession)) else {
+                    return Ok(None);
+                };
                 let data = read_genome_file(&g.path)?;
                 let md5 = pack::md5_of(&data);
                 let same = candidates.iter().find(|r| r.entry.raw_size == data.len() as u64 && r.entry.md5 == md5);
@@ -1125,6 +1192,47 @@ impl Archive {
             }
             Ok(())
         })
+    }
+
+    /// The blob of a table, checked against its checksum.
+    pub fn read_table_bytes(&self, t: &TableEntry) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; t.len as usize];
+        self.file.read_exact_at(&mut buf, t.offset)?;
+        if xxh3_64(&buf) != t.xxh3 {
+            bail!("checksum mismatch in table {}", t.name);
+        }
+        Ok(buf)
+    }
+
+    /// A table's blob, its directory read now and its columns when decoded.
+    pub fn open_table(&self, t: &TableEntry) -> Result<crate::table::StoredTable> {
+        crate::table::StoredTable::open(self.file.try_clone()?, t.offset, t.len, self.stored_genomes())
+    }
+
+    /// Genomes the packs hold, listed or not: no table has more rows.
+    pub fn stored_genomes(&self) -> u64 {
+        self.catalog.packs.iter().map(|p| u64::from(p.n_genomes)).sum()
+    }
+
+    /// Read every table, check its checksums and decode all its columns. Returns the tables
+    /// and their total size.
+    pub fn check_tables(&self, decode: bool) -> Result<(usize, u64)> {
+        for t in &self.catalog.tables {
+            let blob = self.read_table_bytes(t)?;
+            if decode {
+                let s = crate::table::StoredTable::parse(blob, self.stored_genomes()).with_context(|| format!("table {}", t.name))?;
+                let cols = s.decode_all().with_context(|| format!("table {}", t.name))?;
+                let mut seen = std::collections::HashSet::new();
+                for r in 0..s.rows {
+                    if let crate::table::Cell::Text(a) = cols[0].cell(r) {
+                        if !seen.insert(a) {
+                            bail!("table {}: accession {a} has two rows", t.name);
+                        }
+                    }
+                }
+            }
+        }
+        Ok((self.catalog.tables.len(), self.catalog.tables.iter().map(|t| t.len).sum()))
     }
 
     pub fn read_pack_bytes(&self, pack: u32) -> Result<Vec<u8>> {
@@ -1337,6 +1445,18 @@ impl Archive {
                 genomes.push(GenomeEntry { taxon: taxon_new[g.taxon as usize], pack: new_id[g.pack as usize], ..g.clone() });
             }
             genomes.sort_by_key(|g| (g.pack, g.index));
+            // tables keep the rows of the genomes kept
+            let keep: std::collections::HashSet<&str> = genomes.iter().map(|g| g.accession.as_str()).collect();
+            let mut new_tables = Vec::with_capacity(cat.tables.len());
+            for t in &cat.tables {
+                let blob = self.read_table_bytes(t)?;
+                match crate::table::filter_table(t, blob.clone(), self.stored_genomes(), &keep).with_context(|| format!("table {}", t.name))? {
+                    Some(nt) => new_tables.push(nt),
+                    None => new_tables.push(NewTable { entry: t.clone(), blob }),
+                }
+            }
+            let (tables, pos) = write_tables(&mut w, pos, &new_tables)?;
+            drop(new_tables);
             let stored: u64 = packs.iter().map(|p| p.n_genomes as u64).sum();
             let summary = CopySummary {
                 genomes: genomes.len(),
@@ -1355,6 +1475,7 @@ impl Archive {
                 taxa,
                 packs,
                 genomes,
+                tables,
             };
             let end = write_catalog(&mut w, pos, &new)?;
             w.flush()?;

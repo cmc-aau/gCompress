@@ -6,11 +6,13 @@ use gcompress::archive::{build_archive, Archive, BuildOptions};
 use gcompress::catalog::taxon_matches;
 use gcompress::pack::{CodecOptions, SeqCodec, STREAM_NAMES};
 use gcompress::plan::{check_inputs, check_pack_sizes, plan_packs, read_accessions, read_genomes_tsv, read_order, PlanOptions};
+use gcompress::table::{CatColumn, ColType, GenomeView, NewTable, RawTable, ViewColumn, CATALOG_COLUMNS};
 use gcompress::{tar, timestamp};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 mod logging;
@@ -61,9 +63,124 @@ enum Cmd {
     Repair(RepairArgs),
     /// Order genomes within each species by MinHash similarity (for `build --order`)
     Order(OrderArgs),
+    /// Add, drop, export or describe tables of per-genome metadata
+    Table(TableArgs),
+    /// Run an SQL query over the genomes and tables of an archive; prints TSV
+    Sql(SqlArgs),
     /// Benchmark the sequence codec on a list of FASTA files (development)
     #[command(hide = true)]
     CodecBench(CodecBenchArgs),
+}
+
+#[derive(Args)]
+struct TableArgs {
+    #[command(subcommand)]
+    cmd: TableCmd,
+}
+
+#[derive(Subcommand)]
+enum TableCmd {
+    /// Add a table: one row per genome, keyed by accession (TSV, or CSV by name; plain,
+    /// gzip or zstd). Several files are stacked by column name
+    Add(TableAddArgs),
+    /// Drop a table
+    Drop(TableDropArgs),
+    /// Write a table as TSV
+    Export(TableExportArgs),
+    /// List the tables, or the columns of one with their types
+    Schema(TableSchemaArgs),
+}
+
+#[derive(Args)]
+struct TableAddArgs {
+    archive: PathBuf,
+    /// Table name: lowercase letters, digits and '_', e.g. metadata
+    name: String,
+    /// Files to read
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
+    /// Column holding the accessions [default: `accession`, else the first column]
+    #[arg(long)]
+    key: Option<String>,
+    /// Set column types instead of inferring them: COLUMN=TYPE, comma-separated, with TYPE
+    /// one of integer, real, boolean, date, text
+    #[arg(long, value_delimiter = ',', value_name = "COLUMN=TYPE", value_parser = parse_type)]
+    types: Vec<(String, ColType)>,
+    /// Replace the table of this name
+    #[arg(long, conflicts_with = "merge")]
+    replace: bool,
+    /// Merge into the table of this name: rows for the accessions in FILES replace theirs,
+    /// other rows are kept, and the columns of both are kept
+    #[arg(long)]
+    merge: bool,
+}
+
+#[derive(Args)]
+struct TableDropArgs {
+    archive: PathBuf,
+    name: String,
+}
+
+#[derive(Args)]
+struct TableExportArgs {
+    archive: PathBuf,
+    name: String,
+    /// Write to this file instead of stdout
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Only these columns, comma-separated
+    #[arg(long, value_delimiter = ',')]
+    columns: Vec<String>,
+    /// Leave out the header row
+    #[arg(long)]
+    no_header: bool,
+}
+
+#[derive(Args)]
+struct TableSchemaArgs {
+    archive: PathBuf,
+    /// A table, or `genomes` for every column SQL and `list --columns` can use [default:
+    /// list the tables]
+    name: Option<String>,
+    /// Also show each column's range or most common values (decodes the table)
+    #[arg(long)]
+    summary: bool,
+}
+
+#[derive(Args)]
+struct SqlArgs {
+    archive: PathBuf,
+    /// One query. `genomes` has a row per genome with the catalogue's columns and every
+    /// table's; each table is also there by its own name. E.g. "SELECT genus, count(*) FROM
+    /// genomes GROUP BY genus"
+    query: String,
+    /// Write CSV instead of TSV
+    #[arg(long)]
+    csv: bool,
+    /// Leave out the header row
+    #[arg(long)]
+    no_header: bool,
+}
+
+/// `NAME=FILE[,FILE...]` for `--table`.
+fn parse_table_arg(s: &str) -> std::result::Result<(String, Vec<PathBuf>), String> {
+    let Some((name, files)) = s.split_once('=') else {
+        return Err("expected NAME=FILE[,FILE...]".into());
+    };
+    gcompress::table::check_table_name(name.trim()).map_err(|e| e.to_string())?;
+    let files: Vec<PathBuf> = files.split(',').map(|f| PathBuf::from(f.trim())).filter(|f| !f.as_os_str().is_empty()).collect();
+    if files.is_empty() {
+        return Err("expected NAME=FILE[,FILE...]".into());
+    }
+    Ok((name.trim().to_string(), files))
+}
+
+/// `COLUMN=TYPE` for `--types`.
+fn parse_type(s: &str) -> std::result::Result<(String, ColType), String> {
+    let Some((c, t)) = s.rsplit_once('=') else {
+        return Err("expected COLUMN=TYPE".into());
+    };
+    Ok((c.trim().to_string(), ColType::parse(t).map_err(|e| e.to_string())?))
 }
 
 #[derive(Args)]
@@ -105,9 +222,13 @@ struct AppendArgs {
     archive: PathBuf,
     /// TSV: accession, FASTA path, GTDB taxonomy[, genome size bp]. Genomes not yet in the
     /// archive are added; genomes already in it take this taxonomy. May be left out when only
-    /// --remove or --meta is given.
-    #[arg(short, long, required_unless_present_any = ["remove", "meta"])]
+    /// --remove, --meta or --table is given.
+    #[arg(short, long, required_unless_present_any = ["remove", "meta", "table"])]
     genomes: Option<PathBuf>,
+    /// Store a table of per-genome metadata, NAME=FILE[,FILE...] (repeatable); it replaces the
+    /// table of that name. Rows are keyed by the column `accession`, else the first column
+    #[arg(long, value_name = "NAME=FILE", value_parser = parse_table_arg)]
+    table: Vec<(String, Vec<PathBuf>)>,
     /// Set a metadata value, KEY=VALUE (repeatable); `KEY=` removes the key
     #[arg(long, value_name = "KEY=VALUE", value_parser = parse_meta)]
     meta: Vec<(String, String)>,
@@ -251,6 +372,11 @@ struct BuildArgs {
     /// `info` shows it
     #[arg(long, value_name = "KEY=VALUE", value_parser = parse_meta)]
     meta: Vec<(String, String)>,
+    /// Store a table of per-genome metadata, NAME=FILE[,FILE...] (repeatable): TSV, or CSV by
+    /// name; plain, gzip or zstd. Rows are keyed by the column `accession`, else the first
+    /// column; see `gcompress table add` for more options
+    #[arg(long, value_name = "NAME=FILE", value_parser = parse_table_arg)]
+    table: Vec<(String, Vec<PathBuf>)>,
     /// Only print the packing plan
     #[arg(long)]
     dry_run: bool,
@@ -273,9 +399,19 @@ struct Selection {
     /// Select a genome by accession (repeatable)
     #[arg(long)]
     genome: Vec<String>,
-    /// File with one accession per line
+    /// File with one accession per line; `-` reads them from stdin
     #[arg(long)]
     list: Option<PathBuf>,
+    /// Keep the genomes for which this SQL expression is true; with --taxon, --genome, --list
+    /// or --sql, only among those. Any column of `gcompress table schema ARCHIVE genomes`, e.g.
+    /// "checkm2_completeness >= 95 AND checkm2_contamination < 5",
+    /// "ncbi_country LIKE 'Denmark%'", "genus = 'Escherichia' AND contigs = 1"
+    #[arg(long = "where", value_name = "EXPR")]
+    where_: Option<String>,
+    /// Select the genomes whose accessions an SQL query returns (its first column), e.g.
+    /// "SELECT accession FROM genomes ORDER BY bases DESC LIMIT 10"
+    #[arg(long, value_name = "QUERY")]
+    sql: Option<String>,
 }
 
 #[derive(Args)]
@@ -292,10 +428,10 @@ struct ExtractArgs {
     nested: bool,
     /// Write a contig, or part of one, to stdout as FASTA: ACCESSION:CONTIG or
     /// ACCESSION:CONTIG:FROM-TO, counted from 1 with both ends included. May be repeated
-    #[arg(long, value_name = "REGION", conflicts_with_all = ["all", "taxon", "genome", "list", "outdir", "tar", "gzip", "nested", "verify", "null"])]
+    #[arg(long, value_name = "REGION", conflicts_with_all = ["all", "taxon", "genome", "list", "where_", "sql", "outdir", "tar", "gzip", "nested", "verify", "null"])]
     region: Vec<String>,
     /// File of regions, one per line (see --region)
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "taxon", "genome", "list", "outdir", "tar", "gzip", "nested", "verify", "null"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "taxon", "genome", "list", "where_", "sql", "outdir", "tar", "gzip", "nested", "verify", "null"])]
     regions: Option<PathBuf>,
     /// Write all selected genomes, concatenated, to stdout (see --tar and --tag-headers for
     /// ways to keep the genomes apart)
@@ -329,9 +465,9 @@ struct ListArgs {
     long: bool,
     /// Print a table with these columns, comma-separated: accession, pack, index, fasta_bytes,
     /// contigs, bases, md5, verbatim, taxonomy, domain, phylum, class, order, family, genus,
-    /// species
-    #[arg(long, value_delimiter = ',', value_name = "COLUMNS", value_parser = parse_column, conflicts_with = "long")]
-    columns: Vec<Column>,
+    /// species, and any column of the archive's tables
+    #[arg(long, value_delimiter = ',', value_name = "COLUMNS", conflicts_with = "long")]
+    columns: Vec<String>,
     /// Print one line per contig: accession, contig, length and description (the rest of its
     /// header line). Reads the start of each pack; no sequence is decoded
     #[arg(long, conflicts_with_all = ["long", "columns"])]
@@ -339,45 +475,6 @@ struct ListArgs {
     /// Leave out the header row of --long, --columns and --contigs
     #[arg(long)]
     no_header: bool,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Column {
-    Accession,
-    Pack,
-    Index,
-    FastaBytes,
-    Contigs,
-    Bases,
-    Md5,
-    Verbatim,
-    Taxonomy,
-    /// One rank of the taxonomy, by its prefix letter.
-    Rank(char),
-}
-
-const COLUMNS: [(&str, Column); 16] = [
-    ("accession", Column::Accession),
-    ("pack", Column::Pack),
-    ("index", Column::Index),
-    ("fasta_bytes", Column::FastaBytes),
-    ("contigs", Column::Contigs),
-    ("bases", Column::Bases),
-    ("md5", Column::Md5),
-    ("verbatim", Column::Verbatim),
-    ("taxonomy", Column::Taxonomy),
-    ("domain", Column::Rank('d')),
-    ("phylum", Column::Rank('p')),
-    ("class", Column::Rank('c')),
-    ("order", Column::Rank('o')),
-    ("family", Column::Rank('f')),
-    ("genus", Column::Rank('g')),
-    ("species", Column::Rank('s')),
-];
-
-fn parse_column(s: &str) -> std::result::Result<Column, String> {
-    let known = || COLUMNS.iter().map(|c| c.0).collect::<Vec<_>>().join(", ");
-    COLUMNS.iter().find(|c| c.0 == s.trim()).map(|c| c.1).ok_or_else(|| format!("unknown column (known: {})", known()))
 }
 
 /// `KEY=VALUE` for `--meta`. Keys and values end up in one line of text each, so neither may
@@ -436,10 +533,10 @@ fn available_memory() -> Option<u64> {
 
 /// Open an archive for a command. It is never dropped: freeing the catalogue of a large
 /// archive entry by entry takes tens of milliseconds, which the exit of the process does at once.
-fn open_archive(path: &std::path::Path) -> Result<std::mem::ManuallyDrop<Archive>> {
+fn open_archive(path: &std::path::Path) -> Result<std::mem::ManuallyDrop<Arc<Archive>>> {
     let mut ar = Archive::open(path)?;
     ar.max_memory = max_memory();
-    Ok(std::mem::ManuallyDrop::new(ar))
+    Ok(std::mem::ManuallyDrop::new(Arc::new(ar)))
 }
 
 #[derive(Args)]
@@ -490,7 +587,8 @@ impl Cmd {
     /// and the threads, and ends with the time taken. Quick lookups (list, taxa, info, stats)
     /// log only warnings and errors.
     fn announce(&self) -> bool {
-        !matches!(self, Cmd::List(_) | Cmd::Taxa(_) | Cmd::Info(_) | Cmd::Stats(_) | Cmd::Completions(_))
+        let quick_table = matches!(self, Cmd::Table(t) if matches!(t.cmd, TableCmd::Export(_) | TableCmd::Schema(_)));
+        !quick_table && !matches!(self, Cmd::List(_) | Cmd::Taxa(_) | Cmd::Info(_) | Cmd::Stats(_) | Cmd::Completions(_) | Cmd::Sql(_))
     }
 }
 
@@ -552,6 +650,13 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Append(a) => cmd_append(a),
         Cmd::Repair(a) => cmd_repair(a),
         Cmd::Order(a) => cmd_order(a),
+        Cmd::Table(a) => match a.cmd {
+            TableCmd::Add(a) => cmd_table_add(a),
+            TableCmd::Drop(a) => cmd_table_drop(a),
+            TableCmd::Export(a) => cmd_table_export(a),
+            TableCmd::Schema(a) => cmd_table_schema(a),
+        },
+        Cmd::Sql(a) => cmd_sql(a),
         Cmd::CodecBench(a) => cmd_codec_bench(a),
     }
 }
@@ -586,6 +691,9 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
     if a.output.exists() && !a.force {
         bail!("{} already exists; use --force to replace it", a.output.display());
     }
+    // tables are read first: a bad table should not cost a build
+    let known: std::collections::HashSet<String> = genomes.iter().map(|g| gcompress::catalog::normalize_accession(&g.accession).to_string()).collect();
+    let tables = read_table_args(&a.table, &|acc| known.contains(acc))?;
     info!("Checking that every input file can be read.");
     check_inputs(&genomes)?;
     let seq_codec = if a.seq_codec == "zstd" { SeqCodec::Zstd } else { SeqCodec::Gseq };
@@ -606,7 +714,7 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
         if a.representatives.is_some() { " representatives=first" } else { "" }
     );
     info!("Encoding {} packs{}.", commas(packs.len() as u64), if a.verify { ", checking each against its input" } else { "" });
-    let s = build_archive(&genomes, &packs, &a.output, &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory() })?;
+    let s = build_archive(&genomes, &packs, &a.output, &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables })?;
     info!("Wrote {}:", a.output.display());
     info!(
         " - {} genomes in {} packs, {:.3} GB -> {:.3} GB ({:.1}x); {} genomes stored verbatim",
@@ -625,13 +733,20 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
 
 /// Returns selected genome ids and the number of requested taxa and accessions that matched
 /// nothing (each is named in a warning).
-fn select(ar: &Archive, sel: &Selection, default_all: bool) -> Result<(Vec<u32>, usize)> {
-    let any = sel.all || !sel.taxon.is_empty() || !sel.genome.is_empty() || sel.list.is_some();
-    if sel.all || (!any && default_all) {
-        return Ok(((0..ar.catalog.genomes.len() as u32).collect(), 0));
+///
+/// `--taxon`, `--genome`, `--list` and `--sql` add to each other; `--where` then keeps those of
+/// their genomes for which it is true (of all genomes when it is given alone or with `--all`).
+fn select(ar: &Arc<Archive>, sel: &Selection, default_all: bool) -> Result<(Vec<u32>, usize)> {
+    let sources = !sel.taxon.is_empty() || !sel.genome.is_empty() || sel.list.is_some() || sel.sql.is_some();
+    let any = sel.all || sources || sel.where_.is_some();
+    if !any && !default_all {
+        bail!("nothing selected: use --all, --taxon, --genome, --list, --where or --sql");
     }
-    if !any {
-        bail!("nothing selected: use --all, --taxon, --genome or --list");
+    if !sources {
+        return match &sel.where_ {
+            Some(w) => Ok((sql_where(ar, None, w)?, 0)),
+            None => Ok(((0..ar.catalog.genomes.len() as u32).collect(), 0)),
+        };
     }
     let mut ids = Vec::new();
     let mut empty_taxa = 0;
@@ -647,6 +762,13 @@ fn select(ar: &Archive, sel: &Selection, default_all: bool) -> Result<(Vec<u32>,
     if let Some(p) = &sel.list {
         accs.extend(read_accessions(p)?);
     }
+    if let Some(q) = &sel.sql {
+        let found = sql_accessions(ar, q)?;
+        if found.is_empty() {
+            warn!("The query returned no genomes.");
+        }
+        accs.extend(found);
+    }
     let (found, missing) = ar.resolve_accessions(accs.iter().map(|s| s.as_str()));
     for m in &missing {
         warn!("Accession not in archive: {m}");
@@ -654,7 +776,72 @@ fn select(ar: &Archive, sel: &Selection, default_all: bool) -> Result<(Vec<u32>,
     ids.extend(found);
     ids.sort_unstable();
     ids.dedup();
+    if let Some(w) = &sel.where_ {
+        ids = if sel.all { sql_where(ar, None, w)? } else { sql_where(ar, Some(ids), w)? };
+    }
     Ok((ids, empty_taxa + missing.len()))
+}
+
+#[cfg(feature = "sql")]
+fn sql_where(ar: &Arc<Archive>, ids: Option<Vec<u32>>, expr: &str) -> Result<Vec<u32>> {
+    let view = Arc::new(GenomeView::new(Arc::clone(ar))?);
+    let mut found = gcompress::sql::Sql::open(view, ids)?.ids_where(expr).context("--where")?;
+    found.sort_unstable();
+    found.dedup();
+    if found.is_empty() {
+        warn!("No genomes match --where.");
+    }
+    Ok(found)
+}
+
+#[cfg(feature = "sql")]
+fn sql_accessions(ar: &Arc<Archive>, query: &str) -> Result<Vec<String>> {
+    let view = Arc::new(GenomeView::new(Arc::clone(ar))?);
+    gcompress::sql::Sql::open(view, None)?.first_column(query).context("--sql")
+}
+
+#[cfg(not(feature = "sql"))]
+fn sql_where(_: &Arc<Archive>, _: Option<Vec<u32>>, _: &str) -> Result<Vec<u32>> {
+    bail!("--where needs a gcompress built with SQL (the `sql` feature)")
+}
+
+#[cfg(not(feature = "sql"))]
+fn sql_accessions(_: &Arc<Archive>, _: &str) -> Result<Vec<String>> {
+    bail!("--sql needs a gcompress built with SQL (the `sql` feature)")
+}
+
+/// Read the tables of `--table NAME=FILE,...`, keeping the rows whose accession `known`
+/// accepts, and log what was read.
+fn read_table_args(specs: &[(String, Vec<PathBuf>)], known: &(dyn Fn(&str) -> bool + Sync)) -> Result<Vec<NewTable>> {
+    let mut out = Vec::new();
+    for (name, files) in specs {
+        out.push(read_table(name, files, None, &[], None, known)?);
+    }
+    Ok(out)
+}
+
+/// Read one table from `files` (merged into `merge_into` if given) and log what was read.
+fn read_table(name: &str, files: &[PathBuf], key: Option<&str>, types: &[(String, ColType)], merge_into: Option<RawTable>, known: &(dyn Fn(&str) -> bool + Sync)) -> Result<NewTable> {
+    info!("Reading table {name} from {}.", files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", "));
+    let mut raw = RawTable::read(files).with_context(|| format!("table {name}"))?;
+    raw.set_key(key).with_context(|| format!("table {name}"))?;
+    if let Some(old) = merge_into {
+        raw = old.merge(raw);
+    }
+    let source = files.iter().map(|f| f.file_name().map_or_else(|| f.display().to_string(), |n| n.to_string_lossy().into_owned())).collect::<Vec<_>>().join(", ");
+    let (t, rep) = gcompress::table::encode_raw(name, &raw, types, known, &source).with_context(|| format!("table {name}"))?;
+    info!(" - {} rows, {} columns; {} stored", commas(rep.rows_kept as u64), t.entry.columns.len(), scaled(t.blob.len() as u64, "B"));
+    if rep.not_in_archive > 0 {
+        let n = rep.not_in_archive as u64;
+        warn!("Table {name}: {} for genomes not in the archive {} left out.", plural(n, "row", "rows"), if n == 1 { "was" } else { "were" });
+    }
+    if rep.no_key > 0 {
+        let n = rep.no_key as u64;
+        warn!("Table {name}: {} with no accession {} left out.", plural(n, "row", "rows"), if n == 1 { "was" } else { "were" });
+    }
+    let types: Vec<String> = t.entry.columns.iter().skip(1).map(|c| format!("{} {}", c.name, c.ty.name())).collect();
+    log::debug!("Table {name}: {}", types.join(", "));
+    Ok(t)
 }
 
 /// What the stdout writer thread receives for one genome: a tar header (or nothing) and the
@@ -921,9 +1108,9 @@ fn cmd_list(a: ListArgs) -> Result<()> {
         }
         return list_contigs(&ar, &ids, &mut out);
     }
-    let columns: Vec<Column> = match (a.long, a.columns.is_empty()) {
-        (true, _) => vec![Column::Accession, Column::Pack, Column::FastaBytes, Column::Contigs, Column::Bases, Column::Taxonomy],
-        (false, false) => a.columns.clone(),
+    let names: Vec<String> = match (a.long, a.columns.is_empty()) {
+        (true, _) => ["accession", "pack", "fasta_bytes", "contigs", "bases", "taxonomy"].map(String::from).to_vec(),
+        (false, false) => a.columns.iter().map(|c| c.trim().to_string()).collect(),
         (false, true) => {
             for id in ids {
                 writeln!(out, "{}", ar.catalog.genomes[id as usize].accession)?;
@@ -931,34 +1118,279 @@ fn cmd_list(a: ListArgs) -> Result<()> {
             return Ok(());
         }
     };
+    // the tables are read only when a column of theirs is asked for
+    let catalog_only = names.iter().all(|n| CATALOG_COLUMNS.iter().any(|c| c.0 == n));
+    let view = if catalog_only { GenomeView::catalog_only(Arc::clone(&ar)) } else { GenomeView::new(Arc::clone(&ar))? };
+    let cols: Vec<ViewColumn> = names.iter().map(|n| view.find(n).ok_or_else(|| unknown_column(n, &view.closest(n)))).collect::<Result<_>>()?;
+    view.preload(&cols)?;
     if !a.no_header {
-        let names: Vec<&str> = columns.iter().map(|c| COLUMNS.iter().find(|k| k.1 == *c).map_or("", |k| k.0)).collect();
         writeln!(out, "{}", names.join("\t"))?;
     }
+    let mut line = String::new();
+    let mut cell = String::new();
     for id in ids {
-        let g = &ar.catalog.genomes[id as usize];
-        let taxonomy = &ar.catalog.taxa[g.taxon as usize];
-        for (i, c) in columns.iter().enumerate() {
+        line.clear();
+        for (i, &c) in cols.iter().enumerate() {
             if i > 0 {
-                out.write_all(b"\t")?;
+                line.push('\t');
             }
-            match c {
-                Column::Accession => write!(out, "{}", g.accession)?,
-                Column::Pack => write!(out, "{}", g.pack)?,
-                Column::Index => write!(out, "{}", g.index)?,
-                Column::FastaBytes => write!(out, "{}", g.raw_size)?,
-                Column::Contigs => write!(out, "{}", g.n_records)?,
-                Column::Bases => write!(out, "{}", g.seq_len)?,
-                Column::Md5 => g.md5.iter().try_for_each(|b| write!(out, "{b:02x}"))?,
-                Column::Verbatim => write!(out, "{}", if g.raw_mode { "yes" } else { "no" })?,
-                Column::Taxonomy => write!(out, "{taxonomy}")?,
-                // the name without its "g__" prefix; empty when the taxonomy lacks the rank
-                Column::Rank(r) => write!(out, "{}", taxonomy.split(';').find_map(|t| t.trim().strip_prefix(&format!("{r}__"))).unwrap_or(""))?,
-            }
+            cell.clear();
+            view.write_text(id, c, &mut cell)?;
+            push_tsv(&mut line, &cell);
         }
-        out.write_all(b"\n")?;
+        line.push('\n');
+        out.write_all(line.as_bytes())?;
     }
     Ok(())
+}
+
+fn unknown_column(name: &str, near: &[String]) -> anyhow::Error {
+    match near.is_empty() {
+        true => anyhow::anyhow!("no column {name:?} (`gcompress table schema ARCHIVE genomes` lists them)"),
+        false => anyhow::anyhow!("no column {name:?}; did you mean {}? (`gcompress table schema ARCHIVE genomes` lists them)", near.join(", ")),
+    }
+}
+
+/// Append a value to a TSV line; a tab or line break in it becomes a space.
+fn push_tsv(line: &mut String, v: &str) {
+    if v.contains(['\t', '\n', '\r']) {
+        line.extend(v.chars().map(|c| if matches!(c, '\t' | '\n' | '\r') { ' ' } else { c }));
+    } else {
+        line.push_str(v);
+    }
+}
+
+/// Append a value to a CSV line, quoted when it needs to be.
+#[cfg_attr(not(feature = "sql"), allow(dead_code))]
+fn push_csv(line: &mut String, v: &str) {
+    if v.contains([',', '"', '\n', '\r']) {
+        line.push('"');
+        line.push_str(&v.replace('"', "\"\""));
+        line.push('"');
+    } else {
+        line.push_str(v);
+    }
+}
+
+/// Where a command writes: a file, or stdout.
+fn output(path: Option<&PathBuf>) -> Result<Box<dyn Write>> {
+    Ok(match path {
+        Some(p) => Box::new(std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(p).with_context(|| format!("creating {}", p.display()))?)),
+        None => Box::new(std::io::BufWriter::with_capacity(1 << 20, std::io::stdout().lock())),
+    })
+}
+
+fn find_table<'a>(ar: &'a Archive, name: &str) -> Result<&'a gcompress::table::TableEntry> {
+    ar.catalog.tables.iter().find(|t| t.name == name).ok_or_else(|| match ar.catalog.tables.len() {
+        0 => anyhow::anyhow!("the archive has no tables"),
+        _ => anyhow::anyhow!("the archive has no table {name:?} (it has {})", ar.catalog.tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")),
+    })
+}
+
+fn cmd_table_add(a: TableAddArgs) -> Result<()> {
+    use gcompress::archive::{append_archive, AppendOptions};
+    let t0 = Instant::now();
+    gcompress::table::check_table_name(&a.name)?;
+    let ar = open_archive(&a.archive)?;
+    let existing = ar.catalog.tables.iter().find(|t| t.name == a.name).cloned();
+    if existing.is_some() && !a.replace && !a.merge {
+        bail!("the archive already has a table {}; use --replace or --merge", a.name);
+    }
+    let merge_into = match (&existing, a.merge) {
+        (Some(e), true) => {
+            info!("Reading table {} from the archive to merge into.", e.name);
+            let t = gcompress::table::LoadedTable::load(&ar, e)?;
+            let all: Vec<usize> = (0..t.n_columns()).collect();
+            t.preload(&all)?;
+            let cols: Vec<gcompress::table::Column> = all.iter().map(|&i| t.column(i).cloned()).collect::<Result<_>>()?;
+            Some(RawTable::from_columns(&t.names(), &cols))
+        }
+        _ => None,
+    };
+    let known: std::collections::HashSet<&str> = ar.catalog.genomes.iter().map(|g| g.accession.as_str()).collect();
+    let mut t = read_table(&a.name, &a.files, a.key.as_deref(), &a.types, merge_into, &|x| known.contains(x))?;
+    if let (Some(e), true) = (&existing, a.merge) {
+        t.entry.source = format!("{}; merged {}", e.source, t.entry.source);
+    }
+    let verb = match (&existing, a.merge) {
+        (None, _) => "add",
+        (Some(_), true) => "merge",
+        (Some(_), false) => "replace",
+    };
+    let params = format!("table {verb} {}", a.name);
+    let s = append_archive(&a.archive, &[], &[], &[], &BuildOptions { params, ..Default::default() }, &AppendOptions { tables: vec![t], ..Default::default() })?;
+    info!("Stored table {} in {}: {:.3} -> {:.3} GB in {:.1} s.", a.name, a.archive.display(), s.old_bytes as f64 / 1e9, s.build.archive_bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
+    if existing.is_some() {
+        info!("The table it replaces is still in the file, unused; `gcompress compact` reclaims the space.");
+    }
+    Ok(())
+}
+
+fn cmd_table_drop(a: TableDropArgs) -> Result<()> {
+    use gcompress::archive::{append_archive, AppendOptions};
+    let ar = open_archive(&a.archive)?;
+    find_table(&ar, &a.name)?;
+    let params = format!("table drop {}", a.name);
+    append_archive(&a.archive, &[], &[], &[], &BuildOptions { params, ..Default::default() }, &AppendOptions { drop_tables: vec![a.name.clone()], ..Default::default() })?;
+    info!("Dropped table {} from {}; its space is unused until `gcompress compact`.", a.name, a.archive.display());
+    Ok(())
+}
+
+fn cmd_table_export(a: TableExportArgs) -> Result<()> {
+    let ar = open_archive(&a.archive)?;
+    let t = gcompress::table::LoadedTable::load(&ar, find_table(&ar, &a.name)?)?;
+    let idx: Vec<usize> = if a.columns.is_empty() {
+        (0..t.n_columns()).collect()
+    } else {
+        a.columns.iter().map(|c| t.position(c.trim()).ok_or_else(|| unknown_column(c, &gcompress::table::closest(c, t.names().iter().map(|s| s.as_str()))))).collect::<Result<_>>()?
+    };
+    t.preload(&idx)?;
+    let cols: Vec<&gcompress::table::Column> = idx.iter().map(|&i| t.column(i)).collect::<Result<_>>()?;
+    let mut out = output(a.output.as_ref())?;
+    if !a.no_header {
+        writeln!(out, "{}", idx.iter().map(|&i| t.column_name(i)).collect::<Vec<_>>().join("\t"))?;
+    }
+    // rows are formatted in parallel, a batch of chunks at a time, and written in order
+    use rayon::prelude::*;
+    const CHUNK: usize = 4096;
+    let chunks: Vec<std::ops::Range<usize>> = (0..t.rows()).step_by(CHUNK).map(|s| s..(s + CHUNK).min(t.rows())).collect();
+    for batch in chunks.chunks(rayon::current_num_threads() * 4) {
+        let texts: Vec<String> = batch
+            .par_iter()
+            .map(|rows| {
+                let (mut text, mut cell) = (String::new(), String::new());
+                for r in rows.clone() {
+                    for (k, c) in cols.iter().enumerate() {
+                        if k > 0 {
+                            text.push('\t');
+                        }
+                        cell.clear();
+                        c.write_text(r, &mut cell);
+                        push_tsv(&mut text, &cell);
+                    }
+                    text.push('\n');
+                }
+                text
+            })
+            .collect();
+        for text in &texts {
+            out.write_all(text.as_bytes())?;
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn cmd_table_schema(a: TableSchemaArgs) -> Result<()> {
+    let ar = open_archive(&a.archive)?;
+    let mut out = output(None)?;
+    let c = &ar.catalog;
+    match a.name.as_deref() {
+        None => {
+            writeln!(out, "table\trows\tcolumns\tbytes\tadded\tsource")?;
+            for t in &c.tables {
+                writeln!(out, "{}\t{}\t{}\t{}\t{}\t{}", t.name, t.rows, t.columns.len(), t.len, t.added, t.source)?;
+            }
+        }
+        Some(gcompress::table::GENOMES) => {
+            // every column of `genomes`: from the catalogue's directory alone, unless asked to summarise
+            let cols = gcompress::table::view_columns(&c.tables);
+            let view = if a.summary { Some(GenomeView::new(Arc::clone(&ar))?) } else { None };
+            let mut summaries = std::collections::HashMap::new();
+            if let Some(v) = &view {
+                use rayon::prelude::*;
+                let table_cols: Vec<(usize, usize)> = cols.iter().filter_map(|c| if let ViewColumn::Table(t, i) = c.1 { Some((t, i)) } else { None }).collect();
+                summaries = table_cols.par_iter().map(|&(t, i)| Ok(((t, i), gcompress::table::summarise(v.tables[t].column(i)?)))).collect::<Result<_>>()?;
+            }
+            writeln!(out, "column\ttype\tfrom{}", if a.summary { "\tsummary" } else { "" })?;
+            for (name, col) in &cols {
+                let (ty, from) = match col {
+                    ViewColumn::Catalog(CatColumn::Accession | CatColumn::Md5 | CatColumn::Taxonomy | CatColumn::Rank(_)) => ("text".to_string(), "catalogue".to_string()),
+                    ViewColumn::Catalog(CatColumn::Verbatim) => ("boolean".to_string(), "catalogue".to_string()),
+                    ViewColumn::Catalog(_) => ("integer".to_string(), "catalogue".to_string()),
+                    ViewColumn::Table(t, i) => (c.tables[*t].columns[*i].ty.name().to_string(), format!("table {}", c.tables[*t].name)),
+                };
+                let summary = match (&view, col) {
+                    (Some(_), ViewColumn::Table(t, i)) => format!("\t{}", summaries[&(*t, *i)]),
+                    (Some(_), _) => "\t".to_string(),
+                    _ => String::new(),
+                };
+                writeln!(out, "{name}\t{ty}\t{from}{summary}")?;
+            }
+        }
+        Some(name) => {
+            let e = find_table(&ar, name)?;
+            let summaries: Option<Vec<String>> = if a.summary {
+                use rayon::prelude::*;
+                let t = gcompress::table::LoadedTable::load(&ar, e)?;
+                // decoding and summarising a column together, so few are held at once
+                Some((0..t.n_columns()).into_par_iter().with_max_len(1).map(|i| t.column(i).map(gcompress::table::summarise)).collect::<Result<_>>()?)
+            } else {
+                None
+            };
+            writeln!(out, "column\ttype\tmissing{}", if a.summary { "\tsummary" } else { "" })?;
+            for (i, col) in e.columns.iter().enumerate() {
+                let summary = summaries.as_ref().map_or(String::new(), |s| format!("\t{}", s[i]));
+                writeln!(out, "{}\t{}\t{}{summary}", col.name, col.ty.name(), col.nulls)?;
+            }
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+fn cmd_sql(a: SqlArgs) -> Result<()> {
+    let ar = open_archive(&a.archive)?;
+    let view = Arc::new(GenomeView::new(Arc::clone(&ar))?);
+    let sql = gcompress::sql::Sql::open(view, None)?;
+    let out = std::cell::RefCell::new(output(None)?);
+    let push = |line: &mut String, v: &str| {
+        if a.csv {
+            push_csv(line, v)
+        } else {
+            push_tsv(line, v)
+        }
+    };
+    let sep = if a.csv { ',' } else { '\t' };
+    let (mut line, mut cell) = (String::new(), String::new());
+    sql.query(
+        &a.query,
+        |names| {
+            if !a.no_header {
+                let mut line = String::new();
+                for (i, n) in names.iter().enumerate() {
+                    if i > 0 {
+                        line.push(sep);
+                    }
+                    push(&mut line, n);
+                }
+                writeln!(out.borrow_mut(), "{line}")?;
+            }
+            Ok(())
+        },
+        |row| {
+            line.clear();
+            for i in 0..row.as_ref().column_count() {
+                if i > 0 {
+                    line.push(sep);
+                }
+                cell.clear();
+                gcompress::sql::write_value(row.get_ref(i)?, &mut cell);
+                push(&mut line, &cell);
+            }
+            line.push('\n');
+            out.borrow_mut().write_all(line.as_bytes())?;
+            Ok(())
+        },
+    )?;
+    out.borrow_mut().flush()?;
+    Ok(())
+}
+
+#[cfg(not(feature = "sql"))]
+fn cmd_sql(_: SqlArgs) -> Result<()> {
+    bail!("this gcompress was built without SQL (the `sql` feature)")
 }
 
 fn cmd_taxa(a: TaxaArgs) -> Result<()> {
@@ -1146,7 +1578,9 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
     sizes.sort_unstable();
     let removed = c.packs.iter().map(|p| u64::from(p.n_genomes)).sum::<u64>().saturating_sub(n_genomes);
     let pack_bytes: u64 = c.packs.iter().map(|p| p.len).sum();
-    let old_catalogs = ar.file_len.saturating_sub(SUPERBLOCK_LEN + pack_bytes + ar.catalog_bytes + FOOTER_LEN);
+    let table_bytes: u64 = c.tables.iter().map(|t| t.len).sum();
+    // earlier catalogues, and tables since replaced or dropped
+    let old_catalogs = ar.file_len.saturating_sub(SUPERBLOCK_LEN + pack_bytes + table_bytes + ar.catalog_bytes + FOOTER_LEN);
     let unused = empty_bytes + partial_bytes + old_catalogs;
 
     let mut o = std::io::BufWriter::new(std::io::stdout().lock());
@@ -1193,6 +1627,10 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
     )?;
     if verbatim > 0 {
         writeln!(o, "{:W$}{} stored byte for byte (not plain nucleotide FASTA); not in the sequence and contig counts", "Verbatim", plural(verbatim, "genome", "genomes"))?;
+    }
+    for t in &c.tables {
+        let added = timestamp::parse(&t.added).map_or_else(|| t.added.clone(), timestamp::utc_iso);
+        writeln!(o, "{:W$}{}: {}, {}, {}; from {}, {added}", "Table", t.name, plural(t.rows, "row", "rows"), plural(t.columns.len() as u64, "column", "columns"), scaled(t.len, "B"), t.source)?;
     }
     writeln!(o)?;
 
@@ -1248,7 +1686,8 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
         writeln!(o, "  {:<13}{} ({}) with no genomes left, kept because other packs reference them", "references", plural(ref_only, "pack", "packs"), scaled(ref_only_bytes, "B"))?;
     }
     if old_catalogs > 0 {
-        writeln!(o, "  {:<13}{} of earlier catalogues, from {}", "catalogues", scaled(old_catalogs, "B"), plural(appends, "append", "appends"))?;
+        let tables = if c.params.contains("table ") { " and replaced or dropped tables" } else { "" };
+        writeln!(o, "  {:<13}{} of earlier catalogues{tables}, from {}", "catalogues", scaled(old_catalogs, "B"), plural(appends, "append", "appends"))?;
     }
     if ar.trailing_bytes > 0 {
         writeln!(
@@ -1310,6 +1749,10 @@ fn cmd_stats(a: StatsArgs) -> Result<()> {
 fn cmd_verify(a: VerifyArgs) -> Result<()> {
     let t0 = Instant::now();
     let ar = open_archive(&a.archive)?;
+    if !ar.catalog.tables.is_empty() {
+        let (n, bytes) = ar.check_tables(!a.quick)?;
+        info!("Tables: {} ({}) match their checksums{}.", n, scaled(bytes, "B"), if a.quick { "" } else { ", decode, and have one row per accession" });
+    }
     if a.quick {
         info!("Checking the checksums of {} packs.", commas(ar.catalog.packs.len() as u64));
         let (packs, bytes) = ar.check_packs()?;
@@ -1646,6 +2089,11 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         remove.extend(read_accessions(p)?);
     }
     let removed: HashSet<&str> = remove.iter().map(|r| gcompress::catalog::normalize_accession(r)).collect();
+    // a table keeps the rows of genomes the archive will hold: those it has and those added
+    let tables = {
+        let held: HashSet<&str> = ar.catalog.genomes.iter().map(|g| g.accession.as_str()).collect();
+        read_table_args(&a.table, &|x| !removed.contains(x) && (held.contains(x) || retaxonomy.contains_key(x)))?
+    };
     let (fresh, skipped) = ar.new_genomes(all);
     let fresh: Vec<_> = fresh.into_iter().filter(|g| !removed.contains(gcompress::catalog::normalize_accession(&g.accession))).collect();
     if !fresh.is_empty() {
@@ -1696,7 +2144,8 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     let reps = if a.representatives.is_some() { " representatives=first" } else { "" };
     let params = format!("min_pack_bases={} max_pack_bases={} seq_codec=gseq anchors={} {:?}{reps}", a.min_pack_bases, a.max_pack_bases, a.anchors, codec.gseq);
     check_pack_sizes(&fresh, &packs, &[])?;
-    let aopts = AppendOptions { remove, retaxonomy, restore };
+    let table_rows: Vec<(String, u64)> = tables.iter().map(|t| (t.entry.name.clone(), t.entry.rows)).collect();
+    let aopts = AppendOptions { remove, retaxonomy, restore, tables, drop_tables: Vec::new() };
     let warn_not_found = |s: &gcompress::archive::AppendSummary| {
         if !s.not_found.is_empty() {
             let shown: Vec<&str> = s.not_found.iter().take(10).map(|a| a.as_str()).collect();
@@ -1727,6 +2176,9 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         for (k, v) in &a.meta {
             writeln!(out, "metadata\t{k}\t-\t{}\t-", if v.is_empty() { "(removed)" } else { v })?;
         }
+        for (name, rows) in &table_rows {
+            writeln!(out, "table\t{name}\t-\t{rows} rows\t-")?;
+        }
         out.flush()?;
         info!(
             "Dry run: would add {} genomes in {} packs ({} with a reference pack), restore {}, remove {} and reclassify {}; {} was not changed",
@@ -1740,14 +2192,21 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         );
         return Ok(());
     }
-    let s = append_archive(&a.archive, &fresh, &packs, &refs, &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory() }, &aopts)?;
+    let s = append_archive(
+        &a.archive,
+        &fresh,
+        &packs,
+        &refs,
+        &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables: Vec::new() },
+        &aopts,
+    )?;
     warn_not_found(&s);
     if s.unchanged {
-        info!("Nothing to add, restore, remove, reclassify or set: {} is unchanged.", a.archive.display());
+        info!("Nothing to add, restore, remove, reclassify or store: {} is unchanged.", a.archive.display());
         return Ok(());
     }
     info!(
-        "Appended {} genomes in {} packs ({} with a reference pack; {:.3} GB raw), {} restored, {} removed, {} reclassified; archive {:.3} -> {:.3} GB in {:.1} s",
+        "Appended {} genomes in {} packs ({} with a reference pack; {:.3} GB raw), {} restored, {} removed, {} reclassified, {} tables stored; archive {:.3} -> {:.3} GB in {:.1} s",
         s.build.n_genomes,
         s.build.n_packs,
         s.with_reference,
@@ -1755,6 +2214,7 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         s.restored,
         s.removed,
         s.retaxonomized,
+        s.tables_written,
         s.old_bytes as f64 / 1e9,
         s.build.archive_bytes as f64 / 1e9,
         t0.elapsed().as_secs_f64()
