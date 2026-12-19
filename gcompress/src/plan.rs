@@ -20,14 +20,20 @@ pub struct InputGenome {
 /// Check that every input file exists and is readable metadata-wise, before hours of encoding
 /// reach the one that is not. Lists up to ten problems.
 pub fn check_inputs(genomes: &[InputGenome]) -> Result<()> {
+    let progress = crate::progress::Progress::new("Checking input files", genomes.len() as u64, crate::progress::Unit::Items);
     let bad: Vec<String> = genomes
         .par_iter()
-        .filter_map(|g| match std::fs::metadata(&g.path) {
-            Ok(m) if m.is_file() => None,
-            Ok(_) => Some(format!("{}: {} is not a file", g.accession, g.path)),
-            Err(e) => Some(format!("{}: {}: {e}", g.accession, g.path)),
+        .filter_map(|g| {
+            let r = match std::fs::metadata(&g.path) {
+                Ok(m) if m.is_file() => None,
+                Ok(_) => Some(format!("{}: {} is not a file", g.accession, g.path)),
+                Err(e) => Some(format!("{}: {}: {e}", g.accession, g.path)),
+            };
+            progress.inc(1);
+            r
         })
         .collect();
+    drop(progress);
     if !bad.is_empty() {
         let more = if bad.len() > 10 { format!("\n  ... and {} more", bad.len() - 10) } else { String::new() };
         bail!("{} input file(s) cannot be read:\n  {}{}", bad.len(), bad[..bad.len().min(10)].join("\n  "), more);
@@ -111,15 +117,21 @@ pub fn read_genomes_tsv(path: &Path) -> Result<Vec<InputGenome>> {
     }
     // Sizes not given come from the file: its length (FASTA bytes, a little over the bases),
     // or for .gz the uncompressed length the gzip trailer records.
+    let progress = match need_size.is_empty() {
+        true => crate::progress::Progress::hidden(),
+        false => crate::progress::Progress::new("Reading genome sizes", need_size.len() as u64, crate::progress::Unit::Items),
+    };
     let est: Vec<(usize, u64)> = need_size
         .par_iter()
         .map(|&i| {
             let g = &out[i];
             let len = std::fs::metadata(&g.path).map(|m| m.len()).unwrap_or(0);
             let e = if g.path.ends_with(".gz") { gzip_uncompressed_len(Path::new(&g.path), len) } else { len };
+            progress.inc(1);
             (i, e)
         })
         .collect();
+    drop(progress);
     for (i, e) in est {
         out[i].est_bases = e;
     }

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand};
+use log::{error, info, warn};
 use gcompress::archive::{build_archive, Archive, BuildOptions};
 use gcompress::catalog::taxon_matches;
 use gcompress::pack::{CodecOptions, SeqCodec, STREAM_NAMES};
@@ -11,6 +12,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
+
+mod logging;
 
 #[derive(Parser)]
 #[command(name = "gcompress", version, about = "Compressed, taxonomy-aware archives of genome assemblies")]
@@ -23,6 +26,9 @@ struct Cli {
     /// available at start]
     #[arg(long, global = true, value_name = "SIZE", value_parser = parse_size)]
     max_memory: Option<u64>,
+    /// Log only warnings and errors, and show no progress
+    #[arg(short, long, global = true)]
+    quiet: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -135,8 +141,6 @@ struct AppendArgs {
     /// pack), restored, removed and reclassified
     #[arg(long)]
     dry_run: bool,
-    #[arg(short, long)]
-    quiet: bool,
 }
 
 #[derive(Args)]
@@ -167,8 +171,6 @@ struct OrderArgs {
     /// Exact UPGMA up to this many genomes (at least 2); larger species are bisected first
     #[arg(long, default_value_t = 1500, value_parser = at_least::<2>)]
     leaf_max: usize,
-    #[arg(short, long)]
-    quiet: bool,
 }
 
 #[derive(Args)]
@@ -258,8 +260,6 @@ struct BuildArgs {
     /// Replace the output archive if it already exists
     #[arg(short, long)]
     force: bool,
-    #[arg(short, long)]
-    quiet: bool,
 }
 
 #[derive(Args)]
@@ -485,8 +485,25 @@ fn at_least<const MIN: usize>(s: &str) -> std::result::Result<usize, String> {
     }
 }
 
+impl Cmd {
+    /// Commands that can run for long: their log starts with the version, the command line
+    /// and the threads, and ends with the time taken. Quick lookups (list, taxa, info, stats)
+    /// log only warnings and errors.
+    fn announce(&self) -> bool {
+        !matches!(self, Cmd::List(_) | Cmd::Taxa(_) | Cmd::Info(_) | Cmd::Stats(_) | Cmd::Completions(_))
+    }
+}
+
 fn main() {
-    if let Err(e) = run() {
+    let start_time = Instant::now();
+    let cli = Cli::parse();
+    let level = if cli.quiet { log::LevelFilter::Warn } else { log::LevelFilter::Info };
+    if let Err(e) = logging::setup_logger(level) {
+        eprintln!("Failed to setup logger: {e}");
+        std::process::exit(1);
+    }
+    let announce = cli.cmd.announce();
+    if let Err(e) = run(cli) {
         // A closed pipe (e.g. `gcompress extract ... -c | head`) is not an error.
         let broken_pipe = e
             .chain()
@@ -494,15 +511,23 @@ fn main() {
         if broken_pipe {
             std::process::exit(0);
         }
-        eprintln!("Error: {e:#}");
+        error!("{e:#}");
         std::process::exit(1);
+    }
+    if announce {
+        info!("Execution time: {:.2} seconds", start_time.elapsed().as_secs_f64());
+        info!("Done.");
     }
 }
 
-fn run() -> Result<()> {
-    let cli = Cli::parse();
+fn run(cli: Cli) -> Result<()> {
     if let Some(t) = cli.threads {
         rayon::ThreadPoolBuilder::new().num_threads(t).build_global()?;
+    }
+    if cli.cmd.announce() {
+        info!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        info!("{}", std::env::args().collect::<Vec<String>>().join(" "));
+        info!("Using {} threads.", rayon::current_num_threads());
     }
     let budget = match cli.max_memory {
         Some(0) => None,
@@ -532,21 +557,22 @@ fn run() -> Result<()> {
 }
 
 fn cmd_build(a: BuildArgs) -> Result<()> {
-    let t0 = Instant::now();
+    info!("Reading genome table from file:");
     let genomes = read_genomes_tsv(&a.genomes)?;
+    let est: u64 = genomes.iter().map(|g| g.est_bases).sum();
+    info!(" - {} genomes, ~{:.2} Gbp", commas(genomes.len() as u64), est as f64 / 1e9);
     let order = a.order.as_ref().map(|p| read_order(p)).transpose()?;
-    let representatives = a.representatives.as_ref().map(|p| read_accessions(p)).transpose()?.unwrap_or_default().into_iter().collect();
+    if let Some(o) = &order {
+        info!("Read the genome order from file: {} accessions.", commas(o.len() as u64));
+    }
+    let representatives: std::collections::HashSet<String> =
+        a.representatives.as_ref().map(|p| read_accessions(p)).transpose()?.unwrap_or_default().into_iter().collect();
+    if a.representatives.is_some() {
+        info!("Read the species representatives from file: {} accessions.", commas(representatives.len() as u64));
+    }
     let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases, representatives };
     let packs = plan_packs(&genomes, order.as_ref(), &popts);
-    let est: u64 = genomes.iter().map(|g| g.est_bases).sum();
-    eprintln!(
-        "[build] {} genomes (~{:.2} Gbp) in {} packs (min {} / max {} bases)",
-        genomes.len(),
-        est as f64 / 1e9,
-        packs.len(),
-        a.min_pack_bases,
-        a.max_pack_bases
-    );
+    info!("Planned {} packs (min {} / max {} bases).", commas(packs.len() as u64), a.min_pack_bases, a.max_pack_bases);
     if a.dry_run {
         let mut out = std::io::stdout().lock();
         for (i, p) in packs.iter().enumerate() {
@@ -560,6 +586,7 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
     if a.output.exists() && !a.force {
         bail!("{} already exists; use --force to replace it", a.output.display());
     }
+    info!("Checking that every input file can be read.");
     check_inputs(&genomes)?;
     let seq_codec = if a.seq_codec == "zstd" { SeqCodec::Zstd } else { SeqCodec::Gseq };
     if seq_codec == SeqCodec::Gseq {
@@ -578,20 +605,20 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
         a.order.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "taxonomy+accession".into()),
         if a.representatives.is_some() { " representatives=first" } else { "" }
     );
-    let s = build_archive(&genomes, &packs, &a.output, &BuildOptions { codec, params, verbose: !a.quiet, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory() })?;
-    let el = t0.elapsed().as_secs_f64();
-    eprintln!(
-        "[build] done: {} genomes, {} packs, {:.3} GB -> {:.3} GB ({:.1}x) in {:.1} s; {} genomes stored verbatim",
-        s.n_genomes,
-        s.n_packs,
+    info!("Encoding {} packs{}.", commas(packs.len() as u64), if a.verify { ", checking each against its input" } else { "" });
+    let s = build_archive(&genomes, &packs, &a.output, &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory() })?;
+    info!("Wrote {}:", a.output.display());
+    info!(
+        " - {} genomes in {} packs, {:.3} GB -> {:.3} GB ({:.1}x); {} genomes stored verbatim",
+        commas(s.n_genomes as u64),
+        commas(s.n_packs as u64),
         s.raw_bytes as f64 / 1e9,
         s.archive_bytes as f64 / 1e9,
         s.raw_bytes as f64 / s.archive_bytes as f64,
-        el,
         s.raw_mode_genomes
     );
     for (i, name) in STREAM_NAMES.iter().enumerate() {
-        eprintln!("[build]   stream {:4}: {:>15} -> {:>13} bytes", name, s.stream_raw[i], s.stream_comp[i]);
+        info!(" - stream {:4}: {:>15} -> {:>13} bytes", name, s.stream_raw[i], s.stream_comp[i]);
     }
     Ok(())
 }
@@ -611,7 +638,7 @@ fn select(ar: &Archive, sel: &Selection, default_all: bool) -> Result<(Vec<u32>,
     for t in &sel.taxon {
         let v = ar.catalog.genomes_in_taxon(t);
         if v.is_empty() {
-            eprintln!("warning: no genomes in taxon '{t}'");
+            warn!("No genomes in taxon '{t}'.");
             empty_taxa += 1;
         }
         ids.extend(v);
@@ -622,7 +649,7 @@ fn select(ar: &Archive, sel: &Selection, default_all: bool) -> Result<(Vec<u32>,
     }
     let (found, missing) = ar.resolve_accessions(accs.iter().map(|s| s.as_str()));
     for m in &missing {
-        eprintln!("warning: accession not in archive: {m}");
+        warn!("Accession not in archive: {m}");
     }
     ids.extend(found);
     ids.sort_unstable();
@@ -646,7 +673,7 @@ fn extract_regions(ar: &Archive, a: &ExtractArgs) -> Result<()> {
         match s.parse::<Region>() {
             Ok(r) => regions.push((s, r)),
             Err(e) => {
-                eprintln!("warning: {e:#}");
+                warn!("{e:#}");
                 failed += 1;
             }
         }
@@ -657,7 +684,7 @@ fn extract_regions(ar: &Archive, a: &ExtractArgs) -> Result<()> {
         let r = match fetched {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("warning: {spec}: {e:#}");
+                warn!("{spec}: {e:#}");
                 failed += 1;
                 continue;
             }
@@ -735,6 +762,8 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
     let mtime = timestamp::parse(&ar.catalog.created).unwrap_or_else(timestamp::now_secs);
     let bytes = AtomicU64::new(0);
     let complete = AtomicBool::new(false);
+    info!("Extracting {} genomes.", commas(ids.len() as u64));
+    let progress = gcompress::progress::Progress::new("Extracting genomes", ids.len() as u64, gcompress::progress::Unit::Items);
     // stdout has one writer thread fed through a bounded queue, so decoding threads hand over
     // whole genomes instead of queueing on a lock around the pipe
     let (tx, rx) = std::sync::mpsc::sync_channel::<StdoutItem>(64);
@@ -768,6 +797,7 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
         });
         let decoded = ar.par_for_each(&ids, a.verify, |g, data| {
             bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+            progress.inc(1);
             if a.null {
                 return Ok(());
             }
@@ -819,11 +849,12 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
         (decoded, writer.join().expect("stdout writer panicked"))
     });
     // a failed write is the cause; the decoders only saw the queue close
+    drop(progress);
     written.context("writing to stdout")?;
     decoded?;
     let el = t0.elapsed().as_secs_f64();
     let b = bytes.load(Ordering::Relaxed);
-    eprintln!("[extract] {} genomes, {:.3} GB in {:.2} s ({:.0} MB/s)", ids.len(), b as f64 / 1e9, el, b as f64 / 1e6 / el);
+    info!("Extracted {} genomes, {:.3} GB in {:.2} s ({:.0} MB/s).", commas(ids.len() as u64), b as f64 / 1e9, el, b as f64 / 1e6 / el);
     if n_missing > 0 {
         bail!("{n_missing} requested taxa or accessions not found in the archive");
     }
@@ -872,7 +903,7 @@ fn list_contigs(ar: &Archive, ids: &[u32], out: &mut impl Write) -> Result<()> {
     }
     out.flush()?;
     if verbatim > 0 {
-        eprintln!("note: {verbatim} genome(s) are stored verbatim (their files are not FASTA) and have no contigs to list");
+        info!("{verbatim} genome(s) are stored verbatim (their files are not FASTA) and have no contigs to list.");
     }
     Ok(())
 }
@@ -1280,10 +1311,11 @@ fn cmd_verify(a: VerifyArgs) -> Result<()> {
     let t0 = Instant::now();
     let ar = open_archive(&a.archive)?;
     if a.quick {
+        info!("Checking the checksums of {} packs.", commas(ar.catalog.packs.len() as u64));
         let (packs, bytes) = ar.check_packs()?;
         let el = t0.elapsed().as_secs_f64();
-        eprintln!(
-            "[verify] OK (quick): {} packs ({:.3} GB) and the catalogue match their checksums; no genome was decoded. {:.2} s ({:.0} MB/s)",
+        info!(
+            "OK (quick): {} packs ({:.3} GB) and the catalogue match their checksums; no genome was decoded. {:.2} s ({:.0} MB/s)",
             packs,
             bytes as f64 / 1e9,
             el,
@@ -1293,13 +1325,17 @@ fn cmd_verify(a: VerifyArgs) -> Result<()> {
     }
     let ids: Vec<u32> = (0..ar.catalog.genomes.len() as u32).collect();
     let bytes = AtomicU64::new(0);
+    info!("Decoding {} genomes and checking their MD5s.", commas(ids.len() as u64));
+    let progress = gcompress::progress::Progress::new("Verifying genomes", ids.len() as u64, gcompress::progress::Unit::Items);
     ar.par_for_each(&ids, true, |_, d| {
         bytes.fetch_add(d.len() as u64, Ordering::Relaxed);
+        progress.inc(1);
         Ok(())
     })?;
+    drop(progress);
     let el = t0.elapsed().as_secs_f64();
     let b = bytes.load(Ordering::Relaxed);
-    eprintln!("[verify] OK: {} genomes, {:.3} GB in {:.2} s ({:.0} MB/s)", ids.len(), b as f64 / 1e9, el, b as f64 / 1e6 / el);
+    info!("OK: {} genomes, {:.3} GB in {:.2} s ({:.0} MB/s).", commas(ids.len() as u64), b as f64 / 1e9, el, b as f64 / 1e6 / el);
     Ok(())
 }
 
@@ -1328,9 +1364,10 @@ fn cmd_subset(a: SubsetArgs) -> Result<()> {
     }
     check_output(&a.archive, &a.output, a.force)?;
     let note = format!("subset {}: {} of {} genomes", timestamp::now_iso(), ids.len(), ar.catalog.genomes.len());
+    info!("Copying the packs of {} genomes to {}.", commas(ids.len() as u64), a.output.display());
     let s = ar.copy_to(&ids, &a.output, &note)?;
-    eprintln!(
-        "[subset] {} genomes in {} packs, {:.3} GB (of {:.3} GB) in {:.1} s{}",
+    info!(
+        "Wrote {} genomes in {} packs, {:.3} GB (of {:.3} GB) in {:.1} s{}.",
         s.genomes,
         s.packs,
         s.archive_bytes as f64 / 1e9,
@@ -1353,9 +1390,10 @@ fn cmd_compact(a: CompactArgs) -> Result<()> {
         bail!("the archive lists no genomes");
     }
     let note = format!("compact {}", timestamp::now_iso());
+    info!("Copying the packs in use to {}.", a.output.display());
     let s = ar.copy_to(&ids, &a.output, &note)?;
-    eprintln!(
-        "[compact] {} genomes in {} packs ({} dropped): {:.3} GB -> {:.3} GB, {} reclaimed, in {:.1} s",
+    info!(
+        "Wrote {} genomes in {} packs ({} dropped): {:.3} GB -> {:.3} GB, {} reclaimed, in {:.1} s.",
         s.genomes,
         s.packs,
         plural(s.packs_dropped as u64, "pack", "packs"),
@@ -1400,7 +1438,7 @@ fn cmd_codec_bench(a: CodecBenchArgs) -> Result<()> {
     }
     let hdr = hdrs.len();
     let hdr_z = zstd::bulk::compress(&hdrs, 19)?.len();
-    eprintln!("[bench] {} files, {} residues, {} header bytes, read in {:.1} s", paths.len(), res.len(), hdr, t0.elapsed().as_secs_f64());
+    info!("{} files, {} residues, {} header bytes, read in {:.1} s", paths.len(), res.len(), hdr, t0.elapsed().as_secs_f64());
     let n = res.len() as f64;
     let t1 = Instant::now();
     let (enc, stats) = if a.codec == "zstd" {
@@ -1498,6 +1536,7 @@ fn cmd_order(a: OrderArgs) -> Result<()> {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering as AO};
     let t0 = Instant::now();
+    info!("Reading genome table from file.");
     let genomes = gcompress::plan::read_genomes_tsv(&a.genomes)?;
     let p = OrderParams { k: a.k, sketch: a.sketch, leaf_max: a.leaf_max };
     // species = taxonomy string (its last rank identifies it, but keep the full lineage)
@@ -1510,25 +1549,28 @@ fn cmd_order(a: OrderArgs) -> Result<()> {
     }
     let big = |v: &Vec<usize>| v.len() >= a.min_species && v.iter().map(|&i| genomes[i].est_bases).sum::<u64>() >= a.min_species_bases;
     let need: Vec<usize> = by_species.values().filter(|v| big(v)).flatten().copied().collect();
-    if !a.quiet {
-        eprintln!("[order] {} genomes, {} species; sketching {} genomes in species with >= {}", genomes.len(), by_species.len(), need.len(), a.min_species);
-    }
-    let done = AtomicU64::new(0);
+    info!(
+        "{} genomes, {} species; sketching the {} genomes in species with >= {} genomes.",
+        commas(genomes.len() as u64),
+        commas(by_species.len() as u64),
+        commas(need.len() as u64),
+        a.min_species
+    );
     let bytes = AtomicU64::new(0);
+    let progress = gcompress::progress::Progress::new("Sketching genomes", need.len() as u64, gcompress::progress::Unit::Items);
     let sk_list: Vec<(usize, Vec<u64>)> = need
         .par_iter()
         .map(|&i| -> Result<(usize, Vec<u64>)> {
             let d = gcompress::archive::read_genome_file(&genomes[i].path)?;
             let s = sketch_fasta(&d, &p);
-            let n = done.fetch_add(1, AO::Relaxed) + 1;
             let b = bytes.fetch_add(d.len() as u64, AO::Relaxed) + d.len() as u64;
-            if !a.quiet && n.is_multiple_of(20000) {
-                let el = t0.elapsed().as_secs_f64();
-                eprintln!("[order] sketched {n}/{} ({:.1} Gbp, {:.0} MB/s, {:.0} s)", need.len(), b as f64 / 1e9, b as f64 / 1e6 / el, el);
-            }
+            progress.set_detail(format!("{:.1} Gbp, {:.0} MB/s", b as f64 / 1e9, b as f64 / 1e6 / t0.elapsed().as_secs_f64()));
+            progress.inc(1);
             Ok((i, s))
         })
         .collect::<Result<_>>()?;
+    drop(progress);
+    info!("Ordering genomes within species.");
     let mut sk: Vec<Vec<u64>> = vec![Vec::new(); genomes.len()];
     for (i, s) in sk_list {
         sk[i] = s;
@@ -1553,9 +1595,9 @@ fn cmd_order(a: OrderArgs) -> Result<()> {
         .map(|(k, g)| (g.iter().filter_map(|&i| leaf_rank.get(&genomes[i].accession).copied()).min().unwrap_or(usize::MAX), k))
         .collect();
     sp.sort();
-    if !a.quiet && !a.tree.is_empty() {
+    if !a.tree.is_empty() {
         let placed = sp.iter().filter(|x| x.0 != usize::MAX).count();
-        eprintln!("[order] {} tree leaves; {placed}/{} species placed by tree", leaf_rank.len(), sp.len());
+        info!("{} tree leaves; {placed}/{} species placed by tree.", commas(leaf_rank.len() as u64), sp.len());
     }
     let mut out = std::io::BufWriter::new(std::fs::File::create(&a.output)?);
     for g in sp.iter().map(|&(_, k)| &ordered[k]) {
@@ -1564,22 +1606,20 @@ fn cmd_order(a: OrderArgs) -> Result<()> {
         }
     }
     out.flush()?;
-    if !a.quiet {
-        eprintln!(
-            "[order] wrote {} ({} genomes); sketching {:.0} s, ordering {:.0} s",
-            a.output.display(),
-            genomes.len(),
-            t1.duration_since(t0).as_secs_f64(),
-            t1.elapsed().as_secs_f64()
-        );
-    }
+    info!(
+        "Wrote {} ({} genomes); sketching {:.0} s, ordering {:.0} s.",
+        a.output.display(),
+        commas(genomes.len() as u64),
+        t1.duration_since(t0).as_secs_f64(),
+        t1.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
 fn cmd_repair(a: RepairArgs) -> Result<()> {
     match gcompress::archive::repair_archive(&a.archive)? {
-        0 => eprintln!("[repair] {}: nothing to remove", a.archive.display()),
-        n => eprintln!("[repair] {}: removed {n} bytes left by an interrupted append", a.archive.display()),
+        0 => info!("{}: nothing to remove.", a.archive.display()),
+        n => info!("{}: removed {n} bytes left by an interrupted append.", a.archive.display()),
     }
     Ok(())
 }
@@ -1590,6 +1630,9 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     let t0 = Instant::now();
     if a.prune && a.genomes.is_none() {
         bail!("--prune needs --genomes: it removes the genomes that are not in that table");
+    }
+    if a.genomes.is_some() {
+        info!("Reading genome table from file.");
     }
     let all = a.genomes.as_ref().map(|p| read_genomes_tsv(p)).transpose()?.unwrap_or_default();
     let ar = open_archive(&a.archive)?;
@@ -1605,6 +1648,9 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     let removed: HashSet<&str> = remove.iter().map(|r| gcompress::catalog::normalize_accession(r)).collect();
     let (fresh, skipped) = ar.new_genomes(all);
     let fresh: Vec<_> = fresh.into_iter().filter(|g| !removed.contains(gcompress::catalog::normalize_accession(&g.accession))).collect();
+    if !fresh.is_empty() {
+        info!("Checking that the {} new input files can be read.", commas(fresh.len() as u64));
+    }
     check_inputs(&fresh)?;
     // a genome that an earlier append removed is still in its pack: if the input has the same
     // content it is listed again and not encoded a second time
@@ -1633,8 +1679,8 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     // the append opens the archive itself; this copy of the catalogue is no longer needed
     drop(std::mem::ManuallyDrop::into_inner(ar));
     let est: u64 = fresh.iter().map(|g| g.est_bases).sum();
-    eprintln!(
-        "[append] {} new genomes (~{:.2} Gbp) in {} packs ({} with a reference pack); {} to restore from packs already in the archive; {} already present; {} to remove",
+    info!(
+        "{} new genomes (~{:.2} Gbp) in {} packs ({} with a reference pack); {} to restore from packs already in the archive; {} already present; {} to remove.",
         fresh.len(),
         est as f64 / 1e9,
         packs.len(),
@@ -1644,7 +1690,7 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         remove.len()
     );
     if too_big > 0 {
-        eprintln!("[append] {too_big} pack(s) are too large to share a position space with their reference pack and are stored without one");
+        info!("{too_big} pack(s) are too large to share a position space with their reference pack and are stored without one");
     }
     let codec = CodecOptions { anchors: a.anchors, ..Default::default() };
     let reps = if a.representatives.is_some() { " representatives=first" } else { "" };
@@ -1655,7 +1701,7 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         if !s.not_found.is_empty() {
             let shown: Vec<&str> = s.not_found.iter().take(10).map(|a| a.as_str()).collect();
             let more = if s.not_found.len() > shown.len() { ", ..." } else { "" };
-            eprintln!("warning: {} accession(s) to remove are not in the archive: {}{more}", s.not_found.len(), shown.join(", "));
+            warn!("{} accession(s) to remove are not in the archive: {}{more}", s.not_found.len(), shown.join(", "));
         }
     };
     if a.dry_run {
@@ -1682,8 +1728,8 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
             writeln!(out, "metadata\t{k}\t-\t{}\t-", if v.is_empty() { "(removed)" } else { v })?;
         }
         out.flush()?;
-        eprintln!(
-            "[append] dry run: would add {} genomes in {} packs ({} with a reference pack), restore {}, remove {} and reclassify {}; {} was not changed",
+        info!(
+            "Dry run: would add {} genomes in {} packs ({} with a reference pack), restore {}, remove {} and reclassify {}; {} was not changed",
             s.build.n_genomes,
             s.build.n_packs,
             s.with_reference,
@@ -1694,14 +1740,14 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         );
         return Ok(());
     }
-    let s = append_archive(&a.archive, &fresh, &packs, &refs, &BuildOptions { codec, params, verbose: !a.quiet, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory() }, &aopts)?;
+    let s = append_archive(&a.archive, &fresh, &packs, &refs, &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory() }, &aopts)?;
     warn_not_found(&s);
     if s.unchanged {
-        eprintln!("[append] nothing to add, restore, remove, reclassify or set: {} is unchanged", a.archive.display());
+        info!("Nothing to add, restore, remove, reclassify or set: {} is unchanged.", a.archive.display());
         return Ok(());
     }
-    eprintln!(
-        "[append] done: +{} genomes in {} packs ({} with a reference pack; {:.3} GB raw), {} restored, {} removed, {} reclassified; archive {:.3} -> {:.3} GB in {:.1} s",
+    info!(
+        "Appended {} genomes in {} packs ({} with a reference pack; {:.3} GB raw), {} restored, {} removed, {} reclassified; archive {:.3} -> {:.3} GB in {:.1} s",
         s.build.n_genomes,
         s.build.n_packs,
         s.with_reference,
