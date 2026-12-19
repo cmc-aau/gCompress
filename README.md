@@ -1,5 +1,10 @@
 # gCompress
 
+> [!WARNING]
+> gCompress is in active development and should not be used at this time. The archive format
+> still changes without notice, and archives written by one version may not be readable by the
+> next.
+
 A Rust command-line tool and storage format for compressing the genome assemblies in the
 [GTDB](https://gtdb.ecogenomic.org). An archive can be read back as a whole (in any order), by
 GTDB taxon, or one genome at a time, and every FASTA file is restored byte for byte.
