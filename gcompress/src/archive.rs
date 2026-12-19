@@ -299,8 +299,8 @@ fn write_packs<W: Write>(
             if let (Some(budget), true) = (opts.max_memory, opts.verbose) {
                 let wanted = largest_together(&items, cost);
                 if wanted > budget {
-                    eprintln!(
-                        "[build] the {} largest packs need an estimated {:.1} GB at once and the memory budget is {:.1} GB: fewer packs than threads will be encoded at a time (see --max-memory)",
+                    log::info!(
+                        "The {} largest packs need an estimated {:.1} GB at once and the memory budget is {:.1} GB: fewer packs than threads will be encoded at a time (see --max-memory)",
                         threads.min(items.len()),
                         wanted as f64 / 1e9,
                         budget as f64 / 1e9
@@ -347,8 +347,11 @@ fn write_packs<W: Write>(
             });
         });
 
-        let mut n_done = 0usize;
         let pos0 = pos;
+        let progress = match opts.verbose {
+            true => crate::progress::Progress::new("Encoding packs", packs.len() as u64, crate::progress::Unit::Items),
+            false => crate::progress::Progress::hidden(),
+        };
         // any error here (a failed pack, or a failed write such as a full disk) must stop the
         // encoders: the guard sets `abort` however this closure is left
         struct AbortOnDrop<'a>(&'a AtomicBool, bool);
@@ -394,18 +397,14 @@ fn write_packs<W: Write>(
                 summary.stream_comp[i] += info.comp_len;
             }
             summary.raw_bytes += raw_bytes;
-            n_done += 1;
-            if opts.verbose && (n_done.is_multiple_of(10) || n_done == packs.len()) {
-                let el = start.elapsed().as_secs_f64();
-                eprintln!(
-                    "[build] packs {}/{}  input {:.2} GB  ratio {:.1}x  {:.0} MB/s",
-                    n_done,
-                    packs.len(),
-                    (summary.raw_bytes - base_raw) as f64 / 1e9,
-                    (summary.raw_bytes - base_raw) as f64 / ((pos - pos0) as f64).max(1.0),
-                    done_bases.load(Ordering::Relaxed) as f64 / 1e6 / el.max(1e-9)
-                );
-            }
+            let el = start.elapsed().as_secs_f64();
+            progress.set_detail(format!(
+                "{:.2} GB read, {:.1}x, {:.0} MB/s",
+                (summary.raw_bytes - base_raw) as f64 / 1e9,
+                (summary.raw_bytes - base_raw) as f64 / ((pos - pos0) as f64).max(1.0),
+                done_bases.load(Ordering::Relaxed) as f64 / 1e6 / el.max(1e-9)
+            ));
+            progress.inc(1);
         }
         guard.1 = true;
         Ok(())
@@ -896,7 +895,7 @@ fn lock_exclusive(file: &File, path: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(std::fs::TryLockError::WouldBlock) => bail!("{} is being modified by another gcompress process", path.display()),
         Err(std::fs::TryLockError::Error(e)) => {
-            eprintln!("warning: cannot lock {} ({e}); continuing without a lock", path.display());
+            crate::progress::warn(format_args!("cannot lock {} ({e}); continuing without a lock", path.display()));
             Ok(())
         }
     }
@@ -983,11 +982,11 @@ impl Archive {
     pub fn open(path: &Path) -> Result<Archive> {
         let ar = Self::open_quiet(path)?;
         if ar.trailing_bytes > 0 {
-            eprintln!(
-                "warning: {}: ignoring {} bytes after the last complete footer (an append that is running or was interrupted); `gcompress repair` removes them",
+            crate::progress::warn(format_args!(
+                "{}: ignoring {} bytes after the last complete footer (an append that is running or was interrupted); `gcompress repair` removes them",
                 path.display(),
                 ar.trailing_bytes
-            );
+            ));
         }
         Ok(ar)
     }
@@ -1262,7 +1261,14 @@ impl Archive {
     /// number of packs and their bytes.
     pub fn check_packs(&self) -> Result<(usize, u64)> {
         let ids: Vec<u32> = (0..self.catalog.packs.len() as u32).collect();
-        ids.par_iter().try_for_each(|&p| self.read_pack_bytes(p).map(drop))?;
+        let total = self.catalog.packs.iter().map(|p| p.len).sum();
+        let progress = crate::progress::Progress::new("Checking packs", total, crate::progress::Unit::Bytes);
+        ids.par_iter().try_for_each(|&p| {
+            self.read_pack_bytes(p)?;
+            progress.inc(self.catalog.packs[p as usize].len);
+            Ok::<(), anyhow::Error>(())
+        })?;
+        drop(progress);
         Ok((ids.len(), self.catalog.packs.iter().map(|p| p.len).sum()))
     }
 
@@ -1306,11 +1312,14 @@ impl Archive {
             w.write_all(&0u32.to_le_bytes())?;
             let mut pos = SUPERBLOCK_LEN;
             let mut packs = Vec::with_capacity(kept.len());
+            let total: u64 = kept.iter().map(|&p| cat.packs[p as usize].len).sum();
+            let progress = crate::progress::Progress::new("Copying packs", total, crate::progress::Unit::Bytes);
             // read a few packs at a time in parallel; write them in order
             for chunk in kept.chunks(rayon::current_num_threads().clamp(1, 16)) {
                 let bytes: Vec<Vec<u8>> = chunk.par_iter().map(|&p| self.read_pack_bytes(p)).collect::<Result<_>>()?;
                 for (&p, b) in chunk.iter().zip(&bytes) {
                     w.write_all(b).context("writing pack")?;
+                    progress.inc(b.len() as u64);
                     let old = &cat.packs[p as usize];
                     packs.push(PackEntry { offset: pos, ref_pack: old.ref_pack.map(|r| new_id[r as usize]), ..old.clone() });
                     pos += b.len() as u64;

@@ -73,6 +73,7 @@ pub mod md5mb;
 pub mod order;
 pub mod pack;
 pub mod plan;
+pub mod progress;
 pub mod tar;
 pub mod timestamp;
 pub mod varint;

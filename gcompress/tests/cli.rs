@@ -190,7 +190,7 @@ fn empty_matches_list_comments_and_noop_append() {
     for args in [&["list", archive, "--taxon", "g__Nope"][..], &["extract", archive, "--taxon", "g__Nope", "--null"], &["extract", archive, "--taxon", "g__Nope", "--taxon", "g__G1", "--null"]] {
         let out = gcompress(args);
         assert_eq!(out.status.code(), Some(1), "{args:?}");
-        assert!(err(&out).contains("no genomes in taxon 'g__Nope'"), "{}", err(&out));
+        assert!(err(&out).contains("No genomes in taxon 'g__Nope'"), "{}", err(&out));
     }
     assert_eq!(ok(&["list", archive, "--taxon", "g__G1"]).split(|&b| b == b'\n').filter(|l| !l.is_empty()).count(), 4);
 
@@ -203,7 +203,7 @@ fn empty_matches_list_comments_and_noop_append() {
     let before = std::fs::read(archive).unwrap();
     let remove = d.join("remove.txt");
     std::fs::write(&remove, "# withdrawn\nGCF_999999999.1\n").unwrap();
-    let out = gcompress(&["append", archive, "-g", tsv, "--remove", remove.to_str().unwrap(), "-q"]);
+    let out = gcompress(&["append", archive, "-g", tsv, "--remove", remove.to_str().unwrap()]);
     assert!(out.status.success(), "{}", err(&out));
     assert!(err(&out).contains("1 accession(s) to remove are not in the archive: GCF_999999999.1"), "{}", err(&out));
     assert!(err(&out).contains("is unchanged"), "{}", err(&out));
@@ -211,7 +211,7 @@ fn empty_matches_list_comments_and_noop_append() {
 
     // a real removal still goes through, and the unknown one is still reported
     std::fs::write(&remove, "GCF_999999999.1\nGCF_000000004.1\n").unwrap();
-    let out = gcompress(&["append", archive, "-g", tsv, "--remove", remove.to_str().unwrap(), "-q"]);
+    let out = gcompress(&["append", archive, "-g", tsv, "--remove", remove.to_str().unwrap()]);
     assert!(out.status.success(), "{}", err(&out));
     assert!(err(&out).contains("1 accession(s) to remove are not in the archive") && err(&out).contains("1 removed"), "{}", err(&out));
     assert_eq!(ok(&["list", archive]).split(|&b| b == b'\n').filter(|l| !l.is_empty()).count(), 5);
@@ -273,7 +273,7 @@ fn nested_dirs_dry_run_and_size_limits() {
     let remove = d.join("remove.txt");
     std::fs::write(&remove, "GCF_000000002.1\nGCF_999999999.1\n").unwrap();
     let before = std::fs::read(archive).unwrap();
-    let args = ["append", archive, "-g", more.to_str().unwrap(), "--remove", remove.to_str().unwrap(), "-q"];
+    let args = ["append", archive, "-g", more.to_str().unwrap(), "--remove", remove.to_str().unwrap()];
     let dry = gcompress(&[&args[..], &["--dry-run"]].concat());
     assert!(dry.status.success(), "{}", err(&dry));
     assert!(std::fs::read(archive).unwrap() == before, "a dry run changed the archive");
@@ -296,7 +296,7 @@ fn nested_dirs_dry_run_and_size_limits() {
     // the real run does what the dry run said
     let real = gcompress(&args);
     assert!(real.status.success(), "{}", err(&real));
-    assert!(err(&real).contains("+3 genomes") && err(&real).contains("1 removed, 1 reclassified"), "{}", err(&real));
+    assert!(err(&real).contains("Appended 3 genomes") && err(&real).contains("1 removed, 1 reclassified"), "{}", err(&real));
     let listed = String::from_utf8(ok(&["list", archive, "--long", "--no-header"])).unwrap();
     assert_eq!(listed.lines().count(), 7 + 3 - 1);
     assert!(listed.lines().any(|l| l.starts_with("GCF_000000001.1\t") && l.ends_with(new_taxonomy)), "{listed}");
@@ -369,7 +369,7 @@ fn removed_genomes_are_restored_and_extract_renames() {
     let table: String = [(2, TAXA[2]), (5, TAXA[2]), (6, new_taxonomy)].iter().map(|(i, t)| format!("GCF_{i:09}.1\t{}\t{t}\n", p(&format!("GCF_{i:09}.1.fna")))).collect();
     std::fs::write(p("again.tsv"), table).unwrap();
     let bytes_before = std::fs::read(archive).unwrap();
-    let args = ["append", archive, "-g", &p("again.tsv"), "--verify", "-q"];
+    let args = ["append", archive, "-g", &p("again.tsv"), "--verify"];
     let dry = gcompress(&[&args[..], &["--dry-run"]].concat());
     assert!(dry.status.success(), "{}", err(&dry));
     assert!(std::fs::read(archive).unwrap() == bytes_before, "a dry run changed the archive");
@@ -383,7 +383,7 @@ fn removed_genomes_are_restored_and_extract_renames() {
     let n_packs = Archive::open(&archive_path).unwrap().catalog.packs.len();
     let real = gcompress(&args);
     assert!(real.status.success(), "{}", err(&real));
-    assert!(err(&real).contains("+1 genomes in 1 packs") && err(&real).contains("2 restored"), "{}", err(&real));
+    assert!(err(&real).contains("Appended 1 genomes in 1 packs") && err(&real).contains("2 restored"), "{}", err(&real));
     let after = listing(archive);
     assert_eq!(after.len(), 10);
     assert_eq!(after["GCF_000000002.1"], before["GCF_000000002.1"], "back in its pack");
@@ -399,8 +399,8 @@ fn removed_genomes_are_restored_and_extract_renames() {
     // remove and restore once more: only a catalogue is written
     let len = std::fs::metadata(archive).unwrap().len();
     ok(&["append", archive, "-g", &p("again.tsv"), "--remove", &p("r2.txt"), "-q"]);
-    let again = gcompress(&["append", archive, "-g", &p("again.tsv"), "-q"]);
-    assert!(err(&again).contains("+0 genomes in 0 packs") && err(&again).contains("1 restored"), "{}", err(&again));
+    let again = gcompress(&["append", archive, "-g", &p("again.tsv")]);
+    assert!(err(&again).contains("Appended 0 genomes in 0 packs") && err(&again).contains("1 restored"), "{}", err(&again));
     assert_eq!(Archive::open(&archive_path).unwrap().catalog.packs.len(), n_packs + 1);
     assert!(std::fs::metadata(archive).unwrap().len() < len + 4000, "two catalogues, no pack");
     assert_eq!(listing(archive), after);
@@ -478,8 +478,8 @@ fn contigs_and_regions() {
         ok(&[&["build", "-g", &p("genomes.tsv"), "-o", archive, "--min-pack-bases", "100000", "--max-pack-bases", "200000", "-q"][..], &extra[..]].concat());
         if variant == "gseq" {
             // new packs of existing species, which reference old packs
-            let out = gcompress(&["append", archive, "-g", &p("more.tsv"), "-q"]);
-            assert!(out.status.success() && err(&out).contains("+3 genomes") && !err(&out).contains("(0 with a reference pack"), "{}", err(&out));
+            let out = gcompress(&["append", archive, "-g", &p("more.tsv")]);
+            assert!(out.status.success() && err(&out).contains("Appended 3 genomes") && !err(&out).contains("(0 with a reference pack"), "{}", err(&out));
         }
         let n_fasta = if variant == "gseq" { 9 } else { 6 };
 
@@ -757,7 +757,7 @@ fn subset_compact_and_old_versions() {
     let sub = p("sub.gcz");
     std::fs::write(p("want.txt"), "GCF_000000012.1\nGCF_000000016.1\nGCF_000000017.1\n").unwrap();
     let err = String::from_utf8(gcompress(&["subset", &old, "--list", &p("want.txt"), "-o", &sub]).stderr).unwrap();
-    assert!(err.contains("[subset] 3 genomes in"), "{err}");
+    assert!(err.contains("Wrote 3 genomes in"), "{err}");
     assert!(err.contains("not selected and are not listed"), "{err}");
     let mut listed: Vec<String> = text(&["list", &sub]).lines().map(String::from).collect();
     listed.sort();
@@ -787,7 +787,7 @@ fn subset_compact_and_old_versions() {
     assert!(line(&info, "Unused").contains("`gcompress compact` reclaims"), "{info}");
     let compacted = p("compact.gcz");
     let err = String::from_utf8(gcompress(&["compact", &old, "-o", &compacted]).stderr).unwrap();
-    assert!(err.contains("[compact] 13 genomes in"), "{err}");
+    assert!(err.contains("Wrote 13 genomes in"), "{err}");
     assert!(std::fs::metadata(&compacted).unwrap().len() < std::fs::metadata(&old).unwrap().len());
     assert_eq!(extracted(&compacted, "compact_out"), expected);
     assert_eq!(text(&["list", &compacted, "--columns", "accession,md5,taxonomy,fasta_bytes,contigs,bases"]), text(&["list", &old, "--columns", "accession,md5,taxonomy,fasta_bytes,contigs,bases"]));

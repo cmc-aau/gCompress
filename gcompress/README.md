@@ -96,6 +96,30 @@ its taxonomy and the pack it is still in; `remove` with its taxonomy; `reclassif
 and the new taxonomy; `metadata` with the key and its new value. The input files and pack sizes are
 checked as for a real run, and the archive is opened read-only.
 
+### Logging and progress
+
+Messages go to stderr as timestamped log lines, in the style of gDecorate:
+
+```
+[2026-12-19 13:20:19] INFO: gcompress v0.1.0
+[2026-12-19 13:20:19] INFO: gcompress -t 16 build -g genomes.tsv -o gtdb.gcz
+[2026-12-19 13:20:19] INFO: Using 16 threads.
+[2026-12-19 13:20:19] INFO: Reading genome table from file:
+[2026-12-19 13:20:19] INFO:  - 2,000 genomes, ~7.15 Gbp
+...
+[2026-12-19 13:22:59] INFO: Execution time: 159.90 seconds
+[2026-12-19 13:22:59] INFO: Done.
+```
+
+Commands that can run for long (`build`, `append`, `extract`, `verify`, `subset`, `compact`,
+`order`, `repair`) start with the version, the command line and the number of threads, and end with
+the time taken. `list`, `taxa`, `info` and `stats` log only warnings and errors. Long steps show a
+progress bar when stderr is a terminal: checking that every input file can be read, encoding
+packs, verifying, extracting, copying packs, sketching genomes. When stderr is not a terminal (a
+build logged to a file), the same steps write a progress line every 30 seconds instead, with
+the elapsed and remaining time. `-q`/`--quiet`, before or after the command, logs only warnings
+and errors and shows no progress.
+
 ### Tables
 
 `list` prints accessions, one per line, which is the form `--list` takes. `--long` and `--columns`
