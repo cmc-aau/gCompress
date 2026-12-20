@@ -1373,6 +1373,8 @@ pub enum CatColumn {
     Taxonomy,
     /// One rank of the taxonomy, by its prefix letter.
     Rank(char),
+    /// The number of genes of a genome in a gene set (by its index); missing without genes.
+    Genes(usize),
 }
 
 pub const CATALOG_COLUMNS: [(&str, CatColumn); 16] = [
@@ -1410,12 +1412,21 @@ pub struct GenomeView {
     pub archive: Arc<Archive>,
     pub tables: Vec<LoadedTable>,
     pub columns: Vec<(String, ViewColumn)>,
+    /// Genes per genome of each gene set, by (pack, index), worked out when first asked for.
+    #[allow(clippy::type_complexity)]
+    gene_counts: Vec<std::sync::OnceLock<HashMap<(u32, u32), u32>>>,
 }
 
-/// The columns of the genome view over `tables`, by name: the catalogue's, then every
-/// table's but its key, as `TABLE_COLUMN` where a name is taken.
-pub fn view_columns(tables: &[TableEntry]) -> Vec<(String, ViewColumn)> {
+/// The columns of the genome view over `tables`, by name: the catalogue's, the gene counts of
+/// the gene sets (`genes`, or `genes_SET` when there are several), then every table's but its
+/// key, as `TABLE_COLUMN` where a name is taken.
+pub fn view_columns(tables: &[TableEntry], gene_sets: &[crate::genes::GeneSet]) -> Vec<(String, ViewColumn)> {
     let mut columns: Vec<(String, ViewColumn)> = CATALOG_COLUMNS.iter().map(|(n, c)| (n.to_string(), ViewColumn::Catalog(*c))).collect();
+    for (i, s) in gene_sets.iter().enumerate() {
+        let name = if gene_sets.len() == 1 { "genes".to_string() } else { format!("genes_{}", s.name) };
+        columns.push((name, ViewColumn::Catalog(CatColumn::Genes(i))));
+    }
+    let n_catalog = columns.len();
     let mut count: HashMap<String, usize> = HashMap::new();
     for t in tables {
         for c in t.columns.iter().skip(1) {
@@ -1426,7 +1437,7 @@ pub fn view_columns(tables: &[TableEntry]) -> Vec<(String, ViewColumn)> {
         for (i, c) in t.columns.iter().enumerate().skip(1) {
             let n = &c.name;
             // SQL names are not case-sensitive
-            let clash = count[&n.to_lowercase()] > 1 || CATALOG_COLUMNS.iter().any(|c| c.0.eq_ignore_ascii_case(n));
+            let clash = count[&n.to_lowercase()] > 1 || columns[..n_catalog].iter().any(|c| c.0.eq_ignore_ascii_case(n));
             let name = if clash { format!("{}_{n}", t.name) } else { n.clone() };
             columns.push((name, ViewColumn::Table(ti, i)));
         }
@@ -1438,14 +1449,15 @@ impl GenomeView {
     /// Load every table of `archive` (only their keys are decoded).
     pub fn new(archive: Arc<Archive>) -> Result<GenomeView> {
         let tables: Vec<LoadedTable> = archive.catalog.tables.par_iter().map(|e| LoadedTable::load(&archive, e)).collect::<Result<_>>()?;
-        let columns = view_columns(&archive.catalog.tables);
-        Ok(GenomeView { archive, tables, columns })
+        let columns = view_columns(&archive.catalog.tables, &archive.catalog.gene_sets);
+        let gene_counts = archive.catalog.gene_sets.iter().map(|_| Default::default()).collect();
+        Ok(GenomeView { archive, tables, columns, gene_counts })
     }
 
     /// The catalogue's columns only; no table is read.
     pub fn catalog_only(archive: Arc<Archive>) -> GenomeView {
-        let columns = view_columns(&[]);
-        GenomeView { archive, tables: Vec::new(), columns }
+        let columns = view_columns(&[], &[]);
+        GenomeView { archive, tables: Vec::new(), columns, gene_counts: Vec::new() }
     }
 
     /// The value of column `col` for genome `id` as text, as `list` writes it (nothing when
@@ -1496,6 +1508,13 @@ impl GenomeView {
                 CatColumn::Taxonomy => Cell::Text(&cat.taxa[g.taxon as usize]),
                 // the name without its "g__" prefix; empty when the taxonomy lacks the rank
                 CatColumn::Rank(r) => Cell::Text(rank_of(&cat.taxa[g.taxon as usize], r)),
+                CatColumn::Genes(s) => {
+                    let counts = self.gene_counts[s].get_or_init(|| cat.gene_sets[s].locate().into_iter().map(|(k, v)| (k, v.2)).collect());
+                    match counts.get(&(g.pack, g.index)) {
+                        Some(&n) => Cell::Int(i64::from(n)),
+                        None => Cell::Null,
+                    }
+                }
             },
             ViewColumn::Table(t, i) => {
                 let t = &self.tables[t];

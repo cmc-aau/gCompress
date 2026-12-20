@@ -5,8 +5,11 @@
 //! table in chunks. The chunks are decompressed and parsed in parallel, and a genome chunk is
 //! laid out by column. Version 4 adds a last section, the directory of the archive's tables
 //! of metadata (`crate::table`); an archive without tables is still written as version 3.
+//! Version 5 adds, last, the gene set directory (`crate::genes`), after the table directory
+//! if there is one; an archive without genes is written as version 3 or 4.
 //! Versions 1 and 2 are one zstd frame over a single record stream; they are still read.
 
+use crate::genes::GeneSet;
 use crate::table::TableEntry;
 use crate::varint::{Reader, Writer};
 use anyhow::{bail, Context, Result};
@@ -18,12 +21,14 @@ pub const CATALOG_MAGIC: &[u8; 4] = b"GCZC";
 /// sectioned layout and adds free-form metadata. Version 4 adds the table directory.
 pub const CATALOG_VERSION: u8 = 3;
 pub const CATALOG_VERSION_TABLES: u8 = 4;
+pub const CATALOG_VERSION_GENES: u8 = 5;
 
 const SEC_HEAD: u8 = 1;
 const SEC_PACKS: u8 = 2;
 const SEC_TAXA: u8 = 3;
 const SEC_GENOMES: u8 = 4;
 const SEC_TABLES: u8 = 5;
+const SEC_GENES: u8 = 6;
 /// Entries per taxonomy and per genome chunk.
 const TAXA_CHUNK: usize = 16_384;
 const GENOME_CHUNK: usize = 32_768;
@@ -76,6 +81,8 @@ pub struct Catalog {
     pub genomes: Vec<GenomeEntry>,
     /// Tables of per-genome metadata (catalogue version 4).
     pub tables: Vec<TableEntry>,
+    /// Gene sets (catalogue version 5).
+    pub gene_sets: Vec<GeneSet>,
 }
 
 /// Compress sections and put the section table in front: the stored form of a catalogue.
@@ -85,7 +92,9 @@ pub fn pack_sections(sections: &[(u8, u64, Vec<u8>)]) -> Result<Vec<u8>> {
     let packed: Vec<Vec<u8>> = sections.par_iter().map(|(_, _, raw)| zstd::bulk::compress(raw, SECTION_LEVEL)).collect::<std::io::Result<_>>()?;
     let mut w = Writer::new();
     w.fixed(CATALOG_MAGIC);
-    w.u8(if sections.iter().any(|s| s.0 == SEC_TABLES) {
+    w.u8(if sections.iter().any(|s| s.0 == SEC_GENES) {
+        CATALOG_VERSION_GENES
+    } else if sections.iter().any(|s| s.0 == SEC_TABLES) {
         CATALOG_VERSION_TABLES
     } else {
         CATALOG_VERSION
@@ -193,6 +202,11 @@ impl Catalog {
             }
             sections.push((SEC_TABLES, self.tables.len() as u64, w.buf));
         }
+        if !self.gene_sets.is_empty() {
+            let mut w = Writer::new();
+            crate::genes::write_sets(&self.gene_sets, &mut w);
+            sections.push((SEC_GENES, self.gene_sets.len() as u64, w.buf));
+        }
         sections
     }
 
@@ -205,7 +219,7 @@ impl Catalog {
         let mut r = Reader::new(data);
         r.fixed(4)?;
         let v = r.u8()?;
-        if v != CATALOG_VERSION && v != CATALOG_VERSION_TABLES {
+        if !(CATALOG_VERSION..=CATALOG_VERSION_GENES).contains(&v) {
             bail!("unsupported catalogue version {v}");
         }
         // the section table: kind, items, stored length (3 bytes at least per section)
@@ -227,8 +241,17 @@ impl Catalog {
         if !r.is_empty() {
             bail!("trailing bytes in catalogue");
         }
-        // version 4 ends with the table directory
-        let table_sec = if v == CATALOG_VERSION_TABLES {
+        // version 5 ends with the gene set directory, version 4 with the table directory, which
+        // version 5 has before its gene sets when there are tables
+        let gene_sec = if v == CATALOG_VERSION_GENES {
+            match sections.pop() {
+                Some((SEC_GENES, items, z)) => Some((items, z)),
+                _ => bail!("unexpected catalogue sections"),
+            }
+        } else {
+            None
+        };
+        let table_sec = if v == CATALOG_VERSION_TABLES || (v == CATALOG_VERSION_GENES && sections.last().is_some_and(|s| s.0 == SEC_TABLES)) {
             match sections.pop() {
                 Some((SEC_TABLES, items, z)) => Some((items, z)),
                 _ => bail!("unexpected catalogue sections"),
@@ -379,6 +402,27 @@ impl Catalog {
             let mut names = std::collections::HashSet::new();
             if let Some(t) = c.tables.iter().find(|t| !names.insert(t.name.as_str())) {
                 bail!("catalogue names table {} twice", t.name);
+            }
+        }
+        if let Some((items, z)) = gene_sec {
+            let raw = unzstd(z)?;
+            let mut r = Reader::new(&raw);
+            // a set takes 9 bytes at least
+            if items == 0 || items > (raw.len() / 9) as u64 {
+                bail!("catalogue gene set directory holds fewer entries than it claims");
+            }
+            c.gene_sets = crate::genes::read_sets(&mut r, items)?;
+            if !r.is_empty() {
+                bail!("trailing bytes in catalogue gene set directory");
+            }
+            let mut names = std::collections::HashSet::new();
+            for s in &c.gene_sets {
+                if !names.insert(s.name.as_str()) {
+                    bail!("catalogue names gene set {} twice", s.name);
+                }
+                if let Some(b) = s.blobs.iter().find(|b| b.pack as usize >= c.packs.len()) {
+                    bail!("gene set {}: a blob of pack {} out of range", s.name, b.pack);
+                }
             }
         }
         Ok(c)
@@ -593,6 +637,7 @@ mod tests {
             params: "p".into(),
             meta: vec![],
             tables: vec![],
+            gene_sets: vec![],
             taxa: vec![
                 "d__Bacteria;p__P;c__C;o__O;f__F;g__Escherichia;s__Escherichia coli".into(),
                 "d__Bacteria;p__P;c__C;o__O;f__F;g__Escherichia_A;s__Escherichia_A sp1".into(),
@@ -663,6 +708,7 @@ mod tests {
             packs,
             genomes,
             tables: vec![],
+            gene_sets: vec![],
         }
     }
 

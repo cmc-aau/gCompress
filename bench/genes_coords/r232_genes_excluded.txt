@@ -1,0 +1,3 @@
+# GTDB R232 genomes whose Prodigal GFF is unusable; left without genes
+# GCA_934854595.1: prodigal/GCA_934854595.1_protein.gff.gz is empty (0 bytes), though its .fna/.faa hold 2,464 genes
+GCA_934854595.1

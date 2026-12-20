@@ -67,6 +67,12 @@ gcompress list  gtdb.gcz --where "gtdb_representative AND ssu_length >= 1400" --
 gcompress sql   gtdb.gcz "SELECT genus, count(*) AS n FROM genomes GROUP BY genus ORDER BY n DESC LIMIT 20"
 csvtk filter2 -t -f '$checkm2_completeness >= 95' metadata.tsv | cut -f1 | gcompress extract gtdb.gcz --list - -O out/
 
+# genes called by Prodigal, stored as coordinates (see "Genes" below); genes.tsv: accession <TAB> GFF
+gcompress -t 64 genes add gtdb.gcz prodigal genes.tsv           # add to an archive in place
+gcompress build -g genomes.tsv -o gtdb.gcz --genes prodigal=genes.tsv   # or while building (append takes it too)
+gcompress extract gtdb.gcz --taxon g__Escherichia --files gff,proteins -O out/   # <acc>_protein.gff and .faa
+gcompress extract gtdb.gcz --genome GCF_000005845.2 --files proteins -c > ecoli.faa
+
 gcompress info  gtdb.gcz                                       # one-screen summary (below)
 gcompress list  gtdb.gcz --taxon "s__Escherichia coli" --long  # table with a header row
 gcompress list  gtdb.gcz --columns accession,species,bases,md5 --no-header
@@ -219,6 +225,41 @@ function over every genome 2.5 s. The SQL support can be left out of a build wit
 `cargo build --release --no-default-features` (tables still work; `--where`, `--sql` and `sql`
 do not).
 
+### Genes
+
+An archive can also hold the genes Prodigal called on its genomes, as coordinates rather than
+sequences: a gene costs 1.6 bytes, and its GFF line, gene and protein are rebuilt from the stored
+genome when asked for. [`docs/GENES.md`](../docs/GENES.md) has the design and the measurements.
+
+```bash
+gcompress genes add  gtdb.gcz SET genes.tsv [--gene-scores] [--replace] [--refused refused.tsv]
+gcompress genes drop gtdb.gcz SET [--list accessions.txt]
+gcompress extract    gtdb.gcz ... --files genome,gff,genes,proteins [--set SET] [--require-genes]
+```
+
+- `genes.tsv` is tab-separated: accession, Prodigal's GFF, and optionally the translation table
+  and the gene and protein FASTA files, which are then checked against what gCompress writes.
+  Files may be plain, gzip or zstd. Genes are kept in a *gene set* named by the user
+  (`prodigal`); not every genome needs genes, and an archive may hold several sets.
+- Genes must have been called on the genome as stored: every contig's name and length, every
+  gene's ends, start and stop must fit, and the translation table must be stated, by the GFF's
+  Model Data lines or by the table's third column. If any genome's genes do not fit, every
+  genome is still checked, the first ten are reported (`--refused` writes them all), and nothing
+  is written.
+- `extract --files` writes, beside or instead of `<acc>.fna`, Prodigal's GFF, gene FASTA and
+  protein FASTA as `<acc>_protein.gff`, `.fna` and `.faa`. They are Prodigal's files byte for
+  byte with two differences: a gene's `gc_cont` is the GC of the gene itself (Prodigal reports
+  that of a neighbouring window), and the scores (`conf`, `score`, `cscore`, `sscore`, `rscore`,
+  `uscore`, `tscore` and column 6) are left out unless the set was created with
+  `--gene-scores` (4 times the space: 6.6 bytes per gene). `--tar` and `-c` take them too.
+- A genome selected without genes is skipped and counted (`--require-genes` makes it an
+  error). `list --columns genes` and SQL see a `genes` column: the number of genes, or null.
+- Like `table add`, `genes add` writes after the last footer, so an interrupted one changes
+  nothing. Replaced (`--replace`) and dropped genes are unused space that `compact` reclaims;
+  `subset` and `compact` keep the genes of the genomes they keep; `verify` rebuilds every
+  genome's gene files and checks them against the checksum taken when they were added
+  (`--quick` checks the stored bytes only).
+
 ### Subset and compact
 
 `subset` writes a new archive with the selected genomes (`--taxon`, `--genome`, `--list`,
@@ -345,7 +386,8 @@ options keep them apart:
 superblock 16 B  "GCZARCH1" | u32 version | u32 reserved
 packs            decodable on their own, or after one reference pack; offsets in the catalogue
 tables           optional: "GCZT" | u8 1 | rows | columns | column directory | one zstd frame per column
-catalogue        "GCZC" | u8 3 or 4 | section table | sections, each a zstd frame
+gene blobs       optional: "GCZG" | u8 1 | flags | genome directory | column directory | one zstd frame per column
+catalogue        "GCZC" | u8 3, 4 or 5 | section table | sections, each a zstd frame
 footer 40 B      "GCZFOOT1" | catalogue offset | length | xxh3 | u32 version | u32 reserved
 ```
 
@@ -357,7 +399,9 @@ own, so the chunks are decompressed and parsed in parallel: the catalogue of GTD
 (901,341 genomes, 27 MB) loads in 0.02 s on 96 threads and 0.03 s on 8, against 0.24 s for the
 layout before it, and is 13% smaller. Version 4 adds a last section, the directory of the
 archive's tables (name, place, checksum, rows, column names, types and missing counts); an
-archive without tables is still written as version 3, which older builds read.
+archive without tables is still written as version 3, which older builds read. Version 5 adds
+the directory of gene sets (name, profile, scores, source; per set the gene blobs, each with its
+pack, place, checksum and the genomes it holds), written only when an archive has genes.
 
 Container version 1 has catalogue version 1 or 2: one zstd frame over a single record stream
 (version 2 adds each pack's reference pack). gCompress reads it, and an `append` or `compact`
@@ -458,6 +502,7 @@ fasta = ar.get("GCF_000005845.2")                             # bytes
 for accession, taxonomy, fasta in ar.genomes(taxon="g__Escherichia"):
     ...
 ar.contigs("GCF_000005845.2")                                 # [(name, length, description), ...]
+ar.gene_file("GCF_000005845.2", "proteins")                   # str; "gff", "genes" or "proteins"
 ar.fetch("GCF_000005845.2", "NC_000913.3", 1001, 2000)        # str
 ```
 

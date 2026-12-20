@@ -427,6 +427,24 @@ fn mutation_fuzz() {
                 added: "2026".into(),
             })
             .collect(),
+        // and a gene set directory (catalogue version 5)
+        gene_sets: vec![gcompress::genes::GeneSet {
+            name: "prodigal".into(),
+            profile: gcompress::genes::PROFILE_PRODIGAL,
+            scores: false,
+            source: "genes.tsv".into(),
+            added: "2026".into(),
+            blobs: (0..2)
+                .map(|p| gcompress::genes::BlobRef {
+                    pack: p,
+                    offset: 16,
+                    len: 40,
+                    xxh3: 3,
+                    slots: 3,
+                    live: vec![gcompress::genes::Live { index: 0, slot: 0, genes: 4000 }, gcompress::genes::Live { index: 2, slot: 1, genes: 12 }],
+                })
+                .collect(),
+        }],
         ..catalog.clone()
     };
     assert_eq!(Catalog::from_stored(&big.to_stored().unwrap()).unwrap().genomes.len(), 120);
@@ -518,4 +536,103 @@ fn catalogue_pack_outside_archive() {
             Err(e) => assert!(!opens && e.to_string().contains("outside the archive"), "{name}: {e:#}"),
         }
     }
+}
+
+/// A genome with genes planted on both strands, its genes, and its contigs as genes see them.
+fn genome_with_genes(r: &mut Rng) -> (Vec<gcompress::genes::Contig>, gcompress::genes::GenomeGenes) {
+    use gcompress::genes::{Contig, Gene, GenomeGenes, Scores};
+    const SENSE: [&[u8]; 6] = [b"GCT", b"AAA", b"CTG", b"GTT", b"TTC", b"CAG"];
+    let comp = |b: &u8| match b {
+        b'A' => b'T',
+        b'C' => b'G',
+        b'G' => b'C',
+        _ => b'A',
+    };
+    let mut contigs = Vec::new();
+    let mut g = GenomeGenes {
+        version_line: "##gff-version  3".into(),
+        source: "Prodigal_v2.6.3".into(),
+        models: vec!["# Model Data: version=Prodigal.v2.6.3;run_type=Single;model=\"Ab initio\";gc_cont=50.00;transl_table=11;uses_sd=1".into()],
+        rbs: vec!["None\tNone".into(), "GGA/GAG/AGG\t5-10bp".into()],
+        scores: Some(Vec::new()),
+        ..Default::default()
+    };
+    for c in 0..2 {
+        let mut seq: Vec<u8> = Vec::new();
+        let mut n = 0;
+        for _ in 0..4 + r.below(4) {
+            let spacer = 5 + r.below(40);
+            seq.extend(dna(r, spacer));
+            let mut gene = vec![[b"ATG".as_slice(), b"GTG", b"TTG"][r.below(3)].to_vec()];
+            for _ in 0..5 + r.below(30) {
+                gene.push(SENSE[r.below(SENSE.len())].to_vec());
+            }
+            gene.push([b"TAA".as_slice(), b"TAG", b"TGA"][r.below(3)].to_vec());
+            let mut gene: Vec<u8> = gene.concat();
+            let minus = r.below(2) == 1;
+            if minus {
+                gene = gene.iter().rev().map(comp).collect();
+            }
+            let start = seq.len() as u64 + 1;
+            seq.extend(&gene);
+            g.genes.push(Gene { start, end: seq.len() as u64, minus, partial: 0, rbs: r.below(2) as u32 });
+            let mut v = [0i64; 7];
+            for x in v.iter_mut() {
+                *x = r.below(4000) as i64 - 2000;
+            }
+            g.scores.as_mut().unwrap().push(Scores { v, col6: v[1] / 10, negzero: 0 });
+            n += 1;
+        }
+        seq.extend(dna(r, 10));
+        contigs.push(Contig { header: format!("c{c} contig {c}").into_bytes(), seq });
+        g.contig_model.push(0);
+        g.contig_genes.push(n);
+    }
+    (contigs, g)
+}
+
+/// Gene blobs and GFF files damaged at random must be refused, never panic.
+#[test]
+fn gene_mutations() {
+    use gcompress::genes::{encode_blob, parse_prodigal, render, Blob, BlobGenome, GeneInput, Want};
+    quiet_panics();
+    let iters: usize = std::env::var("GCOMPRESS_FUZZ_ITERS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
+    let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut sites = BTreeMap::new();
+    for case in 0..20 {
+        let (contigs, g) = genome_with_genes(&mut r);
+        let gff = render(&g, &contigs, Want::ALL).unwrap().gff;
+        for keep in [false, true] {
+            let (parsed, hash) = parse_prodigal(&GeneInput { gff: &gff, ..Default::default() }, &contigs, keep).unwrap_or_else(|e| panic!("case {case}: {e:#}"));
+            let blob = encode_blob(&[BlobGenome::new(3, &parsed, hash, &contigs).unwrap()], keep).unwrap();
+            let back = Blob::parse(&blob).unwrap().genome(0, &contigs).unwrap();
+            assert_eq!(render(&back, &contigs, Want::ALL).unwrap().hash(), hash);
+            for it in 0..iters / 10 {
+                let mut m = blob.clone();
+                for _ in 0..1 + r.below(3) {
+                    let i = r.below(m.len());
+                    m[i] ^= 1 + r.below(255) as u8;
+                }
+                if r.below(4) == 0 {
+                    m.truncate(r.below(m.len()));
+                }
+                run(&mut sites, "gene blob", &format!("case={case} it={it}"), || {
+                    if let Ok(b) = Blob::parse(&m) {
+                        if let Ok(gg) = b.genome(0, &contigs) {
+                            let _ = render(&gg, &contigs, Want::ALL);
+                        }
+                    }
+                });
+                let mut t = gff.clone();
+                for _ in 0..1 + r.below(3) {
+                    let i = r.below(t.len());
+                    t[i] = b"0123456789\t;=-+.#\n ACGTxyz"[r.below(26)];
+                }
+                run(&mut sites, "GFF", &format!("case={case} it={it}"), || {
+                    let _ = parse_prodigal(&GeneInput { gff: &t, ..Default::default() }, &contigs, keep);
+                });
+            }
+        }
+    }
+    report(&sites);
 }

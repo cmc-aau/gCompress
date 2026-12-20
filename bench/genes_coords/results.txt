@@ -1,0 +1,120 @@
+# proto.py on the 300-genome sample (seed 7)
+col6_from_score	942005
+conf_pred_exact	709901
+conf_pred_within1	979575
+const_cols	991137
+contigs	58203
+contigs_in_gff	58203
+faa_exact	300
+fna_exact	300
+gc_derivable	718931
+genes	991137
+genomes	300
+gz_faa	209022976
+gz_fna	297238574
+gz_gff	35651428
+id_derivable	991137
+len_mult3	991137
+model_distinct	300
+raw_faa	440502334
+raw_fna	1062112083
+raw_gff	240856398
+rscore_table_hit	824112
+run_Single	300
+score_sum	749192
+seqdata_derivable	58203
+seqdata_lines	58203
+seqhdr_is_first_word	53676
+seqhdr_is_full_header	4527
+seqid_derivable	991137
+sscore_sum	263934
+start_type_derivable	991137
+tscore_table_hit	859267
+table_4	1
+table_11	299
+
+# proto2.py round trip, 300 genomes
+faa_exact	300
+fna_exact	300
+genes	991137
+genomes	300
+gff_exact	300
+
+# proto2.py round trip, 2,000 more genomes (seed 11), 32 chunks
+faa_exact	2000
+fna_exact	2000
+genes	6425862
+genomes	2000
+gff_exact	2000
+
+# column sizes over the 2,000 genomes: column raw zstd-19 xz-9e
+codons 12574759 6815117 5945396
+col6_resid 6425862 837798 317160
+conf_from100 7023581 2759008 2527464
+contig_delta 6425862 261518 237660
+cscore 16413170 14126689 13378816
+g_hdr_mode 2000 230 264
+g_model_idx 2000 22 84
+g_models 223987 6545 5384
+g_ngenes 4015 3767 3536
+g_source 32000 38 148
+g_version_line 34000 39 148
+gc_resid 6426552 55400 46552
+len_mod3 6425862 221 1068
+negzero 6425862 25691 16616
+rbs 91478782 4096083 3326484
+rscore_resid 7260124 1965995 1796248
+score_resid 6425862 1003296 952336
+sscore_resid 10217373 4555194 4253292
+start_gap 9562099 6132460 5437408
+strand_partial 6425862 1017961 986468
+tscore_resid 6967726 1185485 1111872
+uscore 11275324 9137207 7873948
+
+# plain GFF text of the 300 genomes, 240,856,398 bytes: zstd -19 --long=27, xz -9e
+28301350
+25656876
+
+# probe6.py: gene ends from the sequence, 300 genomes (column sizes are xz -9e)
++ 496923
++derived 496923
+- 494214
+-3p_partial 19594
+-derived 494214
+genes 991137
+k_near [(0, 3380), (1, 8028), (2, 11673), (3, 14461), (4, 16194), (5, 17020), (6, 17891), (7, 17712), (8, 17527), (9, 350463)]
+k_far [(0, 293336), (1, 99608), (2, 40246), (3, 17831), (4, 9120), (5, 4984), (6, 2866), (7, 1841), (8, 1127), (9, 3390)]
+end_rule              276
+start_gap          927420
+start_k_far        111984
+start_k_near       322192
+
+[exited with code 0]
+
+# probe7.py: coding score against gene length, 300 genomes
+cscore xz 2058568 residual vs length xz 1765400 genes 991137
+
+# cases in the 2,300 genomes: translation table, run type
+   2285 transl_table=11 run_type=Single
+      1 transl_table=25 run_type=Single
+     14 transl_table=4 run_type=Single
+genomes with X in proteins: 554 protein lines with X: 46135
+
+# gcdiff.py: GC of the gene's own bases against Prodigal's gc_cont, all 2,300 genomes (7,416,999 genes)
++genes	3705044
++same	3689094
+-genes	3711955
+-same	1708742
+absdiff_0	5397836
+absdiff_1	919296
+absdiff_2	507858
+absdiff_3	233674
+absdiff_4	126167
+absdiff_5+	232168
+
+# probe6.py on the 2,000-genome sample (32 chunks): gene ends derived from the sequence
++ 3208121
++derived 3208121
+- 3217741
+-derived 3217741
+genes 6425862

@@ -1,0 +1,434 @@
+# Genes stored as coordinates (design 2026-12-20, revised and built 2026-12-21)
+
+The Prodigal profile is built (step 1 of §8); §11 has what was measured. The generic profile (§5.5) is not. This
+document describes how gCompress can keep the gene calls of a genome (a GFF file) in an
+archive without keeping the genes themselves, and give back the GFF file, the gene sequences and the protein
+sequences on request. The numbers come from a prototype run on 2,300 random GTDB R232 genomes (§9). §10 lists the
+decisions taken on 2026-12-21.
+
+**In short.**
+
+- A gene is stored as its position on a contig, its strand, and the other fields of its GFF line. Its sequence is
+  cut from the genome the archive already holds, and its protein is translated on the fly with the translation
+  table the GFF or the genes table states.
+- For GTDB's Prodigal files, gCompress gives back the three files under their GTDB names, `<acc>_protein.gff`,
+  `_protein.fna` and `_protein.faa`. They match Prodigal's files except in two deliberate ways:
+  - **Gene GC is computed from the gene.** Prodigal's `gc_cont` is wrong on the − strand, and gCompress does not
+    copy the error. 27% of genes get a different value, mostly by 0.001–0.002.
+  - **Prodigal's scores are left out by default.** `--gene-scores` keeps them.
+- With Prodigal's own GC rule, the prototype rebuilt all three files byte for byte for all 2,300 genomes (7.4
+  million genes), scores included. So nothing else is lost.
+- By default genes take **1.57 bytes per gene** on the 2,300-genome sample (§11): **about 4.8 GB for R232's 3.04
+  billion genes, under 4% on top of the 133 GB archive**. With scores it is 6.59 bytes per gene, about 20 GB (15%). For comparison, GTDB's three
+  gzipped files take about 1.67 TB. An archive of the gene FASTA files alone, built with gCompress as if they were
+  genomes, took 151.9 GB.
+- Genes must come from the same genomic FASTA the archive holds, and the translation table must be stated. A
+  genome that fails either is refused.
+- Genes are optional, genome by genome. R232's genes will be added to the current archive without rebuilding it.
+
+## 1. What is wanted
+
+1. Store genes **implicitly**: genome coordinates and strand, not the gene sequences.
+2. Translate to proteins **on the fly**, with the translation table stated for each genome, contig or gene. The
+   table is **never assumed**.
+3. Take the genes as a **GFF file**, and keep the information in it. Prodigal's scores are kept only when asked
+   for.
+4. Give back, for a set of genomes, the **GFF files** or **FASTA files of genes** (nucleotide or protein).
+5. For GTDB's Prodigal results, recreate the **three files** (GFF, gene nucleotide FASTA, protein FASTA) from the
+   stored genes and the genome alone. They are named as GTDB names them, and gene GC is computed correctly.
+6. Storing genes is **optional**, and not every genome needs them.
+7. Genes called on a **different genomic FASTA** from the one in the archive are an error.
+
+## 2. The data
+
+Every R232 genome directory has a `prodigal/` folder with Prodigal 2.6.3's output: `<acc>_protein.gff.gz`,
+`<acc>_protein.fna.gz` and `<acc>_protein.faa.gz`, plus `prodigal_translation_table.tsv` (the table GTDB chose and
+why) and Pfam and TIGRFAM hits. All 901,341 genomes have a gene file. R232 has 3,040,851,745 genes (the metadata's
+`protein_count`), 3,374 per genome on average.
+
+```
+##gff-version  3
+# Sequence Data: seqnum=1;seqlen=48338;seqhdr="JBLINR010000001.1"
+# Model Data: version=Prodigal.v2.6.3;run_type=Single;model="Ab initio";gc_cont=34.92;transl_table=11;uses_sd=1
+JBLINR010000001.1	Prodigal_v2.6.3	CDS	3	416	37.3	+	0	ID=1_1;partial=10;start_type=Edge;rbs_motif=None;rbs_spacer=None;gc_cont=0.331;conf=99.98;score=37.29;cscore=34.07;sscore=3.22;rscore=0.00;uscore=0.00;tscore=3.22;
+```
+```
+>JBLINR010000001.1_1 # 3 # 416 # 1 # ID=1_1;partial=10;start_type=Edge;rbs_motif=None;rbs_spacer=None;gc_cont=0.331
+CAATTAGATGAAACGCGATGGACAGAACAAGAAATCCTTCATATGCAAGATGTTGCTATATTGTATGAAA
+```
+
+The protein file has the same headers, with 60 residues per line where the gene file has 70 bases.
+
+Size per gene, measured on 300 random genomes (991,137 genes), and the R232 totals that implies:
+
+| File | Text, bytes per gene | gzip as GTDB stores it, bytes per gene | R232, gzip |
+|---|---|---|---|
+| GFF | 243 | 36.0 | about 109 GB |
+| Gene FASTA (`.fna`) | 1,072 | 299.9 | 919.2 GB (measured over all of R232) |
+| Protein FASTA (`.faa`) | 444 | 210.9 | about 641 GB |
+| All three | 1,759 | 546.8 | about 1.67 TB (5.35 TB as text) |
+
+Plain-text GFF compresses to 28.6 bytes per gene with `zstd -19 --long` and 25.9 with `xz -9e`.
+
+## 3. What the GFF holds, and what gCompress stores
+
+A Prodigal GFF line has nine columns and 13 attributes. Most can be rebuilt from the genome and from the other
+fields. "Derived" means no bytes are stored: when a rule fails for a gene, a small correction is stored instead.
+The percentages are from the 300-genome sample.
+
+| Field | How it is rebuilt | Rule held for |
+|---|---|---|
+| Sequence Data line | `seqnum` is the contig's position, `seqlen` its length, `seqhdr` the first word of its header line, or the whole line (one choice per genome) | every contig: same contigs, same order, same lengths |
+| Model Data line | stored, once per genome (one line per contig when they differ); its `transl_table` gives the translation table | one distinct line per genome |
+| seqid, `CDS`, phase `0` | contig name; constant; constant | all genes |
+| source | stored once per genome (`Prodigal_v2.6.3`) | all genes |
+| start, end | **stored**: the left end as the gap from the previous gene; the right end derived (below) | |
+| strand, `partial` | **stored**: 3 bits | |
+| `ID` | `<seqnum>_<n>`, n counting the contig's genes | all genes |
+| `start_type` | the start codon from the sequence; `Edge` when the 5' end is partial | all genes |
+| `rbs_motif`, `rbs_spacer` | **stored**, as one dictionary-coded value | |
+| `gc_cont` | **computed** from the gene's own bases (§4); Prodigal's value is not kept | not stored |
+| column 6 (score, one decimal) | from `score` with `--gene-scores`; `.` (GFF's empty value) without | 95%; corrections 0.05 bytes per gene |
+| `conf`, `cscore`, `uscore` | **stored** with `--gene-scores`; left out without | |
+| `score` | `cscore` + `sscore` | 76%; corrections 0.15 bytes per gene |
+| `sscore` | **stored** as the difference from `rscore` + `uscore` + `tscore` | 27% (Prodigal adjusts it further) |
+| `rscore` | the value of the last gene with the same motif and spacer | 83% |
+| `tscore` | the value of the last gene with the same start type | 87% |
+
+With `--gene-scores`, scores are stored as integers in hundredths, so `-12.04` comes back exactly. Prodigal
+sometimes prints `-0.00`; one flag per gene marks those.
+
+**The right end is derived too.** A gene with a complete 3' end on the + strand ends at its first in-frame stop
+codon, by the translation table: TAA, TAG, and TGA except on tables 4 and 25. A gene whose 3' end runs off the
+contig ends at the last whole codon. On the − strand the left end is the stop side, so the stored coordinate is
+the stop. The start is then stored as which candidate start codon (ATG, GTG or TTG, in frame) it is, counted from
+the far end of its open reading frame: 0 for 62% of genes. This held for every gene of all 2,300 genomes. It
+replaces a gene length (0.93–1.05 bytes per gene) with a start index on half the genes (0.11 bytes per gene). It
+is also a check that the genes fit the genome (§5.4).
+
+## 4. Rebuilding the three files
+
+**The sequence Prodigal saw.** Prodigal reads A, C, G and T in either case, and every other letter as N. The gene
+sequence is that view of the contig from start to end, reverse-complemented on the − strand. The genome archive
+keeps case and IUPAC codes exactly, so this view is always available.
+
+**Gene GC.** `gc_cont` is the share of G and C among the gene's bases, start to stop, printed with three decimals.
+That is what Prodigal computes on the + strand. On the − strand, Prodigal's routine (`calc_orf_gc`) counts the
+stop codon and then bases shifted two positions to the right, so its value is wrong. gCompress prints the correct
+value and stores nothing for it. Across the 2,300 genomes:
+
+| | Genes | Same as Prodigal's |
+|---|---|---|
+| + strand | 3,705,044 | 99.6% |
+| − strand | 3,711,955 | 46.0% |
+| All | 7,416,999 | 72.8% |
+
+Of the 27.2% that differ, 12.4 points differ by 0.001, 6.8 by 0.002, 3.2 by 0.003, 1.7 by 0.004 and 3.1 by 0.005
+or more. The value appears in the GFF and in the header of every gene and protein record.
+
+**Gene FASTA.** For each gene, in GFF order:
+`>{contig name}_{n} # {start} # {end} # {1 or -1} # ID=…;partial=…;start_type=…;rbs_motif=…;rbs_spacer=…;gc_cont=…`,
+which is the first six attributes of the GFF line. Then the sequence, in lines of 70.
+
+**Protein FASTA.** Same header, then the translation in lines of 60:
+
+- codon by codon, with the NCBI table the contig's Model Data line states (`transl_table=`);
+- a codon with an N becomes `X`;
+- the first codon becomes `M` when the 5' end is complete (start type ATG, GTG or TTG);
+- the stop codon becomes `*`, so complete genes end in `*`.
+
+**GFF.** `##gff-version  3` (two spaces, as Prodigal writes it), then for each contig its Sequence Data and Model
+Data lines and its genes. Attributes come in Prodigal's fixed order with a trailing `;`. Without `--gene-scores`,
+column 6 is `.` and the attributes stop after `gc_cont`. Contigs with no genes still get their two comment lines.
+
+**Checked at build.** For every genome, gCompress rebuilds the GFF from what it is about to store, and compares it
+with the input line by line. Every field must match exactly, except two:
+- `gc_cont`, which is recomputed;
+- the score fields when `--gene-scores` is off, which must still parse as numbers.
+
+When the genes table also names the gene and protein files, those are compared the same way, `gc_cont` aside. Any
+other difference is an error (§5.4). A checksum (xxh3) of the three files gCompress writes is stored for each
+genome, so `verify` and `extract --verify` can check the output later. It is of gCompress's output, not of GTDB's
+files, which differ in `gc_cont`.
+
+## 5. Storing genes in the archive
+
+### 5.1 Layout
+
+A **gene set** is the genes of some or all of the archive's genomes. An archive can hold several, each with a name
+(`prodigal`, or `pgap` for NCBI's annotation). Whether a set keeps scores is decided when it is created. Genes are
+stored as **gene blobs**, one per pack and gene set, between the packs and the catalogue, the way metadata tables
+are (METADATA.md §4.1). Each `genes add` writes one blob for each pack whose genomes it adds genes to:
+
+```
+superblock
+pack 0 … pack N
+table blobs
+gene blob (set "prodigal", pack 0) … gene blob (set "prodigal", pack N)    ← new
+catalogue (sections)                                                       ← new section: the gene set directory
+footer
+```
+
+One blob per pack keeps genes next to the sequence they need. A query that wants one genome's genes decodes that
+genome's pack, as `extract` does today, and the blob that holds its genes.
+
+```
+"GCZG" | u8 version | u8 flags (bit 0: scores kept) | genomes
+genome directory: index in the pack, contigs, genes, xxh3 of the GFF, gene and protein files gCompress writes
+column directory: name, raw length, stored length
+columns: one zstd frame each (level 19); integers as byte planes, text as is
+```
+
+The 17 columns are those of §3:
+
+- per genome: its text (version line, source, Model Data lines, Sequence Data header choice, translation table),
+  the RBS dictionary, which Model Data line each contig uses, and each contig's gene count;
+- per gene: the left-end gap, the strand and partial bits, the RBS index and the start index;
+- with `--gene-scores`: the `-0.00` flags and eight score columns (§3).
+
+The catalogue gets one section, the **gene set directory**. For each set it records the name, profile, whether
+scores are kept, the source files and the time; for each of the set's blobs its pack, offset, length, xxh3 and
+slots; and for each blob the genomes whose genes it holds now (index in the pack, slot, gene count). A genome is
+in at most one blob of a set. An archive without genes is written exactly as before (catalogue version 3 or 4),
+so older builds still read it; one with genes is catalogue version 5, which older builds refuse with "unsupported
+catalogue version".
+
+### 5.2 Optional, genome by genome
+
+A genome with no row in the genes table has no genes, and no blob lists it. A pack with no genes has no blob. `extract --files gff` on a genome without genes warns and skips it, and counts it in the
+summary; `--require-genes` makes that an error.
+
+### 5.3 Adding, replacing and dropping
+
+`genes add` writes new blobs for the packs that hold the genomes it adds, then a new catalogue and footer after
+the current footer, like `append` and `table add`. It is therefore crash-safe in the same way: an error truncates
+the file back, and a killed run leaves the previous state, which `repair` restores. A pack that already has a blob
+in the set gets a second one; the old blob keeps the genes of its other genomes. `--replace` replaces a genome's
+genes, and the old ones become unused space that `info` reports and `compact` removes; without it, genes for a
+genome that already has them are an error. `genes drop` removes a set, or the genes of listed genomes.
+
+`build` and `append` with `--genes` add genes once the genomes are stored (`build` checks first that every
+accession of the genes table is in its genome table). The genes of a genome that `append` removes are no longer
+listed or counted; they come back if the genome is restored. `subset` and `compact` copy the blobs of the genomes they keep, as they are; a blob that still holds some
+removed genomes is copied whole, and `compact` does not rewrite it.
+
+### 5.4 Refused: genes from another FASTA, or no translation table
+
+The genes must have been called on the same genomic FASTA the archive holds. gCompress checks this for each genome
+before writing anything:
+
+- the Sequence Data lines name the archive's contigs, in the archive's order, with the archive's lengths;
+- every gene lies within its contig;
+- every gene's start codon is the one its `start_type` names;
+- every complete gene ends at its first in-frame stop codon;
+- the rebuilt GFF matches the input as §4 describes.
+
+Every contig's Model Data line must state `transl_table`. A table may also be given in the genes table; if both are
+given they must agree. A genome with no stated table is refused; gCompress never assumes 11.
+
+If any genome fails, the command stops with an error and writes nothing, so the archive is left as it was. The
+error lists the first ten genomes and why each failed, and counts the rest, as `build` does for unreadable inputs;
+`--refused FILE` writes them all. None of the 2,300 genomes tested is refused.
+
+### 5.5 Other GFF producers
+
+A **generic profile** covers any GFF3 (NCBI PGAP, Bakta, Prokka). It stores:
+
+- seqid as a contig index;
+- start and end as gaps;
+- strand and phase as bits;
+- source, type and score as dictionary-coded text;
+- the attributes as key and value columns.
+
+The order of lines, comments and directives is stored too, so the GFF comes back exactly. Gene and protein FASTA
+are built from the CDS features. These FASTA files use a documented header (`>{seqid}_{n} # start # end # strand #
+ID=…`), since these tools write no FASTA of their own to match.
+
+The translation table is the CDS's `transl_table` attribute, or else the genome's table from the genes table. A CDS
+with neither is refused. The same-FASTA check is what such a GFF allows:
+
+- seqids must name the archive's contigs;
+- `##sequence-region` lengths, where given, must match;
+- coordinates must lie within contigs;
+- complete CDSs must end in a stop codon of their table.
+
+This profile is not prototyped; it is the second step (§8).
+
+## 6. Commands
+
+```
+gcompress build  -g genomes.tsv --genes prodigal=genes.tsv [--gene-scores] -o r232.gcz
+gcompress append r232.gcz -g new.tsv --genes prodigal=new_genes.tsv
+gcompress genes add  r232.gcz prodigal genes.tsv [--gene-scores] [--replace] [--refused FILE]
+gcompress genes drop r232.gcz prodigal [--list FILE]
+gcompress extract r232.gcz --taxon g__Escherichia --files gff,genes,proteins -O out/
+gcompress extract r232.gcz --genome GCF_000005845.2 --files proteins -c > ecoli.faa
+```
+
+- **Genes table**: tab-separated columns.
+  - Required: accession and GFF path.
+  - Optional: the translation table, and the gene and protein FASTA paths for the build check (§4).
+  - gzip and zstd inputs are read directly.
+  - For GTDB, the table is made from `genome_dirs.tsv` (`<dir>/prodigal/<acc>_protein.gff.gz`), as
+    `bench/genes/make_genes_table.py` does for the gene files.
+- **`--gene-scores`** keeps Prodigal's scores. It applies when a set is created; adding to a set uses the set's
+  choice, and giving the flag against a set without scores is an error.
+- **`extract --files`** chooses what is written for each selected genome: `genome` (the default, as today), `gff`,
+  `genes` and `proteins`, in any combination.
+  - Gene files take GTDB's names: `<acc>_protein.gff`, `<acc>_protein.fna` and `<acc>_protein.faa`. The genome
+    stays `<acc>.fna`, as before.
+  - `-O`, `--nested`, `--tar`, `-c`, `--gzip` and `--verify` work as they do for genomes; `-c` takes one kind
+    of file at a time, and `--tag-headers` applies to the genome only.
+  - So do the selections: `--taxon`, `--genome`, `--list`, `--where`, `--sql`.
+- **`--set NAME`** picks the gene set when an archive has more than one.
+- **`info`** lists the gene sets: genomes covered, genes, stored size, and whether scores are kept.
+- **`list --columns`** and SQL gain `genes` (the count, or null; `genes_SET` when there are several sets).
+- **`verify`** decodes every blob, checks it against the directory, rebuilds every genome's files and checks
+  their checksum; `verify --quick` checks the blob checksums only.
+- **Python**: `Archive.gene_sets`, and `Archive.gene_file(acc, "gff" | "genes" | "proteins", set=None)` returns a
+  file's text. `Archive.genes(acc)`, one record per gene, is not built.
+
+Selecting genes by content (one gene by ID, or genes by Pfam hit) is left for later. A single gene is cheap to
+rebuild, since `extract --region` already decodes only up to a position.
+
+## 7. Costs
+
+### 7.1 Size
+
+Stored bytes per gene from typed columns. The first table is the 2,000-genome sample (6,425,862 genes), each
+column compressed separately, before the two refinements below:
+
+| Part | xz -9e | zstd -19 |
+|---|---|---|
+| Coordinates: left-end gap, gene length, strand and partial, contig change | 1.96 | 2.21 |
+| RBS motif and spacer | 0.52 | 0.64 |
+| Scores, with `--gene-scores` (xz: `cscore` 2.08, `uscore` 1.23, `sscore` 0.66, `conf` 0.39, `rscore` 0.28, `tscore` 0.17, `score` 0.15, column 6 0.05) | 5.02 | 5.54 |
+| Per genome (Model Data line, flags) | under 0.01 | under 0.01 |
+
+Two refinements were measured on the 300-genome sample:
+
+- Deriving the right end (§3) replaces the gene length with a start index on half the genes, which saves 0.8–0.9
+  bytes per gene.
+- Predicting `cscore` from gene length, with a slope fitted per genome, saves 0.30 bytes per gene when scores are
+  kept.
+
+With both applied:
+
+| What is kept | Bytes per gene | R232 | On top of the 133 GB archive |
+|---|---|---|---|
+| **Default: coordinates, strands, RBS fields** | **1.7–1.9** | **5.1–5.8 GB** | **about 4%** |
+| With `--gene-scores` | 6.4–7.2 | 19–22 GB | 15–16% |
+| *As built (§11), 2,300 genomes:* | | | |
+| Default | 1.57 | about 4.8 GB | 3.6% |
+| With `--gene-scores` | 6.59 | about 20 GB | 15% |
+| *For comparison:* | | | |
+| GFF text, xz -9e | 25.9 | about 79 GB | |
+| The gene FASTA files as a gCompress archive of their own (`bench/genes/`, 2026-12-20) | 50 | 151.9 GB | |
+| The three gzipped files, as GTDB stores them | 547 | about 1.67 TB | |
+
+The lower figure in each range is for an xz-class coder, the higher for zstd. The totals combine measured columns
+with refinements measured on the smaller sample, so they are estimates.
+
+With scores, the scores are three-quarters of the size. `cscore` and `uscore` look like noise to a general coder. A
+context-mixing coder over the score columns, or predicting `conf` from `score` with a start weight fitted per
+genome (exact for 72% of genes, within 0.01 for 99%), could take off a little more.
+
+### 7.2 Time (estimates)
+
+- **Adding R232's genes.**
+  - Reading 901,341 GFF files (109 GB gzipped) from the NFS share takes about 1–2 hours. The other session's table
+    of gene files needed 65 minutes just to look the files up.
+  - Parsing and encoding the 0.74 TB of GFF text takes minutes on 64 threads.
+  - The check of §5.4 also decodes each genome, which costs what `verify` does: 13 minutes.
+  - In all, about 1.5–2.5 hours, almost all of it on NFS.
+- **One genome's genes.** Decoding the genome, as `extract` does today: 0.1 s for a representative at the front of
+  its pack, up to about 3 s at the end of a pooled pack. Then the gene blob (milliseconds to tens of milliseconds),
+  and writing about 6 MB of text (milliseconds). GFF alone costs the same, since `start_type` and `gc_cont` come
+  from the sequence.
+- **Everything.** `extract --all --files proteins` writes 1.35 TB; with gene FASTA and GFF it is 5.35 TB. Like
+  streaming all genomes, it is limited by writing, not by gCompress.
+
+Storing `start_type` and `gc_cont` instead of deriving them (about 1 byte per gene more, 3 GB on R232) would let a
+GFF-only query skip the genome. That is worth it only if GFF-only queries become common.
+
+## 8. Building it
+
+1. **Prodigal profile.** Built 2026-12-21 (§11).
+   - Code: gene blobs, the gene set directory, `build`/`append --genes`, `genes add`/`drop`, `--gene-scores`,
+     `extract --files`, `info`, `verify`, `subset` and `compact`.
+   - R232: add the genes to the current archive, `bench/m5/r232_reps.gcz`, with `genes add` and no rebuild.
+     Scores are left out, as by default. Record sizes and times in DESIGN.md.
+2. **Generic profile** (§5.5), with NCBI PGAP's GFF as the test case.
+3. **Coder tuning** for the score columns, if they come into use.
+
+Tests:
+
+- the round trip on the 2,300 genomes of §9, with and without scores;
+- hand-made GFFs for each rule's edge:
+  - a gene at both contig ends, and a contig with no genes;
+  - `-0.00`, tables 4 and 25, codons with N and IUPAC codes;
+  - a whole-header `seqhdr`;
+- each refusal of §5.4:
+  - a contig renamed, removed or shortened;
+  - a gene moved by one base;
+  - a missing `transl_table`, and tables that disagree;
+- `hostile.rs` mutations of gene blobs;
+- `genes add` interrupted at each write.
+
+Built: the round trip with and without scores, unit tests of the hand-made cases (a gene at a contig end, a minus
+strand start index, `-0.00`, tables, a moved gene, no table, tables that disagree, a short contig), the refusals on
+real files (a GFF of another genome, a GFF without `transl_table`), and `hostile.rs` mutations of gene blobs and
+GFF text. Not built: a test that interrupts `genes add` at each write; the code shares `append`'s truncate-back
+path.
+
+## 9. Probes behind the numbers
+
+Scripts and results are in `bench/genes_coords/`:
+
+- `fetch.sh` copies a genome and its Prodigal files.
+- `proto.py` checks which fields derive.
+- `proto2.py` encodes to columns, rebuilds the three files with Prodigal's GC rule and compares them.
+- `probe6.py` derives gene ends.
+- `probe7.py` predicts `cscore` from length.
+- `gcdiff.py` compares the gene's own GC with Prodigal's.
+- `sizes.sh` compresses each column.
+- `results.txt` holds every count and size quoted here.
+
+Samples:
+
+- 300 genomes drawn from `genome_dirs.tsv` with seed 7 (`sample300.txt`, 991,137 genes);
+- 2,000 more with seed 11 (`sample2000.txt`, 6,425,862 genes).
+
+All 2,300 run Prodigal in single mode: 2,285 on table 11, 14 on table 4 and one on table 25. Every contig's Model
+Data line states its table. 554 genomes have ambiguous codons (46,135 protein lines with `X`), and 8% of genes are
+partial. With Prodigal's GC rule, the GFF, gene FASTA and protein FASTA rebuilt from the columns and the genome
+matched the originals byte for byte in every genome. That shows the only differences in the design's output are
+the two deliberate ones: `gc_cont`, and scores when they are not kept.
+
+## 10. Decisions (2026-12-21)
+
+1. **Scores** are not stored by default. `--gene-scores` stores them.
+2. **File names** are GTDB's: `<acc>_protein.gff`, `<acc>_protein.fna`, `<acc>_protein.faa`.
+3. **Genes that don't fit the genome are refused.** No verbatim fallback, and no `--strict-genes` flag: matching
+   the archive's genomic FASTA is a requirement. One failing genome stops the whole command, which writes nothing.
+4. **The R232 archive.** Genes are added to the current archive.
+5. **Gene GC** is computed from the gene, not copied from Prodigal.
+6. **The translation table** must be stated in the GFF or in the genes table; gCompress never assumes one.
+
+## 11. As built (2026-12-21)
+
+On the 2,300 genomes of §9 (7,416,999 genes), in an archive of 1.10 GB built from them, on 64 threads:
+
+| | Without scores | With `--gene-scores` |
+|---|---|---|
+| Stored | 11.65 MB in 35 blobs | 48.89 MB in 35 blobs |
+| Bytes per gene | **1.57** | **6.59** |
+| `genes add` (reading three gzipped files per genome from NFS, checking all three) | 21 s, 11.4 GB peak | 25 s |
+| Rebuilt files that differ from GTDB's, `gc_cont` aside | 0 of 6,900 | 0 of 6,900 |
+
+- `gc_cont` differs for 2,016,765 genes (27.2%), as §4 predicts.
+- `extract --all --files gff,genes,proteins` writes 6,900 files, 12.3 GB, in 18.7 s with `--verify`.
+- `verify` rebuilds the genes of all 2,300 genomes and checks their checksums in 18.5 s.
+- A genes add of 20 genomes, which hits 15 packs, costs 2.02 bytes per gene: small blobs compress less well. Adding
+  genes for a whole pack at once is best, as for R232.
+- The R232 run is recorded in DESIGN.md §24.

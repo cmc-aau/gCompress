@@ -1659,3 +1659,66 @@ from the draft. In short:
 On R232's metadata (901,341 rows, 113 columns, 1.19 GB of TSV): stored in 138.5 MB (Parquet 121.5 MB), added in
 30.5 s with 4.4 GB peak memory; a `--where` filter takes 0.4–0.65 s for the whole process, of which 0.2 s is
 opening the catalogue; a window function over all genomes 2.5 s. Binary 3.9 → 6.4 MB stripped.
+
+## 24. Genes stored as coordinates (2026-12-21)
+
+Built to the design in `docs/GENES.md`, step 1 (the Prodigal profile); GENES.md §11 has the details. In short:
+
+- **Gene sets.** `genes add ARCHIVE SET genes.tsv`, `genes drop`, and `--genes SET=FILE` on `build` and
+  `append`. A genes table lists accession and Prodigal GFF, and optionally the translation table and the gene and
+  protein FASTA files to check against. A gene is stored as its left end, strand and partial bits, RBS field and,
+  on the − strand, which start codon it uses; its right end, start type, ID and GC are worked out from the genome.
+  Scores are kept only with `--gene-scores`.
+- **Checked before anything is written.** Every genome's GFF is parsed, rebuilt from what would be stored and
+  compared with the input; a genome whose contigs, coordinates, starts or stops do not fit the stored genome, or
+  that states no translation table, is refused, and one refusal means nothing is written.
+- **Gene blobs**, one per pack per `genes add`, between the packs and the catalogue: a genome directory with an
+  xxh3 of the three files gCompress writes, then 17 zstd-19 columns. **Catalogue version 5** adds the gene set
+  directory; an archive without genes is written as version 3 or 4, so older builds read it.
+- **`extract --files genome,gff,genes,proteins`** writes `<acc>_protein.gff`, `.fna` and `.faa`, GTDB's names and
+  Prodigal's format byte for byte, apart from gene GC (computed from the gene) and the scores when not kept.
+  `info`, `verify`, `subset`, `compact`, `list --columns genes` and SQL (`genes` column) know about genes; Python
+  has `Archive.gene_file`.
+
+On the 2,300-genome sample: 1.57 bytes per gene without scores, 6.59 with; the rebuilt files of every genome match
+GTDB's apart from gene GC (27.2% of genes) and, without `--gene-scores`, the scores.
+
+**R232.** The genes of every genome were added to `bench/m5/r232_reps.gcz` in place, without scores. Script
+`bench/genes_coords/run_r232_genes_add.sh`; logs `bench/genes_coords/r232_genes_add.log` and `.time`.
+
+    gcompress genes add -t 64 r232_reps.gcz prodigal r232_genes.tsv --refused r232_genes_refused.tsv
+
+| | |
+|---|---|
+| Genomes with genes | 901,340 of 901,341 |
+| Genes | 3,040,851,745 |
+| Stored | 2.87 GB in 8,946 gene blobs: **0.95 bytes per gene** |
+| Archive | 132.95 → 135.85 GB (+2.2%) |
+| Wall time | 1 h 26 min 45 s (reading 901,340 gzipped GFF files from NFS, about 109 GB) |
+| CPU time | 36.2 h; 25 threads busy on average |
+| Peak memory (resident) | 80 GB |
+
+Per gene the cost is 40% below the sample's: a pack's genomes are close relatives, so its blob's columns repeat,
+while the sample's blobs held a few unrelated genomes each. The design's estimate was 5–6 GB.
+
+The first run refused one genome, so it wrote nothing (log `r232_genes_add_run1.log`): GTDB's GFF for
+GCA_934854595.1 is empty (0 bytes), though its gene and protein files hold 2,464 genes. It is listed in
+`bench/genes_coords/r232_genes_excluded.txt` and has no genes. Every other genome passed every check: each GFF
+matches the genome as stored and states its translation table.
+
+`verify -t 64` passed (log `bench/genes_coords/r232_genes_verify.log`): the 8,946 gene blobs match their checksums
+and the directory, the 901,341 genomes their MD5s, and the gene files rebuilt for 901,340 genomes their checksums.
+It took 1 h 6 min with 70 GB peak memory, against 12 min 40 s without genes (§22): rebuilding and hashing the
+three files of every genome is 5.35 TB of text. `verify --quick` checks the gene blobs' checksums only.
+
+Queries on the R232 archive:
+
+| | Time | Peak memory |
+|---|---|---|
+| One genome's proteins, `extract --genome GCF_000005845.2 --files proteins -c` (4,319 proteins) | 1.2 s | 0.5 GB |
+| A genus's proteins, `extract --taxon g__Escherichia --files proteins -O`, 64 threads (37,464 files, 76 GB) | 171 s | 129 GB |
+
+The E. coli K-12 file is GTDB's byte for byte once `gc_cont` is set aside.
+
+An archive with genes has catalogue version 5, which builds from before this change refuse. `truncate -s
+132946716940 r232_reps.gcz` returns the archive to its state before the add, since `genes add` only appends.

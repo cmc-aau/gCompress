@@ -4,6 +4,7 @@
 //! superblock (16 B): "GCZARCH1" | u32le format version | u32le reserved
 //! pack payloads (any order; offsets in the catalogue)
 //! table blobs, if any (`crate::table`; offsets in the catalogue's table directory)
+//! gene blobs, if any (`crate::genes`; offsets in the catalogue's gene set directory)
 //! catalogue: `Catalog::to_stored()` (sections, each zstd-compressed)
 //! footer (40 B): "GCZFOOT1" | u64le catalogue offset | u64le catalogue length
 //!                | u64le xxh3 of compressed catalogue | u32le format version | u32le reserved
@@ -15,6 +16,7 @@
 //! and removed by the next `append` or by `repair`.
 
 use crate::catalog::{Catalog, GenomeEntry, PackEntry};
+use crate::genes::{self, BlobRef, GeneRow, GeneSet, Live};
 use crate::pack::{self, CodecOptions, DecodedPack, GenomeMeta, StreamInfo};
 use crate::plan::InputGenome;
 use crate::table::{NewTable, TableEntry};
@@ -238,6 +240,7 @@ fn build_archive_at(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, o
         packs: pack_entries,
         genomes: genome_entries,
         tables,
+        gene_sets: Vec::new(),
     };
     summary.archive_bytes = write_catalog(&mut w, pos, &catalog)?;
     w.flush()?;
@@ -272,7 +275,7 @@ fn write_tables<W: Write>(w: &mut W, mut pos: u64, tables: &[NewTable]) -> Resul
 }
 
 /// Write the catalogue and footer at `pos`; returns the end offset.
-fn write_catalog<W: Write>(w: &mut W, pos: u64, catalog: &Catalog) -> Result<u64> {
+pub(crate) fn write_catalog<W: Write>(w: &mut W, pos: u64, catalog: &Catalog) -> Result<u64> {
     let cat = catalog.to_stored()?;
     w.write_all(&cat)?;
     w.write_all(FOOT_MAGIC)?;
@@ -1204,6 +1207,68 @@ impl Archive {
         Ok(buf)
     }
 
+    /// The bytes of a gene blob, checked against the catalogue's checksum.
+    pub fn read_gene_bytes(&self, b: &BlobRef) -> Result<Vec<u8>> {
+        let len = usize::try_from(b.len).ok().filter(|_| b.offset.checked_add(b.len).is_some_and(|e| e <= self.file_len)).context("gene blob out of range")?;
+        let mut buf = vec![0u8; len];
+        self.file.read_exact_at(&mut buf, b.offset)?;
+        if xxh3_64(&buf) != b.xxh3 {
+            bail!("checksum mismatch in the gene blob at {} (pack {})", b.offset, b.pack);
+        }
+        Ok(buf)
+    }
+
+    /// A decoded gene blob.
+    pub fn read_gene_blob(&self, b: &BlobRef) -> Result<genes::Blob> {
+        genes::Blob::parse(&self.read_gene_bytes(b)?).with_context(|| format!("gene blob of pack {}", b.pack))
+    }
+
+    /// The gene set `name`, or the only one when `name` is `None`.
+    pub fn gene_set(&self, name: Option<&str>) -> Result<usize> {
+        let sets = &self.catalog.gene_sets;
+        match name {
+            Some(n) => sets.iter().position(|s| s.name == n).with_context(|| format!("the archive has no gene set {n}")),
+            None => match sets.len() {
+                0 => bail!("the archive holds no genes"),
+                1 => Ok(0),
+                _ => bail!("the archive has {} gene sets ({}); choose one with --set", sets.len(), sets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")),
+            },
+        }
+    }
+
+    /// The gene files of one genome from gene set `set` (the only one when `None`).
+    pub fn gene_files(&self, accession: &str, set: Option<&str>, want: genes::Want) -> Result<genes::Files> {
+        let si = self.gene_set(set)?;
+        let Some(id) = self.catalog.lookup(&[accession])[0] else { bail!("accession not in archive: {accession}") };
+        let g = &self.catalog.genomes[id as usize];
+        let r = GeneReader::new(self, si, &[id]);
+        if !r.has(g) {
+            bail!("{accession} has no genes in gene set {}", self.catalog.gene_sets[si].name);
+        }
+        let fasta = self.genome(accession)?;
+        r.files(g, &fasta, want, false)?.context("genes not found")
+    }
+
+    /// Read every gene blob and check its checksum; with `decode`, parse it too. Returns the
+    /// blobs and bytes read.
+    pub fn check_gene_blobs(&self, decode: bool) -> Result<(usize, u64)> {
+        let blobs: Vec<&BlobRef> = self.catalog.gene_sets.iter().flat_map(|s| &s.blobs).collect();
+        blobs.par_iter().try_for_each(|b| -> Result<()> {
+            let bytes = self.read_gene_bytes(b)?;
+            if decode {
+                let blob = genes::Blob::parse(&bytes).with_context(|| format!("gene blob of pack {}", b.pack))?;
+                for l in &b.live {
+                    let e = blob.entries.get(l.slot as usize).context("gene set directory: slot out of range")?;
+                    if e.index != l.index || e.genes != l.genes {
+                        bail!("gene blob of pack {} does not match the gene set directory", b.pack);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok((blobs.len(), blobs.iter().map(|b| b.len).sum()))
+    }
+
     /// A table's blob, its directory read now and its columns when decoded.
     pub fn open_table(&self, t: &TableEntry) -> Result<crate::table::StoredTable> {
         crate::table::StoredTable::open(self.file.try_clone()?, t.offset, t.len, self.stored_genomes())
@@ -1455,8 +1520,27 @@ impl Archive {
                     None => new_tables.push(NewTable { entry: t.clone(), blob }),
                 }
             }
-            let (tables, pos) = write_tables(&mut w, pos, &new_tables)?;
+            let (tables, mut pos) = write_tables(&mut w, pos, &new_tables)?;
             drop(new_tables);
+            // gene blobs of the packs kept that still give genes of a genome kept
+            let listed: std::collections::HashSet<(u32, u32)> = ids.iter().map(|&id| (cat.genomes[id as usize].pack, cat.genomes[id as usize].index)).collect();
+            let mut gene_sets = Vec::with_capacity(cat.gene_sets.len());
+            for set in &cat.gene_sets {
+                let mut blobs = Vec::new();
+                for b in &set.blobs {
+                    let live: Vec<Live> = b.live.iter().filter(|l| listed.contains(&(b.pack, l.index))).copied().collect();
+                    if live.is_empty() || new_id[b.pack as usize] == u32::MAX {
+                        continue;
+                    }
+                    let bytes = self.read_gene_bytes(b)?;
+                    w.write_all(&bytes).context("writing gene blob")?;
+                    blobs.push(BlobRef { pack: new_id[b.pack as usize], offset: pos, live, ..b.clone() });
+                    pos += bytes.len() as u64;
+                }
+                if !blobs.is_empty() {
+                    gene_sets.push(GeneSet { blobs, ..set.clone() });
+                }
+            }
             let stored: u64 = packs.iter().map(|p| p.n_genomes as u64).sum();
             let summary = CopySummary {
                 genomes: genomes.len(),
@@ -1476,6 +1560,7 @@ impl Archive {
                 packs,
                 genomes,
                 tables,
+                gene_sets,
             };
             let end = write_catalog(&mut w, pos, &new)?;
             w.flush()?;
@@ -1691,5 +1776,352 @@ impl Archive {
             let mut buf = Vec::new();
             members.iter().try_for_each(|&id| one(&mut buf, id))
         }
+    }
+}
+
+/// How `genes add` stores genes.
+#[derive(Clone, Debug, Default)]
+pub struct GeneAddOptions {
+    /// The gene set: a new one is created.
+    pub set: String,
+    /// Keep Prodigal's scores. `None` takes the set's choice (no scores for a new set).
+    pub scores: Option<bool>,
+    /// Replace the genes of genomes that already have genes in the set.
+    pub replace: bool,
+    /// Where the genes come from, for the catalogue.
+    pub source: String,
+}
+
+#[derive(Debug, Default)]
+pub struct GeneAddSummary {
+    pub genomes: usize,
+    pub genes: u64,
+    pub blobs: usize,
+    pub blob_bytes: u64,
+    pub replaced: usize,
+    pub scores: bool,
+    pub new_set: bool,
+    pub old_bytes: u64,
+    pub archive_bytes: u64,
+}
+
+/// A genome whose genes were refused, and why.
+#[derive(Debug, Clone)]
+pub struct Refused {
+    pub accession: String,
+    pub reason: String,
+}
+
+/// Genes refused by [`add_genes`]: every genome was checked, and nothing was written.
+#[derive(Debug)]
+pub struct GenesRefused(pub Vec<Refused>);
+
+impl std::fmt::Display for GenesRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.0.len();
+        writeln!(f, "the genes of {n} genome{} do not fit the archive's genomes, so nothing was written:", if n == 1 { "" } else { "s" })?;
+        for r in self.0.iter().take(10) {
+            writeln!(f, "  {}: {}", r.accession, r.reason.replace('\n', "\n    "))?;
+        }
+        if n > 10 {
+            writeln!(f, "  ... and {} more", n - 10)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for GenesRefused {}
+
+/// A genome's genes checked against its sequence and ready for a blob.
+struct CheckedGenes {
+    index: u32,
+    genes: genes::GenomeGenes,
+    hash: u64,
+    start_k: Vec<u32>,
+    start_types: Vec<[u8; 4]>,
+}
+
+/// Add the genes of `rows` to the gene set `opts.set` of the archive at `path`, in place, like
+/// `append`: new gene blobs, then a new catalogue and footer, after the current end. Each GFF is
+/// checked against its genome as stored (see [`genes::parse_prodigal`]); if any is refused, every
+/// genome is still checked, nothing is kept, and the error is a [`GenesRefused`] listing them.
+pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memory: Option<u64>) -> Result<GeneAddSummary> {
+    use std::sync::Mutex;
+    genes::check_set_name(&opts.set)?;
+    let file = std::fs::OpenOptions::new().write(true).open(path).with_context(|| format!("opening {} for writing", path.display()))?;
+    lock_exclusive(&file, path)?;
+    let mut ar = Archive::open(path)?;
+    ar.max_memory = max_memory;
+    let old_len = ar.file_len;
+    let cat = &ar.catalog;
+    let existing = cat.gene_sets.iter().position(|s| s.name == opts.set);
+    let scores = match (existing.map(|i| cat.gene_sets[i].scores), opts.scores) {
+        (Some(a), Some(b)) if a != b => bail!("gene set {} was created {} scores; --gene-scores applies only when a set is created", opts.set, if a { "with" } else { "without" }),
+        (Some(a), _) => a,
+        (None, b) => b.unwrap_or(false),
+    };
+    // every accession must be in the archive, once
+    let mut ids = Vec::with_capacity(rows.len());
+    let mut by_acc: HashMap<&str, &GeneRow> = HashMap::with_capacity(rows.len());
+    let mut unknown = Vec::new();
+    for (row, id) in rows.iter().zip(cat.lookup(&rows.iter().map(|r| r.accession.as_str()).collect::<Vec<_>>())) {
+        if by_acc.insert(row.accession.as_str(), row).is_some() {
+            bail!("the genes table lists {} twice", row.accession);
+        }
+        match id {
+            Some(id) => ids.push(id),
+            None => unknown.push(row.accession.as_str()),
+        }
+    }
+    if !unknown.is_empty() {
+        bail!("{} genome{} of the genes table {} not in the archive: {}{}", unknown.len(), if unknown.len() == 1 { "" } else { "s" }, if unknown.len() == 1 { "is" } else { "are" }, unknown[..unknown.len().min(10)].join(", "), if unknown.len() > 10 { ", ..." } else { "" });
+    }
+    // genomes that have genes in the set already
+    let located = existing.map(|i| cat.gene_sets[i].locate()).unwrap_or_default();
+    let present: Vec<u32> = ids.iter().copied().filter(|&id| located.contains_key(&(cat.genomes[id as usize].pack, cat.genomes[id as usize].index))).collect();
+    if !present.is_empty() && !opts.replace {
+        let accs: Vec<&str> = present.iter().take(10).map(|&id| cat.genomes[id as usize].accession.as_str()).collect();
+        bail!("{} genome{} already {} genes in set {} (use --replace): {}{}", present.len(), if present.len() == 1 { "" } else { "s" }, if present.len() == 1 { "has" } else { "have" }, opts.set, accs.join(", "), if present.len() > 10 { ", ..." } else { "" });
+    }
+    if ar.trailing_bytes > 0 {
+        // left by an interrupted append
+        file.set_len(old_len)?;
+    }
+    let mut remaining: HashMap<u32, usize> = HashMap::new();
+    for &id in &ids {
+        *remaining.entry(cat.genomes[id as usize].pack).or_default() += 1;
+    }
+    let pending: Mutex<HashMap<u32, (usize, Vec<CheckedGenes>)>> = Mutex::new(remaining.into_iter().map(|(p, n)| (p, (n, Vec::new()))).collect());
+    let refused: Mutex<Vec<Refused>> = Mutex::new(Vec::new());
+    let any_refused = AtomicBool::new(false);
+    let mut out = file.try_clone()?;
+    {
+        use std::io::{Seek, SeekFrom};
+        out.seek(SeekFrom::Start(old_len))?;
+    }
+    let writer: Mutex<(BufWriter<File>, u64, Vec<BlobRef>)> = Mutex::new((BufWriter::with_capacity(8 << 20, out), old_len, Vec::new()));
+    let progress = crate::progress::Progress::new("Adding genes", ids.len() as u64, crate::progress::Unit::Items);
+    let result = (|| -> Result<GeneAddSummary> {
+        ar.par_for_each(&ids, false, |g, data| -> Result<()> {
+            progress.inc(1);
+            let row = by_acc[g.accession.as_str()];
+            let checked = (|| -> Result<CheckedGenes> {
+                let gff = genes::read_text_file(&row.gff)?;
+                let fna = row.fna.as_deref().map(genes::read_text_file).transpose()?;
+                let faa = row.faa.as_deref().map(genes::read_text_file).transpose()?;
+                let contigs = genes::contigs_of(data);
+                let input = genes::GeneInput { gff: &gff, fna: fna.as_deref(), faa: faa.as_deref(), table: row.table };
+                let (gg, hash) = genes::parse_prodigal(&input, &contigs, scores)?;
+                let b = genes::BlobGenome::new(g.index, &gg, hash, &contigs)?;
+                let (start_k, start_types) = (b.start_k, b.start_types);
+                Ok(CheckedGenes { index: g.index, genes: gg, hash, start_k, start_types })
+            })();
+            let checked = match checked {
+                Ok(c) => c,
+                Err(e) => {
+                    any_refused.store(true, Ordering::Relaxed);
+                    refused.lock().unwrap_or_else(|e| e.into_inner()).push(Refused { accession: g.accession.clone(), reason: format!("{e:#}") });
+                    return Ok(());
+                }
+            };
+            if any_refused.load(Ordering::Relaxed) {
+                // nothing will be written: only the checks go on
+                return Ok(());
+            }
+            let done = {
+                let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = p.get_mut(&g.pack).context("pack not planned")?;
+                entry.0 -= 1;
+                entry.1.push(checked);
+                if entry.0 == 0 {
+                    p.remove(&g.pack).map(|e| e.1)
+                } else {
+                    None
+                }
+            };
+            let Some(mut members) = done else { return Ok(()) };
+            members.sort_by_key(|c| c.index);
+            let bgs: Vec<genes::BlobGenome> = members.iter_mut().map(|c| genes::BlobGenome { index: c.index, genes: &c.genes, hash: c.hash, start_k: std::mem::take(&mut c.start_k), start_types: std::mem::take(&mut c.start_types) }).collect();
+            let blob = genes::encode_blob(&bgs, scores)?;
+            let live: Vec<Live> = members.iter().enumerate().map(|(slot, c)| Live { index: c.index, slot: slot as u32, genes: c.genes.n_genes() as u32 }).collect();
+            let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+            let offset = w.1;
+            w.0.write_all(&blob).context("writing gene blob")?;
+            w.1 += blob.len() as u64;
+            w.2.push(BlobRef { pack: g.pack, offset, len: blob.len() as u64, xxh3: xxh3_64(&blob), slots: members.len() as u32, live });
+            Ok(())
+        })?;
+        drop(progress);
+        let refused = std::mem::take(&mut *refused.lock().unwrap_or_else(|e| e.into_inner()));
+        if !refused.is_empty() {
+            let mut refused = refused;
+            refused.sort_by(|a, b| a.accession.cmp(&b.accession));
+            return Err(GenesRefused(refused).into());
+        }
+        let (mut w, pos, mut blobs) = writer.into_inner().unwrap_or_else(|e| e.into_inner());
+        blobs.sort_by_key(|b| (b.pack, b.offset));
+        let mut cat = ar.catalog.clone();
+        let mut sum = GeneAddSummary { scores, old_bytes: old_len, replaced: present.len(), ..Default::default() };
+        sum.blobs = blobs.len();
+        sum.blob_bytes = blobs.iter().map(|b| b.len).sum();
+        sum.genomes = blobs.iter().map(|b| b.live.len()).sum();
+        sum.genes = blobs.iter().flat_map(|b| &b.live).map(|l| l.genes as u64).sum();
+        let si = match existing {
+            Some(i) => i,
+            None => {
+                sum.new_set = true;
+                cat.gene_sets.push(GeneSet { name: opts.set.clone(), profile: genes::PROFILE_PRODIGAL, scores, source: String::new(), added: crate::timestamp::now_iso(), blobs: Vec::new() });
+                cat.gene_sets.len() - 1
+            }
+        };
+        let set = &mut cat.gene_sets[si];
+        // the genomes given now no longer take their genes from older blobs
+        let given: std::collections::HashSet<(u32, u32)> = blobs.iter().flat_map(|b| b.live.iter().map(move |l| (b.pack, l.index))).collect();
+        for b in set.blobs.iter_mut() {
+            b.live.retain(|l| !given.contains(&(b.pack, l.index)));
+        }
+        set.blobs.retain(|b| !b.live.is_empty());
+        set.blobs.extend(blobs);
+        if !set.source.split("; ").any(|s| s == opts.source) {
+            set.source = if set.source.is_empty() { opts.source.clone() } else { format!("{}; {}", set.source, opts.source) };
+        }
+        let verb = if present.is_empty() { "add" } else { "replace" };
+        cat.params = format!("{} | genes {verb} {} {}: {}", cat.params, opts.set, crate::timestamp::now_iso(), opts.source);
+        let end = write_catalog(&mut w, pos, &cat)?;
+        w.flush()?;
+        w.get_ref().sync_all()?;
+        sum.archive_bytes = end;
+        Ok(sum)
+    })();
+    match result {
+        Ok(sum) => Ok(sum),
+        Err(e) => {
+            let _ = file.set_len(old_len);
+            let _ = file.sync_all();
+            if e.is::<GenesRefused>() {
+                Err(e)
+            } else {
+                Err(e.context("adding genes failed; archive restored to its previous state"))
+            }
+        }
+    }
+}
+
+/// Drop the gene set `set`, or with `accessions` only the genes of those genomes, by writing a
+/// new catalogue after the current end. The blobs stay in the file, unused, until `compact`.
+/// Returns the genomes whose genes were dropped.
+pub fn drop_genes(path: &Path, set: &str, accessions: Option<&[String]>) -> Result<u64> {
+    let file = std::fs::OpenOptions::new().write(true).open(path).with_context(|| format!("opening {} for writing", path.display()))?;
+    lock_exclusive(&file, path)?;
+    let ar = Archive::open(path)?;
+    let old_len = ar.file_len;
+    let mut cat = ar.catalog.clone();
+    let si = cat.gene_sets.iter().position(|s| s.name == set).with_context(|| format!("the archive has no gene set {set}"))?;
+    let dropped = match accessions {
+        None => cat.gene_sets.remove(si).n_genomes(),
+        Some(accs) => {
+            let ids = cat.lookup(&accs.iter().map(|a| crate::catalog::normalize_accession(a)).collect::<Vec<_>>());
+            let located = cat.gene_sets[si].locate();
+            let mut drop = std::collections::HashSet::new();
+            let mut missing = Vec::new();
+            for (a, id) in accs.iter().zip(ids) {
+                match id.map(|id| (cat.genomes[id as usize].pack, cat.genomes[id as usize].index)).filter(|k| located.contains_key(k)) {
+                    Some(k) => {
+                        drop.insert(k);
+                    }
+                    None => missing.push(a.as_str()),
+                }
+            }
+            if !missing.is_empty() {
+                bail!("{} genome{} have no genes in set {set}: {}{}", missing.len(), if missing.len() == 1 { "" } else { "s" }, missing[..missing.len().min(10)].join(", "), if missing.len() > 10 { ", ..." } else { "" });
+            }
+            let s = &mut cat.gene_sets[si];
+            for b in s.blobs.iter_mut() {
+                b.live.retain(|l| !drop.contains(&(b.pack, l.index)));
+            }
+            s.blobs.retain(|b| !b.live.is_empty());
+            if s.blobs.is_empty() {
+                cat.gene_sets.remove(si);
+            }
+            drop.len() as u64
+        }
+    };
+    if ar.trailing_bytes > 0 {
+        file.set_len(old_len)?;
+    }
+    cat.params = format!("{} | genes drop {set} {}", cat.params, crate::timestamp::now_iso());
+    let result = (|| -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let mut f = file.try_clone()?;
+        f.seek(SeekFrom::Start(old_len))?;
+        let mut w = BufWriter::new(f);
+        write_catalog(&mut w, old_len, &cat)?;
+        w.flush()?;
+        w.get_ref().sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = file.set_len(old_len);
+        return Err(e.context("dropping genes failed; archive restored to its previous state"));
+    }
+    Ok(dropped)
+}
+
+/// The gene files of genomes as they are decoded (see [`Archive::par_for_each`]): each gene
+/// blob is read once, and dropped once the last genome asked for from it is done.
+pub struct GeneReader<'a> {
+    ar: &'a Archive,
+    set: usize,
+    located: HashMap<(u32, u32), (usize, u32, u32)>,
+    #[allow(clippy::type_complexity)]
+    cache: std::sync::Mutex<HashMap<usize, (std::sync::Arc<std::sync::OnceLock<std::result::Result<std::sync::Arc<genes::Blob>, String>>>, usize)>>,
+}
+
+impl<'a> GeneReader<'a> {
+    /// A reader for the genes of set `set` of the genomes `ids`.
+    pub fn new(ar: &'a Archive, set: usize, ids: &[u32]) -> GeneReader<'a> {
+        let located = ar.catalog.gene_sets[set].locate();
+        let mut uses: HashMap<usize, usize> = HashMap::new();
+        for &id in ids {
+            let g = &ar.catalog.genomes[id as usize];
+            if let Some(&(blob, ..)) = located.get(&(g.pack, g.index)) {
+                *uses.entry(blob).or_default() += 1;
+            }
+        }
+        let cache = uses.into_iter().map(|(b, n)| (b, (Default::default(), n))).collect();
+        GeneReader { ar, set, located, cache: std::sync::Mutex::new(cache) }
+    }
+
+    /// The genome has genes in the set.
+    pub fn has(&self, g: &GenomeEntry) -> bool {
+        self.located.contains_key(&(g.pack, g.index))
+    }
+
+    /// The gene files of genome `g`, whose FASTA is `fasta`, or `None` if it has no genes.
+    /// With `verify`, all three files are written and checked against the stored checksum.
+    pub fn files(&self, g: &GenomeEntry, fasta: &[u8], want: genes::Want, verify: bool) -> Result<Option<genes::Files>> {
+        let Some(&(bi, slot, _)) = self.located.get(&(g.pack, g.index)) else { return Ok(None) };
+        let cell = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&bi).map(|e| e.0.clone()).context("gene blob not planned")?;
+        let blob = cell.get_or_init(|| self.ar.read_gene_blob(&self.ar.catalog.gene_sets[self.set].blobs[bi]).map(std::sync::Arc::new).map_err(|e| format!("{e:#}")));
+        let result = (|| -> Result<genes::Files> {
+            let blob = blob.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+            let contigs = genes::contigs_of(fasta);
+            let gg = blob.genome(slot as usize, &contigs)?;
+            let files = genes::render(&gg, &contigs, if verify { genes::Want::ALL } else { want })?;
+            if verify && files.hash() != blob.entries[slot as usize].hash {
+                bail!("the gene files do not match their checksum");
+            }
+            Ok(files)
+        })()
+        .with_context(|| format!("genes of {}", g.accession));
+        // the last genome of this blob lets it go
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = cache.get_mut(&bi) {
+            e.1 -= 1;
+            if e.1 == 0 {
+                cache.remove(&bi);
+            }
+        }
+        result.map(Some)
     }
 }

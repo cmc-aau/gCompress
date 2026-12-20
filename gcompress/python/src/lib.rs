@@ -10,6 +10,7 @@
 //! df = t.to_pandas()                                      # or t["column"], t.to_polars()
 //! keep = ar.accessions(where="checkm2_completeness >= 95") # SQL, as `--where`
 //! counts = ar.sql("SELECT genus, count(*) FROM genomes GROUP BY genus").to_dict()
+//! faa = ar.gene_file("GCF_000005845.2", "proteins")     # from stored genes: gff, genes, proteins
 //! ```
 //!
 //! Decoding runs on gCompress's thread pool with the interpreter lock released.
@@ -298,6 +299,34 @@ impl Archive {
                 (g.accession.clone(), c.taxa[g.taxon as usize].clone(), g.raw_size, g.n_records, g.seq_len, md5)
             })
             .collect()
+    }
+
+    /// Names of the gene sets in the archive.
+    #[getter]
+    fn gene_sets(&self) -> Vec<String> {
+        self.inner.catalog.gene_sets.iter().map(|s| s.name.clone()).collect()
+    }
+
+    /// One of a genome's gene files as text, rebuilt from its stored genes and its sequence:
+    /// "gff" (Prodigal's GFF), "genes" (gene FASTA) or "proteins" (protein FASTA). `set` names
+    /// the gene set when the archive has several.
+    #[pyo3(signature = (accession, kind="proteins", set=None))]
+    fn gene_file(&self, py: Python<'_>, accession: &str, kind: &str, set: Option<&str>) -> PyResult<String> {
+        use gcompress_core::genes::Want;
+        let want = match kind {
+            "gff" => Want { gff: true, fna: false, faa: false },
+            "genes" => Want { gff: false, fna: true, faa: false },
+            "proteins" => Want { gff: false, fna: false, faa: true },
+            _ => return Err(PyValueError::new_err(format!("kind must be gff, genes or proteins, not {kind:?}"))),
+        };
+        self.id(accession)?;
+        let f = py.allow_threads(|| self.inner.gene_files(accession, set, want)).map_err(runtime)?;
+        let text = match kind {
+            "gff" => f.gff,
+            "genes" => f.fna,
+            _ => f.faa,
+        };
+        String::from_utf8(text).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     /// GTDB taxonomy string of a genome.

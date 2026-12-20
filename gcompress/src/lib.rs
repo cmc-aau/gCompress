@@ -67,6 +67,7 @@
 pub mod archive;
 pub mod catalog;
 pub mod fasta;
+pub mod genes;
 pub mod gseq;
 mod hint;
 pub mod md5mb;

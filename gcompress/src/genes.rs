@@ -1,0 +1,1489 @@
+//! Genes stored as coordinates (docs/GENES.md).
+//!
+//! A *gene set* keeps, for some of an archive's genomes, the gene calls of a GFF file without
+//! the gene sequences. A gene is stored as its left end, strand, partial flags and RBS fields;
+//! its right end, start codon and GC are worked out from the genome, its sequence is cut from
+//! the genome and its protein is translated with the table its GFF states. Prodigal's scores
+//! are kept only when asked for. From the stored fields and the genome, Prodigal's three files
+//! come back: the GFF, the gene FASTA and the protein FASTA, with the gene GC computed from
+//! each gene's own bases.
+//!
+//! The genes of a pack's genomes are stored in *gene blobs*, written after the packs:
+//!
+//! ```text
+//! "GCZG" | u8 version | u8 flags (bit 0: scores kept) | uvar genomes
+//! per genome: uvar index in its pack | uvar contigs | uvar genes | u64le xxh3 of its files
+//! uvar columns; per column: name | uvar raw length | uvar stored length
+//! the columns, one zstd frame each: integers as byte planes, text as is
+//! ```
+//!
+//! A pack may have several blobs in one set (one per `genes add`); the catalogue's gene set
+//! directory says which blob holds the genes of each genome.
+
+use crate::varint::{Reader, Writer};
+use anyhow::{bail, Context, Result};
+use std::collections::HashMap;
+use std::io::Read;
+use xxhash_rust::xxh3::Xxh3;
+
+pub const GENE_MAGIC: &[u8; 4] = b"GCZG";
+const GENE_VERSION: u8 = 1;
+const FLAG_SCORES: u8 = 1;
+/// zstd level of the columns.
+const COLUMN_LEVEL: i32 = 19;
+/// Upper bound on a decompressed column.
+const MAX_COLUMN_BYTES: u64 = 1 << 34;
+/// Profile of a gene set: what its GFF files look like.
+pub const PROFILE_PRODIGAL: u8 = 1;
+
+/// The attributes of a Prodigal CDS line, in Prodigal's order.
+const ATTR_KEYS: [&str; 13] = ["ID", "partial", "start_type", "rbs_motif", "rbs_spacer", "gc_cont", "conf", "score", "cscore", "sscore", "rscore", "uscore", "tscore"];
+/// The attributes that also head each record of the gene and protein FASTA files.
+const FASTA_KEYS: usize = 6;
+/// Scores, in the order of [`ATTR_KEYS`] from `conf` on.
+const N_SCORES: usize = 7;
+const CONF: usize = 0;
+const SCORE: usize = 1;
+const CSCORE: usize = 2;
+const SSCORE: usize = 3;
+const RSCORE: usize = 4;
+const USCORE: usize = 5;
+const TSCORE: usize = 6;
+/// Bit of [`Scores::negzero`] for column 6 of the GFF line.
+const NEGZERO_COL6: u8 = 1 << 7;
+/// Partial flags: the gene runs off the left or the right end of its contig.
+const LEFT: u8 = 2;
+const RIGHT: u8 = 1;
+
+/// NCBI genetic codes, as amino acids for the codons in TCAG order.
+const CODES: [(u32, &[u8; 64]); 19] = [
+    (1, b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
+    (2, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSS**VVVVAAAADDEEGGGG"),
+    (3, b"FFLLSSSSYY**CCWWTTTTPPPPHHQQRRRRIIMMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
+    (4, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
+    (5, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSSSSVVVVAAAADDEEGGGG"),
+    (6, b"FFLLSSSSYYQQCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
+    (9, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNNKSSSSVVVVAAAADDEEGGGG"),
+    (10, b"FFLLSSSSYY**CCCWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
+    (11, b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
+    (12, b"FFLLSSSSYY**CC*WLLLSPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
+    (13, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSSGGVVVVAAAADDEEGGGG"),
+    (14, b"FFLLSSSSYYY*CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNNKSSSSVVVVAAAADDEEGGGG"),
+    (15, b"FFLLSSSSYY*QCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
+    (16, b"FFLLSSSSYY*LCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
+    (21, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNNKSSSSVVVVAAAADDEEGGGG"),
+    (22, b"FFLLSS*SYY*LCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
+    (23, b"FF*LSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
+    (24, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSSKVVVVAAAADDEEGGGG"),
+    (25, b"FFLLSSSSYY**CCGWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
+];
+
+/// The amino acids of NCBI genetic code `table`, for codons in TCAG order.
+pub fn genetic_code(table: u32) -> Option<&'static [u8; 64]> {
+    CODES.iter().find(|(t, _)| *t == table).map(|(_, c)| *c)
+}
+
+fn base_index(b: u8) -> Option<usize> {
+    match b {
+        b'T' => Some(0),
+        b'C' => Some(1),
+        b'A' => Some(2),
+        b'G' => Some(3),
+        _ => None,
+    }
+}
+
+/// The amino acid of a codon (three bases of a gene's own strand); `X` if it has an N.
+fn amino(code: &[u8; 64], c: &[u8]) -> u8 {
+    match (base_index(c[0]), base_index(c[1]), base_index(c[2])) {
+        (Some(a), Some(b), Some(d)) => code[a * 16 + b * 4 + d],
+        _ => b'X',
+    }
+}
+
+fn complement(b: u8) -> u8 {
+    match b {
+        b'A' => b'T',
+        b'C' => b'G',
+        b'G' => b'C',
+        b'T' => b'A',
+        _ => b'N',
+    }
+}
+
+fn is_start(c: &[u8]) -> bool {
+    matches!(c, b"ATG" | b"GTG" | b"TTG")
+}
+
+/// The codon of the minus strand whose bases are `seq[i..i + 3]` on the plus strand.
+fn minus_codon(seq: &[u8], i: usize) -> [u8; 3] {
+    [complement(seq[i + 2]), complement(seq[i + 1]), complement(seq[i])]
+}
+
+/// One sequence of a genome, as a gene caller reads it.
+#[derive(Clone, Debug, Default)]
+pub struct Contig {
+    /// The header line, without `>`.
+    pub header: Vec<u8>,
+    /// Letters only: A, C, G and T in upper case, any other letter as N (Prodigal's view).
+    pub seq: Vec<u8>,
+}
+
+impl Contig {
+    /// The sequence name: the header up to its first space or tab.
+    pub fn name(&self) -> &[u8] {
+        let end = self.header.iter().position(|&b| b == b' ' || b == b'\t').unwrap_or(self.header.len());
+        &self.header[..end]
+    }
+}
+
+/// The contigs of a FASTA file, as a gene caller reads them: a header line starts a record,
+/// and of the lines that follow, only the characters from `A` to `z` count, as Prodigal reads
+/// them.
+pub fn contigs_of(fasta: &[u8]) -> Vec<Contig> {
+    let mut out: Vec<Contig> = Vec::new();
+    for line in fasta.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(h) = line.strip_prefix(b">") {
+            out.push(Contig { header: h.to_vec(), seq: Vec::new() });
+        } else if let Some(c) = out.last_mut() {
+            c.seq.extend(line.iter().filter(|b| (b'A'..=b'z').contains(b)).map(|b| match b.to_ascii_uppercase() {
+                x @ (b'A' | b'C' | b'G' | b'T') => x,
+                _ => b'N',
+            }));
+        }
+    }
+    out
+}
+
+/// One gene. Positions count from 1, both ends included, on the plus strand.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gene {
+    pub start: u64,
+    pub end: u64,
+    pub minus: bool,
+    /// [`LEFT`] and [`RIGHT`]: the gene runs off that end of its contig.
+    pub partial: u8,
+    /// Index of its RBS motif and spacer in [`GenomeGenes::rbs`].
+    pub rbs: u32,
+}
+
+/// Prodigal's scores of one gene, in hundredths, and column 6 of its GFF line in tenths.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scores {
+    pub v: [i64; N_SCORES],
+    pub col6: i64,
+    /// Values printed as `-0.00` (bit i for score i) or `-0.0` ([`NEGZERO_COL6`]).
+    pub negzero: u8,
+}
+
+/// The stored genes of one genome.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GenomeGenes {
+    /// `##gff-version  3`, as written.
+    pub version_line: String,
+    /// The `seqhdr` of the Sequence Data lines is the whole header line, not just its name.
+    pub full_headers: bool,
+    /// Column 2 of the gene lines.
+    pub source: String,
+    /// The distinct `# Model Data:` lines.
+    pub models: Vec<String>,
+    /// The Model Data line of each contig, as an index into `models`.
+    pub contig_model: Vec<u32>,
+    /// Translation table for the contigs whose Model Data line states none (0: every line
+    /// states one).
+    pub table: u32,
+    /// Genes on each contig.
+    pub contig_genes: Vec<u32>,
+    /// RBS motif and spacer, `motif\tspacer`.
+    pub rbs: Vec<String>,
+    pub genes: Vec<Gene>,
+    /// One per gene when scores are kept.
+    pub scores: Option<Vec<Scores>>,
+}
+
+/// The translation table a Model Data line states, if any.
+fn model_table(line: &str) -> Option<u32> {
+    let rest = &line[line.find("transl_table=")? + "transl_table=".len()..];
+    let end = rest.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+impl GenomeGenes {
+    /// The translation table of each contig.
+    pub fn contig_tables(&self) -> Result<Vec<u32>> {
+        self.contig_model
+            .iter()
+            .map(|&m| {
+                let line = self.models.get(m as usize).context("Model Data line out of range")?;
+                match (model_table(line), self.table) {
+                    (Some(t), _) => Ok(t),
+                    (None, 0) => bail!("no translation table: a Model Data line states none"),
+                    (None, t) => Ok(t),
+                }
+            })
+            .collect()
+    }
+
+    pub fn n_genes(&self) -> usize {
+        self.genes.len()
+    }
+}
+
+/// A number printed with `decimals` digits after the point, as an integer, and whether it was
+/// printed as a negative zero. `None` unless it is printed as `%.{decimals}f` would print it.
+fn parse_fixed(s: &str, decimals: usize) -> Option<(i64, bool)> {
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => (false, s),
+    };
+    let (int, frac) = body.split_once('.')?;
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    if !digits(int) || !digits(frac) || frac.len() != decimals || (int.len() > 1 && int.starts_with('0')) || int.len() > 12 {
+        return None;
+    }
+    let v = int.parse::<i64>().ok()? * 10i64.pow(decimals as u32) + frac.parse::<i64>().ok()?;
+    Some(if neg { (-v, v == 0) } else { (v, false) })
+}
+
+fn push_fixed(out: &mut Vec<u8>, v: i64, negzero: bool, decimals: usize) {
+    use std::io::Write;
+    if v < 0 || negzero {
+        out.push(b'-');
+    }
+    let (a, p) = (v.unsigned_abs(), 10u64.pow(decimals as u32));
+    let _ = write!(out, "{}.{:0w$}", a / p, a % p, w = decimals);
+}
+
+/// Column 6 as predicted from `score`: tenths, rounded half away from zero.
+fn predict_col6(score: i64) -> i64 {
+    let t = (score.unsigned_abs() as i64 + 5) / 10;
+    if score < 0 {
+        -t
+    } else {
+        t
+    }
+}
+
+/// The GC content of bases `[s, e]` (from 1), as `%.3f` prints it.
+fn gene_gc(seq: &[u8], s: u64, e: u64) -> String {
+    let bases = &seq[s as usize - 1..e as usize];
+    let gc = bases.iter().filter(|&&b| b == b'G' || b == b'C').count();
+    format!("{:.3}", gc as f64 / bases.len() as f64)
+}
+
+/// The right end of a gene whose 3' (plus strand) or 5' (minus strand) end runs off the right
+/// end of its contig: the last whole codon.
+fn edge_end(len: u64, s: u64) -> u64 {
+    s - 1 + 3 * ((len + 1 - s) / 3)
+}
+
+/// The right end of a complete plus-strand gene starting at `s`: the end of its first in-frame
+/// stop codon.
+fn stop_end(seq: &[u8], s: u64, code: &[u8; 64]) -> Option<u64> {
+    let mut i = s as usize - 1;
+    while i + 3 <= seq.len() {
+        if amino(code, &seq[i..i + 3]) == b'*' {
+            return Some(i as u64 + 3);
+        }
+        i += 3;
+    }
+    None
+}
+
+/// The right ends of the candidate start codons of a minus-strand gene whose left end is `s`:
+/// in-frame ATG, GTG and TTG from the codon after the stop (from the first codon when the 3' end
+/// runs off the contig) up to the next in-frame stop or the contig's end, nearest first.
+fn start_candidates(seq: &[u8], s: u64, left_partial: bool, code: &[u8; 64]) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut i = s as usize - 1 + if left_partial { 0 } else { 3 };
+    while i + 3 <= seq.len() {
+        let c = minus_codon(seq, i);
+        if amino(code, &c) == b'*' {
+            break;
+        }
+        if is_start(&c) {
+            out.push(i as u64 + 3);
+        }
+        i += 3;
+    }
+    out
+}
+
+/// How a gene's right end is stored: derived by rule, or as the index of its start codon among
+/// the candidates, counted from the far end (minus-strand genes with a complete 5' end).
+fn right_end_index(seq: &[u8], g: &Gene, code: &[u8; 64]) -> Result<Option<u32>> {
+    let len = seq.len() as u64;
+    if g.minus && g.partial & LEFT == 0 && amino(code, &minus_codon(seq, g.start as usize - 1)) != b'*' {
+        bail!("does not end in a stop codon");
+    }
+    if g.partial & RIGHT != 0 {
+        if g.end != edge_end(len, g.start) {
+            bail!("runs off the right end of its contig but does not end at its last whole codon");
+        }
+        return Ok(None);
+    }
+    if !g.minus {
+        return match stop_end(seq, g.start, code) {
+            Some(e) if e == g.end => Ok(None),
+            Some(e) => bail!("does not end at its first in-frame stop codon (at {e})"),
+            None => bail!("has no in-frame stop codon"),
+        };
+    }
+    let c = start_candidates(seq, g.start, g.partial & LEFT != 0, code);
+    match c.iter().position(|&e| e == g.end) {
+        Some(i) => Ok(Some((c.len() - 1 - i) as u32)),
+        None => bail!("does not start at an in-frame start codon after its stop codon"),
+    }
+}
+
+/// The right end of a gene from its stored form; `k` is the start index for a minus-strand
+/// gene with a complete 5' end.
+fn right_end(seq: &[u8], start: u64, minus: bool, partial: u8, k: Option<u64>, code: &[u8; 64]) -> Result<u64> {
+    let len = seq.len() as u64;
+    if partial & RIGHT != 0 {
+        return Ok(edge_end(len, start));
+    }
+    if !minus {
+        return stop_end(seq, start, code).context("corrupt gene blob: a gene has no stop codon");
+    }
+    let c = start_candidates(seq, start, partial & LEFT != 0, code);
+    let k = k.context("corrupt gene blob: start index missing")? as usize;
+    if k >= c.len() {
+        bail!("corrupt gene blob: start index out of range");
+    }
+    Ok(c[c.len() - 1 - k])
+}
+
+/// The bases of a gene, on its own strand.
+fn gene_bases(seq: &[u8], g: &Gene) -> Vec<u8> {
+    let b = &seq[g.start as usize - 1..g.end as usize];
+    if g.minus {
+        b.iter().rev().map(|&x| complement(x)).collect()
+    } else {
+        b.to_vec()
+    }
+}
+
+/// The 5' end runs off the contig.
+fn five_edge(g: &Gene) -> bool {
+    g.partial & if g.minus { RIGHT } else { LEFT } != 0
+}
+
+/// `start_type`: the start codon, or `Edge`.
+fn start_type(g: &Gene, bases: &[u8]) -> [u8; 4] {
+    if five_edge(g) {
+        *b"Edge"
+    } else {
+        [bases[0], bases[1], bases[2], 0]
+    }
+}
+
+fn start_type_str(t: &[u8; 4]) -> &str {
+    std::str::from_utf8(if t[3] == 0 { &t[..3] } else { &t[..] }).unwrap_or("?")
+}
+
+/// The input of one genome: its GFF, and optionally the gene and protein FASTA files to check
+/// against, and a translation table for contigs whose GFF states none.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GeneInput<'a> {
+    pub gff: &'a [u8],
+    pub fna: Option<&'a [u8]>,
+    pub faa: Option<&'a [u8]>,
+    pub table: Option<u32>,
+}
+
+/// Check that a Prodigal GFF was called on `contigs`, and return what is stored of it and the
+/// xxh3 of the files gCompress writes for it. The GFF, and the gene and protein files when
+/// given, must come back exactly from what is stored, apart from the gene GC (computed from
+/// the gene) and, when scores are not kept, the scores.
+pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) -> Result<(GenomeGenes, u64)> {
+    let text = std::str::from_utf8(input.gff).context("the GFF is not UTF-8 text")?;
+    if text.is_empty() {
+        bail!("the GFF file is empty");
+    }
+    let body = text.strip_suffix('\n').context("the GFF does not end with a newline")?;
+    let mut lines = body.split('\n').enumerate();
+    let version_line = lines.next().map(|(_, l)| l).unwrap_or("");
+    if !version_line.starts_with("##gff-version") {
+        bail!("line 1 is not a ##gff-version line");
+    }
+    let mut g = GenomeGenes { version_line: version_line.to_string(), scores: keep_scores.then(Vec::new), ..Default::default() };
+    if let Some(t) = input.table {
+        if genetic_code(t).is_none() {
+            bail!("translation table {t} is not one gCompress knows");
+        }
+    }
+    // the GFF as gCompress gives it back: Prodigal's, with gene GC from the gene
+    let mut expected: Vec<u8> = Vec::with_capacity(input.gff.len());
+    expected.extend_from_slice(version_line.as_bytes());
+    expected.push(b'\n');
+    let mut gene_gcs: Vec<String> = Vec::new();
+    let mut seqhdrs: Vec<&str> = Vec::new();
+    // where the Sequence Data line of each contig goes in `expected`, once the header choice is known
+    let mut marks: Vec<usize> = Vec::new();
+    let mut model_ids: HashMap<&str, u32> = HashMap::new();
+    let mut rbs_ids: HashMap<String, u32> = HashMap::new();
+    let mut code: &[u8; 64] = CODES[0].1;
+    let mut table_used = false;
+    while let Some((i, line)) = lines.next() {
+        let n = i + 1;
+        if let Some(rest) = line.strip_prefix("# Sequence Data: ") {
+            let c = seqhdrs.len();
+            let contig = contigs.get(c).with_context(|| format!("line {n}: the GFF has more sequences than the genome ({})", contigs.len()))?;
+            let name = String::from_utf8_lossy(contig.name());
+            let rest = rest.strip_prefix(&format!("seqnum={};", c + 1)).with_context(|| format!("line {n}: expected seqnum={}", c + 1))?;
+            let rest = rest.strip_prefix(&format!("seqlen={};", contig.seq.len())).with_context(|| format!("line {n}: contig {} ({name}) has {} bases in the genome: {line}", c + 1, contig.seq.len()))?;
+            let hdr = rest.strip_prefix("seqhdr=\"").and_then(|r| r.strip_suffix('"')).with_context(|| format!("line {n}: expected seqhdr=\"...\""))?;
+            seqhdrs.push(hdr);
+            let model = match lines.next() {
+                Some((_, l)) if l.starts_with("# Model Data: ") => l,
+                _ => bail!("line {}: expected a # Model Data line", n + 1),
+            };
+            let id = *model_ids.entry(model).or_insert_with(|| {
+                g.models.push(model.to_string());
+                (g.models.len() - 1) as u32
+            });
+            g.contig_model.push(id);
+            g.contig_genes.push(0);
+            let table = match (model_table(model), input.table) {
+                (Some(a), Some(b)) if a != b => bail!("line {}: the GFF states translation table {a}, the genes table {b}", n + 1),
+                (Some(a), _) => a,
+                (None, Some(b)) => {
+                    table_used = true;
+                    b
+                }
+                (None, None) => bail!("line {}: no translation table: the Model Data line states no transl_table and the genes table gives none", n + 1),
+            };
+            code = genetic_code(table).with_context(|| format!("line {}: translation table {table} is not one gCompress knows", n + 1))?;
+            marks.push(expected.len());
+            expected.extend_from_slice(model.as_bytes());
+            expected.push(b'\n');
+            continue;
+        }
+        if line.starts_with('#') {
+            bail!("line {n}: unexpected comment line: {line}");
+        }
+        let c = seqhdrs.len().checked_sub(1).with_context(|| format!("line {n}: a gene before the first # Sequence Data line"))?;
+        let contig = &contigs[c];
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 9 {
+            bail!("line {n}: expected 9 tab-separated columns, found {}", f.len());
+        }
+        if f[0].as_bytes() != contig.name() {
+            bail!("line {n}: sequence {} is not contig {} of the genome ({})", f[0], c + 1, String::from_utf8_lossy(contig.name()));
+        }
+        if g.genes.is_empty() {
+            g.source = f[1].to_string();
+        } else if f[1] != g.source {
+            bail!("line {n}: source {} differs from the first gene's ({})", f[1], g.source);
+        }
+        if f[2] != "CDS" || f[7] != "0" {
+            bail!("line {n}: expected a CDS with phase 0");
+        }
+        let pos = |s: &str| s.parse::<u64>().ok().filter(|v| v.to_string() == s);
+        let (Some(s), Some(e)) = (pos(f[3]), pos(f[4])) else { bail!("line {n}: bad coordinates") };
+        let minus = match f[6] {
+            "+" => false,
+            "-" => true,
+            _ => bail!("line {n}: bad strand {}", f[6]),
+        };
+        let attrs = f[8].strip_suffix(';').with_context(|| format!("line {n}: the attributes do not end with ';'"))?;
+        let mut vals = [""; 13];
+        let mut it = attrs.split(';');
+        for (k, key) in ATTR_KEYS.iter().enumerate() {
+            vals[k] = it.next().and_then(|kv| kv.strip_prefix(key)).and_then(|r| r.strip_prefix('=')).with_context(|| format!("line {n}: expected attribute {key} (Prodigal's attributes, in Prodigal's order)"))?;
+        }
+        if it.next().is_some() {
+            bail!("line {n}: more attributes than Prodigal writes");
+        }
+        g.contig_genes[c] += 1;
+        let k = g.contig_genes[c];
+        if vals[0] != format!("{}_{k}", c + 1) {
+            bail!("line {n}: ID {} is not {}_{k}", vals[0], c + 1);
+        }
+        let partial = match vals[1] {
+            "00" => 0,
+            "01" => RIGHT,
+            "10" => LEFT,
+            "11" => LEFT | RIGHT,
+            p => bail!("line {n}: bad partial flags {p}"),
+        };
+        let rbs = format!("{}\t{}", vals[3], vals[4]);
+        let next_rbs = rbs_ids.len() as u32;
+        let rbs_id = *rbs_ids.entry(rbs.clone()).or_insert(next_rbs);
+        if rbs_id == next_rbs {
+            g.rbs.push(rbs);
+        }
+        if parse_fixed(vals[5], 3).is_none() {
+            bail!("line {n}: bad gc_cont {}", vals[5]);
+        }
+        let mut sc = Scores::default();
+        for k in 0..N_SCORES {
+            let (v, nz) = parse_fixed(vals[6 + k], 2).with_context(|| format!("line {n}: bad {} {}", ATTR_KEYS[6 + k], vals[6 + k]))?;
+            sc.v[k] = v;
+            sc.negzero |= (nz as u8) << k;
+        }
+        let (col6, nz) = parse_fixed(f[5], 1).with_context(|| format!("line {n}: bad score {} in column 6", f[5]))?;
+        sc.col6 = col6;
+        sc.negzero |= if nz { NEGZERO_COL6 } else { 0 };
+        let len = contig.seq.len() as u64;
+        if s == 0 || s > e || e > len {
+            bail!("line {n}: gene {}..{e} lies outside contig {} ({len} bases)", s, String::from_utf8_lossy(contig.name()));
+        }
+        if (e - s + 1) % 3 != 0 {
+            bail!("line {n}: gene length {} is not a multiple of 3", e - s + 1);
+        }
+        let gene = Gene { start: s, end: e, minus, partial, rbs: rbs_id };
+        right_end_index(&contig.seq, &gene, code).with_context(|| format!("line {n}: the gene at {s}..{e} ({}) {}", f[6], "does not fit the genome's sequence"))?;
+        let gc = gene_gc(&contig.seq, s, e);
+        // the line as gCompress writes it
+        expected.extend_from_slice(f[..5].join("\t").as_bytes());
+        expected.push(b'\t');
+        expected.extend_from_slice(if keep_scores { f[5] } else { "." }.as_bytes());
+        expected.extend_from_slice(format!("\t{}\t0\t", f[6]).as_bytes());
+        let cut = if keep_scores { ATTR_KEYS.len() } else { FASTA_KEYS };
+        for (k, key) in ATTR_KEYS[..cut].iter().enumerate() {
+            let v = if *key == "gc_cont" { gc.as_str() } else { vals[k] };
+            expected.extend_from_slice(format!("{key}={v};").as_bytes());
+        }
+        expected.push(b'\n');
+        gene_gcs.push(gc);
+        g.genes.push(gene);
+        if let Some(v) = g.scores.as_mut() {
+            v.push(sc);
+        }
+    }
+    if seqhdrs.len() != contigs.len() {
+        bail!("the GFF describes {} sequences; the genome has {}", seqhdrs.len(), contigs.len());
+    }
+    // seqhdr is either every contig's name or every contig's whole header line
+    g.full_headers = seqhdrs.iter().zip(contigs).any(|(h, c)| h.as_bytes() != c.name());
+    for (i, (h, c)) in seqhdrs.iter().zip(contigs).enumerate() {
+        let want: &[u8] = if g.full_headers { &c.header } else { c.name() };
+        if h.as_bytes() != want {
+            bail!("contig {}: seqhdr \"{h}\" is neither the name nor the header line of the genome's contig ({})", i + 1, String::from_utf8_lossy(&c.header));
+        }
+    }
+    if table_used {
+        g.table = input.table.unwrap_or(0);
+    }
+    // put the Sequence Data lines in
+    let mut exp = Vec::with_capacity(expected.len() + 64 * contigs.len());
+    let mut from = 0;
+    for (c, &m) in marks.iter().enumerate() {
+        exp.extend_from_slice(&expected[from..m]);
+        sequence_data_line(&mut exp, c, &contigs[c], g.full_headers);
+        from = m;
+    }
+    exp.extend_from_slice(&expected[from..]);
+    let files = render(&g, contigs, Want::ALL)?;
+    first_difference("GFF", &exp, &files.gff)?;
+    let with_gc = |fasta: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(fasta.len());
+        let mut gcs = gene_gcs.iter();
+        for line in fasta.split_inclusive(|&b| b == b'\n') {
+            if line.starts_with(b">") {
+                if let (Some(p), Some(gc)) = (memchr::memmem::rfind(line, b";gc_cont="), gcs.next()) {
+                    out.extend_from_slice(&line[..p + 9]);
+                    out.extend_from_slice(gc.as_bytes());
+                    out.push(b'\n');
+                    continue;
+                }
+            }
+            out.extend_from_slice(line);
+        }
+        out
+    };
+    if let Some(fna) = input.fna {
+        first_difference("gene FASTA", &with_gc(fna), &files.fna)?;
+    }
+    if let Some(faa) = input.faa {
+        first_difference("protein FASTA", &with_gc(faa), &files.faa)?;
+    }
+    Ok((g, files.hash()))
+}
+
+/// Fail with the first line where `given` (as gCompress would write it) and `rebuilt` differ.
+fn first_difference(what: &str, given: &[u8], rebuilt: &[u8]) -> Result<()> {
+    if given == rebuilt {
+        return Ok(());
+    }
+    let (mut a, mut b) = (given.split(|&x| x == b'\n'), rebuilt.split(|&x| x == b'\n'));
+    let mut n = 0;
+    loop {
+        n += 1;
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) if x == y => continue,
+            (x, y) => {
+                let show = |l: Option<&[u8]>| l.map_or("(end of file)".to_string(), |l| String::from_utf8_lossy(l).into_owned());
+                bail!("the {what} rebuilt from the genome differs at line {n}:\n  given:   {}\n  rebuilt: {}", show(x), show(y));
+            }
+        }
+    }
+}
+
+fn sequence_data_line(out: &mut Vec<u8>, c: usize, contig: &Contig, full: bool) {
+    out.extend_from_slice(format!("# Sequence Data: seqnum={};seqlen={};seqhdr=\"", c + 1, contig.seq.len()).as_bytes());
+    out.extend_from_slice(if full { &contig.header } else { contig.name() });
+    out.extend_from_slice(b"\"\n");
+}
+
+/// Which files to write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Want {
+    pub gff: bool,
+    pub fna: bool,
+    pub faa: bool,
+}
+
+impl Want {
+    pub const ALL: Want = Want { gff: true, fna: true, faa: true };
+}
+
+/// The files of one genome's genes.
+#[derive(Clone, Debug, Default)]
+pub struct Files {
+    pub gff: Vec<u8>,
+    pub fna: Vec<u8>,
+    pub faa: Vec<u8>,
+}
+
+impl Files {
+    /// The checksum stored for a genome: xxh3 over its GFF, gene FASTA and protein FASTA.
+    pub fn hash(&self) -> u64 {
+        let mut h = Xxh3::new();
+        for f in [&self.gff, &self.fna, &self.faa] {
+            h.update(&(f.len() as u64).to_le_bytes());
+            h.update(f);
+        }
+        h.digest()
+    }
+}
+
+fn wrap(out: &mut Vec<u8>, s: &[u8], width: usize) {
+    for line in s.chunks(width) {
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+}
+
+/// Write the files of a genome's genes: Prodigal's GFF, gene FASTA and protein FASTA.
+pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> {
+    use std::io::Write;
+    if contigs.len() != g.contig_genes.len() {
+        bail!("the genes are of a genome with {} contigs; this one has {}", g.contig_genes.len(), contigs.len());
+    }
+    let tables = g.contig_tables()?;
+    let mut f = Files::default();
+    if want.gff {
+        f.gff.extend_from_slice(g.version_line.as_bytes());
+        f.gff.push(b'\n');
+    }
+    let mut gi = 0usize;
+    let mut attrs: Vec<u8> = Vec::with_capacity(256);
+    for (c, contig) in contigs.iter().enumerate() {
+        if want.gff {
+            sequence_data_line(&mut f.gff, c, contig, g.full_headers);
+            f.gff.extend_from_slice(g.models[g.contig_model[c] as usize].as_bytes());
+            f.gff.push(b'\n');
+        }
+        let code = genetic_code(tables[c]).with_context(|| format!("translation table {} is not one gCompress knows", tables[c]))?;
+        let name = contig.name();
+        for k in 1..=g.contig_genes[c] as usize {
+            let gene = g.genes.get(gi).context("fewer genes than the contigs count")?;
+            let sc = g.scores.as_ref().and_then(|v| v.get(gi));
+            gi += 1;
+            if gene.start == 0 || gene.start > gene.end || gene.end > contig.seq.len() as u64 {
+                bail!("gene {}_{k} lies outside its contig", c + 1);
+            }
+            let bases = gene_bases(&contig.seq, gene);
+            let st = start_type(gene, &bases);
+            let (motif, spacer) = g.rbs.get(gene.rbs as usize).and_then(|r| r.split_once('\t')).context("RBS index out of range")?;
+            let partial = match gene.partial {
+                0 => "00",
+                RIGHT => "01",
+                LEFT => "10",
+                _ => "11",
+            };
+            attrs.clear();
+            let _ = write!(attrs, "ID={}_{k};partial={partial};start_type={};rbs_motif={motif};rbs_spacer={spacer};gc_cont={}", c + 1, start_type_str(&st), gene_gc(&contig.seq, gene.start, gene.end));
+            let strand = if gene.minus { '-' } else { '+' };
+            if want.gff {
+                f.gff.extend_from_slice(name);
+                let _ = write!(f.gff, "\t{}\tCDS\t{}\t{}\t", g.source, gene.start, gene.end);
+                match sc {
+                    Some(sc) => push_fixed(&mut f.gff, sc.col6, sc.negzero & NEGZERO_COL6 != 0, 1),
+                    None => f.gff.push(b'.'),
+                }
+                let _ = write!(f.gff, "\t{strand}\t0\t");
+                f.gff.extend_from_slice(&attrs);
+                if let Some(sc) = sc {
+                    for k in 0..N_SCORES {
+                        let _ = write!(f.gff, ";{}=", ATTR_KEYS[6 + k]);
+                        push_fixed(&mut f.gff, sc.v[k], sc.negzero >> k & 1 != 0, 2);
+                    }
+                }
+                f.gff.extend_from_slice(b";\n");
+            }
+            if !(want.fna || want.faa) {
+                continue;
+            }
+            let mut head = Vec::with_capacity(name.len() + attrs.len() + 48);
+            head.push(b'>');
+            head.extend_from_slice(name);
+            let _ = write!(head, "_{k} # {} # {} # {} # ", gene.start, gene.end, if gene.minus { "-1" } else { "1" });
+            head.extend_from_slice(&attrs);
+            head.push(b'\n');
+            if want.fna {
+                f.fna.extend_from_slice(&head);
+                wrap(&mut f.fna, &bases, 70);
+            }
+            if want.faa {
+                f.faa.extend_from_slice(&head);
+                let edge = five_edge(gene);
+                let protein: Vec<u8> = bases
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .map(|(i, cod)| if i == 0 && !edge && is_start(cod) { b'M' } else { amino(code, cod) })
+                    .collect();
+                wrap(&mut f.faa, &protein, 60);
+            }
+        }
+    }
+    if gi != g.genes.len() {
+        bail!("more genes than the contigs count");
+    }
+    Ok(f)
+}
+
+fn zigzag(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+
+fn unzigzag(v: u64) -> i64 {
+    ((v >> 1) as i64) ^ -((v & 1) as i64)
+}
+
+/// Values as byte planes: the width in bytes, then byte 0 of every value, byte 1...
+fn planes(vals: &[u64]) -> Vec<u8> {
+    // one byte wide at least, so that the number of values can be read back
+    let width = vals.iter().map(|v| (64 - v.leading_zeros()).div_ceil(8).max(1)).max().unwrap_or(0) as usize;
+    let mut out = Vec::with_capacity(1 + width * vals.len());
+    out.push(width as u8);
+    for k in 0..width {
+        out.extend(vals.iter().map(|v| (v >> (8 * k)) as u8));
+    }
+    out
+}
+
+fn unplanes(data: &[u8]) -> Result<Vec<u64>> {
+    let (&width, rest) = data.split_first().context("empty column")?;
+    let width = width as usize;
+    if width > 8 || (width == 0 && !rest.is_empty()) {
+        bail!("corrupt gene blob: bad column width");
+    }
+    if width == 0 {
+        return Ok(Vec::new());
+    }
+    if rest.len() % width != 0 {
+        bail!("corrupt gene blob: column length");
+    }
+    let n = rest.len() / width;
+    let mut out = vec![0u64; n];
+    for k in 0..width {
+        for (o, &b) in out.iter_mut().zip(&rest[k * n..(k + 1) * n]) {
+            *o |= u64::from(b) << (8 * k);
+        }
+    }
+    Ok(out)
+}
+
+/// A genome to store in a blob: its index in its pack, its genes, and the xxh3 of its files.
+pub struct BlobGenome<'a> {
+    pub index: u32,
+    pub genes: &'a GenomeGenes,
+    pub hash: u64,
+    /// The start index of each minus-strand gene with a complete 5' end, in gene order.
+    pub start_k: Vec<u32>,
+    /// The start type of each gene, when scores are kept.
+    pub start_types: Vec<[u8; 4]>,
+}
+
+impl<'a> BlobGenome<'a> {
+    /// A genome to store, with what is worked out from its sequence `contigs`.
+    pub fn new(index: u32, genes: &'a GenomeGenes, hash: u64, contigs: &[Contig]) -> Result<BlobGenome<'a>> {
+        let tables = genes.contig_tables()?;
+        if contigs.len() != genes.contig_genes.len() {
+            bail!("the genes are of a genome with {} contigs; this one has {}", genes.contig_genes.len(), contigs.len());
+        }
+        let mut b = BlobGenome { index, genes, hash, start_k: Vec::new(), start_types: Vec::new() };
+        let mut gi = 0;
+        for (c, contig) in contigs.iter().enumerate() {
+            let code = genetic_code(tables[c]).context("unknown translation table")?;
+            for gene in genes.genes.get(gi..gi + genes.contig_genes[c] as usize).context("gene counts do not add up")? {
+                if let Some(k) = right_end_index(&contig.seq, gene, code)? {
+                    b.start_k.push(k);
+                }
+                if genes.scores.is_some() {
+                    b.start_types.push(start_key(&contig.seq, gene));
+                }
+            }
+            gi += genes.contig_genes[c] as usize;
+        }
+        Ok(b)
+    }
+}
+
+/// Column names, in the order they are stored.
+const COLUMNS: [&str; 17] = [
+    "text", "rbs_dict", "contig_model", "contig_genes", "gap", "strand_partial", "rbs", "start_k", "negzero", "conf", "cscore", "uscore", "rscore", "tscore", "sscore", "score", "col6",
+];
+const C_TEXT: usize = 0;
+const C_RBS_DICT: usize = 1;
+const C_CONTIG_MODEL: usize = 2;
+const C_CONTIG_GENES: usize = 3;
+const C_GAP: usize = 4;
+const C_SP: usize = 5;
+const C_RBS: usize = 6;
+const C_START_K: usize = 7;
+const C_NEGZERO: usize = 8;
+/// The first score column.
+const C_SCORES: usize = 9;
+/// Columns stored without scores.
+const N_BASE_COLUMNS: usize = C_NEGZERO;
+
+/// Write the gene blob of some genomes of one pack.
+pub fn encode_blob(genomes: &[BlobGenome], scores: bool) -> Result<Vec<u8>> {
+    let mut text = Writer::new();
+    let mut dict = Writer::new();
+    let mut dict_ids: HashMap<&str, u64> = HashMap::new();
+    let mut ints: Vec<Vec<u64>> = vec![Vec::new(); COLUMNS.len()];
+    for bg in genomes {
+        let g = bg.genes;
+        if g.scores.is_some() != scores {
+            bail!("genes with and without scores in one gene set");
+        }
+        text.str(&g.version_line);
+        text.str(&g.source);
+        text.uvar(g.models.len() as u64);
+        for m in &g.models {
+            text.str(m);
+        }
+        text.uvar(g.table as u64);
+        text.u8(g.full_headers as u8);
+        let rbs: Vec<u64> = g
+            .rbs
+            .iter()
+            .map(|r| {
+                let next = dict_ids.len() as u64;
+                *dict_ids.entry(r.as_str()).or_insert_with(|| {
+                    dict.str(r);
+                    next
+                })
+            })
+            .collect();
+        ints[C_CONTIG_MODEL].extend(g.contig_model.iter().map(|&m| m as u64));
+        ints[C_CONTIG_GENES].extend(g.contig_genes.iter().map(|&n| n as u64));
+        let mut gi = 0usize;
+        // predictions of rscore and tscore: the last value of the same RBS or start type
+        let mut rtab: HashMap<u32, i64> = HashMap::new();
+        let mut ttab: HashMap<[u8; 4], i64> = HashMap::new();
+        let mut k_iter = bg.start_k.iter();
+        for &n in &g.contig_genes {
+            let mut prev_end = 0i64;
+            for gene in &g.genes[gi..gi + n as usize] {
+                ints[C_GAP].push(zigzag(gene.start as i64 - prev_end));
+                prev_end = gene.end as i64;
+                ints[C_SP].push(gene.minus as u64 | (gene.partial as u64) << 1);
+                ints[C_RBS].push(rbs[gene.rbs as usize]);
+                if gene.minus && gene.partial & RIGHT == 0 {
+                    ints[C_START_K].push(*k_iter.next().context("start index missing")? as u64);
+                }
+            }
+            if let Some(sv) = &g.scores {
+                for (j, sc) in sv[gi..gi + n as usize].iter().enumerate() {
+                    let gene = &g.genes[gi + j];
+                    let key = bg.start_types[gi + j];
+                    let v = &sc.v;
+                    ints[C_NEGZERO].push(sc.negzero as u64);
+                    ints[C_SCORES].push(zigzag(10000 - v[CONF]));
+                    ints[C_SCORES + 1].push(zigzag(v[CSCORE]));
+                    ints[C_SCORES + 2].push(zigzag(v[USCORE]));
+                    let r = rtab.insert(gene.rbs, v[RSCORE]).unwrap_or(0);
+                    ints[C_SCORES + 3].push(zigzag(v[RSCORE] - r));
+                    let t = ttab.insert(key, v[TSCORE]).unwrap_or(0);
+                    ints[C_SCORES + 4].push(zigzag(v[TSCORE] - t));
+                    ints[C_SCORES + 5].push(zigzag(v[SSCORE] - (v[RSCORE] + v[USCORE] + v[TSCORE])));
+                    ints[C_SCORES + 6].push(zigzag(v[SCORE] - (v[CSCORE] + v[SSCORE])));
+                    ints[C_SCORES + 7].push(zigzag(sc.col6 - predict_col6(v[SCORE])));
+                }
+            }
+            gi += n as usize;
+        }
+        if gi != g.genes.len() || k_iter.next().is_some() {
+            bail!("gene counts do not add up");
+        }
+    }
+    let n_cols = if scores { COLUMNS.len() } else { N_BASE_COLUMNS };
+    let raws: Vec<Vec<u8>> = (0..n_cols)
+        .map(|c| match c {
+            C_TEXT => std::mem::take(&mut text.buf),
+            C_RBS_DICT => std::mem::take(&mut dict.buf),
+            _ => planes(&ints[c]),
+        })
+        .collect();
+    let mut w = Writer::new();
+    w.fixed(GENE_MAGIC);
+    w.u8(GENE_VERSION);
+    w.u8(if scores { FLAG_SCORES } else { 0 });
+    w.uvar(genomes.len() as u64);
+    for bg in genomes {
+        w.uvar(bg.index as u64);
+        w.uvar(bg.genes.contig_genes.len() as u64);
+        w.uvar(bg.genes.genes.len() as u64);
+        w.u64le(bg.hash);
+    }
+    let frames: Vec<Vec<u8>> = raws.iter().map(|r| zstd::bulk::compress(r, COLUMN_LEVEL)).collect::<std::io::Result<_>>()?;
+    w.uvar(n_cols as u64);
+    for (c, (raw, z)) in raws.iter().zip(&frames).enumerate() {
+        w.str(COLUMNS[c]);
+        w.uvar(raw.len() as u64);
+        w.uvar(z.len() as u64);
+    }
+    for z in &frames {
+        w.fixed(z);
+    }
+    Ok(w.buf)
+}
+
+/// A gene's start type, the key of its tscore prediction: its start codon, or `Edge`.
+fn start_key(seq: &[u8], g: &Gene) -> [u8; 4] {
+    if five_edge(g) {
+        *b"Edge"
+    } else if g.minus {
+        let c = minus_codon(seq, g.end as usize - 3);
+        [c[0], c[1], c[2], 0]
+    } else {
+        let i = g.start as usize - 1;
+        [seq[i], seq[i + 1], seq[i + 2], 0]
+    }
+}
+
+/// One genome in a blob's directory.
+#[derive(Clone, Copy, Debug)]
+pub struct BlobEntry {
+    pub index: u32,
+    pub contigs: u32,
+    pub genes: u32,
+    pub hash: u64,
+}
+
+struct GenomeHead {
+    version_line: String,
+    source: String,
+    models: Vec<String>,
+    table: u32,
+    full_headers: bool,
+}
+
+/// A decoded gene blob.
+pub struct Blob {
+    pub scores: bool,
+    pub entries: Vec<BlobEntry>,
+    heads: Vec<GenomeHead>,
+    rbs: Vec<String>,
+    cols: Vec<Vec<u64>>,
+    /// Where each genome starts in the per-contig, per-gene and start-index columns.
+    starts: Vec<(usize, usize, usize)>,
+}
+
+impl Blob {
+    pub fn parse(bytes: &[u8]) -> Result<Blob> {
+        let mut r = Reader::new(bytes);
+        if r.fixed(4).ok() != Some(&GENE_MAGIC[..]) {
+            bail!("not a gene blob");
+        }
+        let v = r.u8()?;
+        if v != GENE_VERSION {
+            bail!("unsupported gene blob version {v}");
+        }
+        let scores = r.u8()? & FLAG_SCORES != 0;
+        let n = r.count(11)?;
+        let mut entries = Vec::with_capacity(n);
+        for _ in 0..n {
+            entries.push(BlobEntry { index: r.u32()?, contigs: r.u32()?, genes: r.u32()?, hash: r.u64le()? });
+        }
+        let n_cols = r.count(3)?;
+        let want = if scores { COLUMNS.len() } else { N_BASE_COLUMNS };
+        if n_cols != want {
+            bail!("corrupt gene blob: {n_cols} columns");
+        }
+        let mut dir = Vec::with_capacity(n_cols);
+        for want in &COLUMNS[..n_cols] {
+            let name = r.str()?;
+            if name != *want {
+                bail!("corrupt gene blob: column {name}");
+            }
+            dir.push((r.uvar()?, r.uvar()?));
+        }
+        let mut raws = Vec::with_capacity(n_cols);
+        for &(raw_len, len) in &dir {
+            if raw_len > MAX_COLUMN_BYTES || len > r.remaining() as u64 {
+                bail!("corrupt gene blob: column length");
+            }
+            let mut out = Vec::with_capacity(raw_len as usize);
+            zstd::stream::read::Decoder::new(r.fixed(len as usize)?)?.take(raw_len + 1).read_to_end(&mut out)?;
+            if out.len() as u64 != raw_len {
+                bail!("corrupt gene blob: column length");
+            }
+            raws.push(out);
+        }
+        if !r.is_empty() {
+            bail!("trailing bytes in gene blob");
+        }
+        let mut heads = Vec::with_capacity(n);
+        let mut t = Reader::new(&raws[C_TEXT]);
+        for _ in 0..n {
+            let version_line = t.str()?;
+            let source = t.str()?;
+            let nm = t.count(1)?;
+            let models = (0..nm).map(|_| t.str()).collect::<Result<_>>()?;
+            heads.push(GenomeHead { version_line, source, models, table: t.u32()?, full_headers: t.u8()? != 0 });
+        }
+        let mut d = Reader::new(&raws[C_RBS_DICT]);
+        let mut rbs = Vec::new();
+        while !d.is_empty() {
+            rbs.push(d.str()?);
+        }
+        let mut cols = vec![Vec::new(); COLUMNS.len()];
+        for c in C_CONTIG_MODEL..n_cols {
+            cols[c] = unplanes(&raws[c])?;
+        }
+        // where each genome starts
+        let mut starts = Vec::with_capacity(n);
+        let (mut ci, mut gi, mut ki) = (0usize, 0usize, 0usize);
+        for e in &entries {
+            starts.push((ci, gi, ki));
+            let (nc, ng) = (e.contigs as usize, e.genes as usize);
+            let sp = cols[C_SP].get(gi..gi + ng).context("corrupt gene blob: gene counts")?;
+            ki += sp.iter().filter(|&&x| x & 1 != 0 && (x >> 1) as u8 & RIGHT == 0).count();
+            ci += nc;
+            gi += ng;
+        }
+        let per_gene = if scores { COLUMNS.len() } else { N_BASE_COLUMNS };
+        let ok = cols[C_CONTIG_MODEL].len() == ci
+            && cols[C_CONTIG_GENES].len() == ci
+            && (C_GAP..per_gene).filter(|&c| c != C_START_K).all(|c| cols[c].len() == gi)
+            && cols[C_START_K].len() == ki;
+        if !ok {
+            bail!("corrupt gene blob: column lengths do not match its directory");
+        }
+        Ok(Blob { scores, entries, heads, rbs, cols, starts })
+    }
+
+    /// The position of the genome with this index in its pack, if the blob holds it.
+    pub fn slot_of(&self, index: u32) -> Option<usize> {
+        self.entries.iter().position(|e| e.index == index)
+    }
+
+    /// The genes of the genome in `slot`, with `contigs` its sequence.
+    pub fn genome(&self, slot: usize, contigs: &[Contig]) -> Result<GenomeGenes> {
+        let e = self.entries.get(slot).context("gene blob slot out of range")?;
+        let h = &self.heads[slot];
+        if contigs.len() != e.contigs as usize {
+            bail!("the genes are of a genome with {} contigs; this one has {}", e.contigs, contigs.len());
+        }
+        let (ci, gi, ki) = self.starts[slot];
+        let nc = e.contigs as usize;
+        let c = &self.cols;
+        let mut g = GenomeGenes {
+            version_line: h.version_line.clone(),
+            full_headers: h.full_headers,
+            source: h.source.clone(),
+            models: h.models.clone(),
+            contig_model: c[C_CONTIG_MODEL][ci..ci + nc].iter().map(|&m| m as u32).collect(),
+            table: h.table,
+            contig_genes: c[C_CONTIG_GENES][ci..ci + nc].iter().map(|&m| m as u32).collect(),
+            rbs: self.rbs.clone(),
+            genes: Vec::with_capacity(e.genes as usize),
+            scores: self.scores.then(|| Vec::with_capacity(e.genes as usize)),
+        };
+        if g.contig_model.iter().any(|&m| m as usize >= g.models.len()) || g.contig_genes.iter().map(|&n| n as u64).sum::<u64>() != e.genes as u64 {
+            bail!("corrupt gene blob: contig columns");
+        }
+        let tables = g.contig_tables()?;
+        let (mut gi, mut ki) = (gi, ki);
+        let mut rtab: HashMap<u32, i64> = HashMap::new();
+        let mut ttab: HashMap<[u8; 4], i64> = HashMap::new();
+        for (cn, contig) in contigs.iter().enumerate() {
+            let code = genetic_code(tables[cn]).with_context(|| format!("translation table {} is not one gCompress knows", tables[cn]))?;
+            let len = contig.seq.len() as i64;
+            let mut prev_end = 0i64;
+            for _ in 0..g.contig_genes[cn] {
+                let start = prev_end + unzigzag(c[C_GAP][gi]);
+                let sp = c[C_SP][gi];
+                let (minus, partial) = (sp & 1 != 0, (sp >> 1) as u8);
+                if start < 1 || start > len || partial > 3 {
+                    bail!("corrupt gene blob: gene outside its contig");
+                }
+                let k = if minus && partial & RIGHT == 0 {
+                    ki += 1;
+                    Some(c[C_START_K][ki - 1])
+                } else {
+                    None
+                };
+                let end = right_end(&contig.seq, start as u64, minus, partial, k, code)?;
+                if end < start as u64 {
+                    bail!("corrupt gene blob: gene shorter than a codon");
+                }
+                let rbs = u32::try_from(c[C_RBS][gi]).ok().filter(|&r| (r as usize) < g.rbs.len()).context("corrupt gene blob: RBS index")?;
+                let gene = Gene { start: start as u64, end, minus, partial, rbs };
+                if let Some(sv) = g.scores.as_mut() {
+                    let s = |k: usize| unzigzag(c[C_SCORES + k][gi]);
+                    let mut v = [0i64; N_SCORES];
+                    v[CONF] = 10000 - s(0);
+                    v[CSCORE] = s(1);
+                    v[USCORE] = s(2);
+                    v[RSCORE] = rtab.get(&rbs).copied().unwrap_or(0) + s(3);
+                    rtab.insert(rbs, v[RSCORE]);
+                    let key = start_key(&contig.seq, &gene);
+                    v[TSCORE] = ttab.get(&key).copied().unwrap_or(0) + s(4);
+                    ttab.insert(key, v[TSCORE]);
+                    v[SSCORE] = v[RSCORE] + v[USCORE] + v[TSCORE] + s(5);
+                    v[SCORE] = v[CSCORE] + v[SSCORE] + s(6);
+                    sv.push(Scores { v, col6: predict_col6(v[SCORE]) + s(7), negzero: c[C_NEGZERO][gi] as u8 });
+                }
+                g.genes.push(gene);
+                prev_end = end as i64;
+                gi += 1;
+            }
+        }
+        Ok(g)
+    }
+}
+
+/// A gene set as the catalogue's gene set directory records it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GeneSet {
+    pub name: String,
+    pub profile: u8,
+    pub scores: bool,
+    /// Where the genes came from: the genes table(s) read.
+    pub source: String,
+    /// When it was created (ISO 8601, UTC).
+    pub added: String,
+    pub blobs: Vec<BlobRef>,
+}
+
+/// A gene blob, and the genomes whose genes are read from it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BlobRef {
+    pub pack: u32,
+    pub offset: u64,
+    pub len: u64,
+    pub xxh3: u64,
+    /// Genomes in the blob.
+    pub slots: u32,
+    /// The genomes whose genes this blob gives, by index in the pack, in index order.
+    pub live: Vec<Live>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Live {
+    pub index: u32,
+    pub slot: u32,
+    pub genes: u32,
+}
+
+impl GeneSet {
+    pub fn n_genomes(&self) -> u64 {
+        self.blobs.iter().map(|b| b.live.len() as u64).sum()
+    }
+
+    pub fn n_genes(&self) -> u64 {
+        self.blobs.iter().flat_map(|b| &b.live).map(|l| l.genes as u64).sum()
+    }
+
+    pub fn stored_bytes(&self) -> u64 {
+        self.blobs.iter().map(|b| b.len).sum()
+    }
+
+    /// Where the genes of each genome are: (pack, index) to (blob, slot, genes).
+    pub fn locate(&self) -> HashMap<(u32, u32), (usize, u32, u32)> {
+        let mut m = HashMap::with_capacity(self.n_genomes() as usize);
+        for (bi, b) in self.blobs.iter().enumerate() {
+            for l in &b.live {
+                m.insert((b.pack, l.index), (bi, l.slot, l.genes));
+            }
+        }
+        m
+    }
+}
+
+/// A gene set name: lowercase letters, digits and `_`, starting with a letter.
+pub fn check_set_name(name: &str) -> Result<()> {
+    let ok = name.len() <= 64 && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if !ok {
+        bail!("invalid gene set name {name:?}: use lowercase letters, digits and '_', starting with a letter");
+    }
+    Ok(())
+}
+
+/// The gene set directory of the catalogue.
+pub fn write_sets(sets: &[GeneSet], w: &mut Writer) {
+    for s in sets {
+        w.str(&s.name);
+        w.u8(s.profile);
+        w.u8(s.scores as u8);
+        w.str(&s.source);
+        w.str(&s.added);
+        w.uvar(s.blobs.len() as u64);
+        for b in &s.blobs {
+            w.uvar(b.pack as u64);
+            w.uvar(b.offset);
+            w.uvar(b.len);
+            w.u64le(b.xxh3);
+            w.uvar(b.slots as u64);
+            w.uvar(b.live.len() as u64);
+        }
+    }
+    // the genomes, by column: index and slot as steps from the previous genome of the blob
+    let live = || sets.iter().flat_map(|s| &s.blobs).map(|b| &b.live);
+    for l in live() {
+        let mut prev = 0u32;
+        for x in l {
+            w.uvar((x.index - prev) as u64);
+            prev = x.index;
+        }
+    }
+    for l in live() {
+        let mut prev = 0i64;
+        for x in l {
+            w.uvar(zigzag(x.slot as i64 - prev));
+            prev = x.slot as i64;
+        }
+    }
+    for l in live() {
+        for x in l {
+            w.uvar(x.genes as u64);
+        }
+    }
+}
+
+pub fn read_sets(r: &mut Reader, n: u64) -> Result<Vec<GeneSet>> {
+    let mut sets = Vec::new();
+    for _ in 0..n {
+        let mut s = GeneSet { name: r.str()?, profile: r.u8()?, scores: r.u8()? != 0, source: r.str()?, added: r.str()?, blobs: Vec::new() };
+        check_set_name(&s.name)?;
+        if s.profile != PROFILE_PRODIGAL {
+            bail!("gene set {}: unknown profile {}", s.name, s.profile);
+        }
+        let nb = r.count(13)?;
+        for _ in 0..nb {
+            let b = BlobRef { pack: r.u32()?, offset: r.uvar()?, len: r.uvar()?, xxh3: r.u64le()?, slots: r.u32()?, live: Vec::new() };
+            let n_live = r.count(3)?;
+            if n_live > b.slots as usize {
+                bail!("gene set {}: a blob lists more genomes than it holds", s.name);
+            }
+            s.blobs.push(BlobRef { live: vec![Live::default(); n_live], ..b });
+        }
+        sets.push(s);
+    }
+    for s in sets.iter_mut() {
+        for b in s.blobs.iter_mut() {
+            let mut prev = 0u32;
+            for x in b.live.iter_mut() {
+                x.index = prev.checked_add(r.u32()?).context("gene set directory: index overflow")?;
+                prev = x.index;
+            }
+        }
+    }
+    for s in sets.iter_mut() {
+        for b in s.blobs.iter_mut() {
+            let mut prev = 0i64;
+            for x in b.live.iter_mut() {
+                let slot = prev + unzigzag(r.uvar()?);
+                x.slot = u32::try_from(slot).ok().filter(|&v| v < b.slots).context("gene set directory: slot out of range")?;
+                prev = slot;
+            }
+        }
+    }
+    for s in sets.iter_mut() {
+        for b in s.blobs.iter_mut() {
+            for x in b.live.iter_mut() {
+                x.genes = r.u32()?;
+            }
+        }
+    }
+    Ok(sets)
+}
+
+/// Read a text file, decompressing gzip or zstd.
+pub fn read_text_file(path: &str) -> Result<Vec<u8>> {
+    let raw = std::fs::read(path).with_context(|| format!("reading {path}"))?;
+    if raw.starts_with(&[0x1f, 0x8b]) {
+        let mut out = Vec::with_capacity(raw.len() * 6);
+        flate2::read::MultiGzDecoder::new(&raw[..]).read_to_end(&mut out).with_context(|| format!("gunzip {path}"))?;
+        Ok(out)
+    } else if raw.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        zstd::stream::decode_all(&raw[..]).with_context(|| format!("unzstd {path}"))
+    } else {
+        Ok(raw)
+    }
+}
+
+/// One row of a genes table.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GeneRow {
+    pub accession: String,
+    pub gff: String,
+    pub table: Option<u32>,
+    pub fna: Option<String>,
+    pub faa: Option<String>,
+}
+
+/// Read a genes table: tab-separated accession, GFF path, and optionally the translation table
+/// and the gene and protein FASTA paths (for the check at build). Empty fields are left out;
+/// lines starting with `#`, and a first line starting with `accession`, are skipped.
+pub fn read_genes_table(path: &std::path::Path) -> Result<Vec<GeneRow>> {
+    let text = read_text_file(&path.to_string_lossy())?;
+    let text = String::from_utf8(text).with_context(|| format!("{} is not UTF-8 text", path.display()))?;
+    let mut rows = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.is_empty() || line.starts_with('#') || (i == 0 && line.starts_with("accession")) {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if f.len() < 2 || f[0].is_empty() || f[1].is_empty() {
+            bail!("{} line {}: expected accession and GFF path", path.display(), i + 1);
+        }
+        let opt = |k: usize| f.get(k).filter(|s| !s.is_empty()).map(|s| s.to_string());
+        let table = match opt(2) {
+            Some(t) => Some(t.parse::<u32>().ok().filter(|&t| genetic_code(t).is_some()).with_context(|| format!("{} line {}: {t} is not a translation table gCompress knows", path.display(), i + 1))?),
+            None => None,
+        };
+        rows.push(GeneRow { accession: crate::catalog::normalize_accession(f[0]).to_string(), gff: f[1].to_string(), table, fna: opt(3), faa: opt(4) });
+    }
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contig(name: &str, seq: &str) -> Contig {
+        Contig { header: name.as_bytes().to_vec(), seq: seq.as_bytes().to_vec() }
+    }
+
+    #[test]
+    fn codes() {
+        for (t, c) in CODES {
+            assert!(c.iter().filter(|&&a| a == b'*').count() <= 4, "table {t}");
+        }
+        assert_eq!(genetic_code(1), genetic_code(11));
+        assert_eq!(amino(genetic_code(11).unwrap(), b"TGA"), b'*');
+        assert_eq!(amino(genetic_code(4).unwrap(), b"TGA"), b'W');
+        assert_eq!(amino(genetic_code(25).unwrap(), b"TGA"), b'G');
+        assert_eq!(amino(genetic_code(11).unwrap(), b"ATG"), b'M');
+        assert_eq!(amino(genetic_code(11).unwrap(), b"ANG"), b'X');
+    }
+
+    #[test]
+    fn fixed_numbers() {
+        assert_eq!(parse_fixed("-12.04", 2), Some((-1204, false)));
+        assert_eq!(parse_fixed("-0.00", 2), Some((0, true)));
+        assert_eq!(parse_fixed("100.00", 2), Some((10000, false)));
+        assert_eq!(parse_fixed("1.0", 2), None);
+        assert_eq!(parse_fixed("01.00", 2), None);
+        let mut out = Vec::new();
+        push_fixed(&mut out, -1204, false, 2);
+        push_fixed(&mut out, 0, true, 1);
+        push_fixed(&mut out, 5, false, 2);
+        assert_eq!(out, b"-12.04-0.00.05");
+    }
+
+    #[test]
+    fn view() {
+        let c = contigs_of(b">a desc\nACgtRN\r\nac-gt\n>b\n\n");
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].name(), b"a");
+        assert_eq!(c[0].seq, b"ACGTNNACGT");
+        assert_eq!(c[1].seq, b"");
+    }
+
+    /// A small genome with genes on both strands, partial at both ends, rebuilt exactly.
+    #[test]
+    fn round_trip() {
+        //            1        10        20        30        40        50        60
+        let s1 = "ATGAAACCCGGGTAAATTGCCCTTTAAAGGGTAGCAATGTTTCATTTACACTGTCAAAGGG";
+        // + gene 1..15 (ATG...TAA); + gene 17..34 (TTG ... TAG); - gene: codons on the minus
+        // strand of 38..60: rc of 38..60
+        let contigs = vec![contig("c1 first contig", s1), contig("c2", "CCCATGAAATAGGG")];
+        let model = "# Model Data: version=Prodigal.v2.6.3;run_type=Single;model=\"Ab initio\";gc_cont=40.00;transl_table=11;uses_sd=1";
+        let mut gff = String::from("##gff-version  3\n");
+        gff += &format!("# Sequence Data: seqnum=1;seqlen={};seqhdr=\"c1\"\n{model}\n", s1.len());
+        let gene = |c: &Contig, cn: usize, k: usize, s: u64, e: u64, strand: char, p: &str, st: &str| {
+            let gc = gene_gc(&c.seq, s, e);
+            format!("{}\tProdigal_v2.6.3\tCDS\t{s}\t{e}\t1.5\t{strand}\t0\tID={cn}_{k};partial={p};start_type={st};rbs_motif=None;rbs_spacer=None;gc_cont={gc};conf=59.17;score=1.62;cscore=-3.10;sscore=4.72;rscore=-0.00;uscore=0.79;tscore=3.25;\n", String::from_utf8_lossy(c.name()))
+        };
+        gff += &gene(&contigs[0], 1, 1, 1, 15, '+', "00", "ATG");
+        gff += &gene(&contigs[0], 1, 2, 17, 34, '+', "00", "TTG");
+        // minus-strand gene running off the right end: its left end is a stop (TTA = rc TAA)
+        let s = 46u64;
+        let c0 = &contigs[0];
+        assert_eq!(&minus_codon(&c0.seq, s as usize - 1), b"TAA");
+        gff += &gene(c0, 1, 3, s, edge_end(c0.seq.len() as u64, s), '-', "01", "Edge");
+        gff += &format!("# Sequence Data: seqnum=2;seqlen=14;seqhdr=\"c2\"\n{model}\n");
+        gff += &gene(&contigs[1], 2, 1, 4, 12, '+', "00", "ATG");
+        for keep in [false, true] {
+            let (g, hash) = parse_prodigal(&GeneInput { gff: gff.as_bytes(), ..Default::default() }, &contigs, keep).unwrap();
+            assert_eq!(g.genes.len(), 4);
+            let files = render(&g, &contigs, Want::ALL).unwrap();
+            if keep {
+                assert_eq!(String::from_utf8(files.gff.clone()).unwrap(), gff);
+            }
+            assert!(files.faa.starts_with(b">c1_1 # 1 # 15 # 1 # ID=1_1;"));
+            let blob = encode_blob(&[BlobGenome::new(7, &g, hash, &contigs).unwrap()], keep).unwrap();
+            let b = Blob::parse(&blob).unwrap();
+            assert_eq!(b.slot_of(7), Some(0));
+            let back = b.genome(0, &contigs).unwrap();
+            assert_eq!(back.genes, g.genes);
+            assert_eq!(back.scores, g.scores);
+            assert_eq!(render(&back, &contigs, Want::ALL).unwrap().hash(), hash);
+        }
+        // a gene moved by one base no longer fits
+        let moved = gff.replace("\t17\t34\t", "\t18\t35\t");
+        assert!(parse_prodigal(&GeneInput { gff: moved.as_bytes(), ..Default::default() }, &contigs, false).is_err());
+        // no translation table
+        let none = gff.replace(";transl_table=11", "");
+        let e = parse_prodigal(&GeneInput { gff: none.as_bytes(), ..Default::default() }, &contigs, false).unwrap_err();
+        assert!(format!("{e:#}").contains("no translation table"), "{e:#}");
+        // ... unless the genes table gives one
+        assert!(parse_prodigal(&GeneInput { gff: none.as_bytes(), table: Some(11), ..Default::default() }, &contigs, false).is_ok());
+        // tables that disagree
+        assert!(parse_prodigal(&GeneInput { gff: gff.as_bytes(), table: Some(4), ..Default::default() }, &contigs, false).is_err());
+        // a contig of another length
+        let short = vec![contig("c1", &s1[..59]), contigs[1].clone()];
+        assert!(parse_prodigal(&GeneInput { gff: gff.as_bytes(), ..Default::default() }, &short, false).is_err());
+    }
+
+    #[test]
+    fn set_directory() {
+        let sets = vec![GeneSet {
+            name: "prodigal".into(),
+            profile: PROFILE_PRODIGAL,
+            scores: false,
+            source: "genes.tsv".into(),
+            added: "2026-12-21T00:00:00Z".into(),
+            blobs: vec![BlobRef { pack: 3, offset: 100, len: 50, xxh3: 9, slots: 4, live: vec![Live { index: 0, slot: 0, genes: 10 }, Live { index: 5, slot: 3, genes: 2 }] }],
+        }];
+        let mut w = Writer::new();
+        write_sets(&sets, &mut w);
+        let mut r = Reader::new(&w.buf);
+        assert_eq!(read_sets(&mut r, 1).unwrap(), sets);
+        assert!(r.is_empty());
+    }
+}
