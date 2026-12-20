@@ -1,0 +1,6 @@
+# Campylobacterales, every genome to its own file, 16 threads: tool round wall_s user_s sys_s maxrss_kB
+gc 1 12.43 117.63 26.98 7255376
+gp 1 4.28 36.94 18.49 2818900
+gc 2 9.24 101.61 22.05 8310368
+gp 2 4.18 35.80 17.95 2859904
+# genopack --output-dir check (compare.py): sparse 738/738 and campy 14392/14392 same after unwrapping lines; none byte-identical

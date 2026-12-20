@@ -13,6 +13,7 @@ Compiled 2026-12-18 for gCompress. Numbers are as reported by the cited sources 
 | MiniPhy | `fbc293c` (2026-06-19) | Snakemake 7.32 driver env in `third_party/envs/miniphy`; per-rule envs in `miniphy/.conda` (create with `make conda CONDA_FRONTEND=conda`; the mamba-2 frontend fails silently with Snakemake 7) | Phylogenetic batching (species → batches ≤ N genomes, "dustbin" for small species), tree-ordered `tar` + `xz -9` (or MBGC back-end) | Per batch only |
 
 | PhyloPack | 0.1.0 (`af7959f`, 2026-10-05); [github](https://github.com/tam-km-truong/PhyloPack) | conda env `third_party/envs/phylopack` (python 3.11 + attotree) + `pip install`; `bin/phylopack` is a wrapper that puts attotree on PATH | **Ordering only, no compression.** Builds a skeleton tree (attotree/NJ) on a subset of genomes, places the rest onto it, outputs a global order that can be cut into batches. README reports ATB 2024-08 (~2.4 M genomes; "major species", ~93%) → < 15 GB with MBGC (~7 KB/genome), ~33 GB with AGC | n/a |
+| genopack | `e55ebc7` (2026-12-03); [github](https://github.com/genomewalker/genopack) | CMake with gcc-toolset-14, against a static zstd 1.5.7 built in `genopack/_deps_zstd` (the system zstd 1.4.4 is too old) | One block per genome: 2-bit packing + zstd, and in genus shards a delta of exact matches against 5 reference genomes. Also sketches, taxonomy and quality scoring. Measured below | Per genome, per range |
 
 Binaries are linked in `third_party/bin/`.
 
@@ -37,6 +38,54 @@ There is no journal paper or preprint yet. The work appears as posters and an ab
 | **GTDB R226 (715k, incl. MAGs)** | PhyloPack (compressor not stated; presumably MBGC) | **193 GB** |
 
 Two points matter most for gCompress. First, GTDB R226 → 193 GB is the closest published baseline to our target. Second, the ATB "remainder" (mixed or rare species) costs ~25× more per genome than major species. That matches our finding that GTDB's diverse fraction dominates archive size. The authors also report that PhyloPack + AGC is now used in the ATB CLI.
+
+## genopack measured against gCompress (2026-12-21)
+
+genopack (C++20, MIT) is the storage layer of a larger toolkit: OPH sketches, tetranucleotide profiles, a contig
+index, a taxonomy tree with NCBI taxdump export, CheckM-like quality scoring, and dereplication views for the
+author's `geodesic`. Its changelog describes GTDB R232 builds of 5–9.5 million genomes. Compression is one part
+of it, and the codec is simple (`src/shard.cpp`, `src/mem_delta.cpp`):
+
+- **Shards** hold one genus each, up to 512 MB of FASTA. Every genome is a block of its own.
+- **Default codec:** the first 5 genomes of a shard are packed to 2 bits per base and compressed with zstd -6.
+  Every other genome is coded as exact matches against those 5 (seeds of 31 bases every 16), with the bases left
+  over stored as text and compressed with zstd -3. The delta is kept only if it is at most 70% of the size of
+  the genome compressed on its own; otherwise the genome is stored as 2-bit + zstd.
+- **One genome** decodes from its own block plus at most the 5 reference genomes of its shard; ranges decode only
+  the 64 kb pieces they cover.
+- **Output** keeps headers and sequence but not line breaks: lines are rewritten at a fixed width.
+
+**Method.** Both tools at 16 threads with their defaults, on the sparse set and Campylobacterales of DESIGN §20,
+with the gCompress of `main` (5c6b473). genopack was built twice: as it comes, and with the sketches and quality
+indexes off (`--no-sketch --no-gstx --no-pcore`) to isolate sequence storage. Queries used the same 30 genomes and
+10 genera as DESIGN §20.2, with the two tools run alternately. The host was loaded throughout by other work (load
+about 220 on 96 cores), which inflates wall times more than CPU times. Script and raw numbers:
+`bench/review/genopack_vs_gcompress_*`.
+
+| | Sparse: gCompress | Sparse: genopack | Campylobacterales: gCompress | Campylobacterales: genopack |
+|---|---|---|---|---|
+| Genomes, sequence | 738, 2.45 Gbp | | 14,392, 25.4 Gbp | |
+| Archive | **305.6 MB** (1.00 bits per base) | sequence only 609.4 MB (1.99 bits per base), **2.0x**; default 918.7 MB, 3.0x | **725.6 MB** (0.23 bits per base) | sequence only 4,816 MB (1.51 bits per base), **6.6x**; default 5,953 MB, 8.2x |
+| Build: CPU time, wall time, peak memory | 664 s, 126 s, 6.9 GB | sequence only 146 s, 27 s, 3.7 GB; default 259 s, 52 s, 2.1 GB | 2,460 s, 293 s, 28.8 GB | sequence only 1,376 s, 89 s, 5.6 GB; default 2,462 s, 279 s, 2.7 GB |
+| One genome, mean (slowest) | 1.80 s (3.45 s) | **0.08 s** (0.14 s) | 0.61 s (1.52 s) | **0.07 s** (0.09 s) |
+| One genus, mean (slowest) | 1.90 s (4.58 s) | **0.12 s** (0.14 s) | 0.89 s (1.94 s) | **0.04 s** (0.05 s) |
+| Every genome as one stream: wall, CPU, peak memory | **4.7 s**, 45 s, 2.2 GB | 7.8 s, 8 s, 5.8 GB | **9.9 s**, 112 s, 7.3 GB | 56.6 s, 56 s, 34 GB |
+| Every genome to its own file: wall, CPU | | | 9.2–12.4 s, 124–145 s | **4.2–4.3 s**, 54–55 s |
+
+Every genome genopack returned had the same headers and sequence as its source, case included (738 of 738 and
+14,392 of 14,392); none was byte-identical, because of the rewritten lines. gCompress returns the original bytes
+and checks them against stored MD5s.
+
+**What this shows.** On diverse genomes genopack stays at the 2 bits per base of its packing, twice gCompress's
+size. Where genomes are related it captures much less of the redundancy: only exact matches against 5 genomes
+per genus, against gCompress's matches to every earlier genome in a pack plus its literal model. Scaled by
+pack class, R232 would take very roughly 500 GB in genopack against 133 GB in gCompress (an extrapolation, not
+measured). In return, single-genome and genus queries are 10–25x faster, since a genome never waits on the ones
+before it, and full decoding takes about half the CPU time. gCompress's single-genome cost is the price of its
+size: a genome deep in a pooled pack decodes everything ahead of it (REVIEW §4).
+
+Ideas from genopack that would cost gCompress's codec nothing: a contig-accession → genome lookup, archives in
+several parts built on several nodes and read as one, deleting genomes by tombstone, and NCBI taxdump export.
 
 ## Other tools — maximum compression
 

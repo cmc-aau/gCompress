@@ -1,0 +1,38 @@
+== sparse.sto.gpk: 609426128 bytes
+Archive: sparse.sto.gpk
+  Generation:       1
+  Shards:           61
+  Genomes (total):  738
+  Genomes (live):   738
+  Total raw bp:     2452642043
+  Compressed bytes: 608667227
+  Compression ratio: 4.02953x
+== sparse.def.gpk: 918692032 bytes
+Archive: sparse.def.gpk
+  Generation:       2
+  Shards:           61
+  Genomes (total):  738
+  Genomes (live):   738
+  Total raw bp:     2452642043
+  Compressed bytes: 607713311
+  Compression ratio: 4.03585x
+== campy.sto.gpk: 4816029984 bytes
+Archive: campy.sto.gpk
+  Generation:       1
+  Shards:           124
+  Genomes (total):  14392
+  Genomes (live):   14392
+  Total raw bp:     25407792684
+  Compressed bytes: 4802010556
+  Compression ratio: 5.29107x
+== campy.def.gpk: 5952726400 bytes
+Archive: campy.def.gpk
+  Generation:       2
+  Shards:           115
+  Genomes (total):  14392
+  Genomes (live):   14392
+  Total raw bp:     25407792684
+  Compressed bytes: 4845768312
+  Compression ratio: 5.24329x
+== sparse.gcz: 305615488 bytes
+== campy.gcz: 725628939 bytes
