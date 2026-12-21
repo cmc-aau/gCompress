@@ -1,7 +1,7 @@
-# Genes stored as coordinates (design 2026-12-20, revised and built 2026-12-21; §5.5 revised from eleven callers 2026-12-21)
+# Genes stored as coordinates (design 2026-12-20, revised and built 2026-12-21; §5.5 revised from eleven callers and built for NCBI and PGAP 2026-12-21)
 
-The Prodigal profile is built (step 1 of §8); §11 has what was measured. The generic profile (§5.5) is not. This
-document describes how gCompress can keep the gene calls of a genome (a GFF file) in an
+The Prodigal profile is built (step 1 of §8); §11 has what was measured. The generic profile (§5.5) is built for
+NCBI's and PGAP's files (step 2); §12 has what was measured. This document describes how gCompress can keep the gene calls of a genome (a GFF file) in an
 archive without keeping the genes themselves, and give back the GFF file, the gene sequences and the protein
 sequences on request. The numbers come from a prototype run on 2,300 random GTDB R232 genomes (§9). §10 lists the
 decisions taken on 2026-12-21.
@@ -25,6 +25,10 @@ decisions taken on 2026-12-21.
 - Genes must come from the same genomic FASTA the archive holds, and the translation table must be stated. A
   genome that fails either is refused.
 - Genes are optional, genome by genome. R232's genes will be added to the current archive without rebuilding it.
+- NCBI's and PGAP's files are kept with `--profile ncbi` (§12). The GFF comes back exactly, and the gene and protein
+  FASTA files are rebuilt from it byte for byte: every record of 15 PGAP runs and of NCBI's own files for the same 15
+  assemblies. That costs 13.8 bytes per gene for PGAP and 26.0 for NCBI's RefSeq files, against 33 and 44 for the
+  GFF alone under `xz -9e`, and about 640 for the three files gzipped.
 
 ## 1. What is wanted
 
@@ -350,7 +354,8 @@ the files it rebuilds and refuses the genome on any difference.
 
 The CDS's `transl_table` gives its table, or else the genes table. A CDS with neither is refused.
 
-This profile is not built. It is step 2 of §8.
+Built for NCBI's and PGAP's files on 2026-12-21: §12 has how, and what was measured. Other callers' GFF files
+are stored by the same code, but their FASTA headers are not built yet.
 
 ## 6. Commands
 
@@ -358,6 +363,7 @@ This profile is not built. It is step 2 of §8.
 gcompress build  -g genomes.tsv --genes prodigal=genes.tsv [--gene-scores] -o r232.gcz
 gcompress append r232.gcz -g new.tsv --genes prodigal=new_genes.tsv
 gcompress genes add  r232.gcz prodigal genes.tsv [--gene-scores] [--replace] [--refused FILE]
+gcompress genes add  r232.gcz ncbi ncbi_genes.tsv --profile ncbi
 gcompress genes drop r232.gcz prodigal [--list FILE]
 gcompress extract r232.gcz --taxon g__Escherichia --files gff,genes,proteins -O out/
 gcompress extract r232.gcz --genome GCF_000005845.2 --files proteins -c > ecoli.faa
@@ -369,17 +375,21 @@ gcompress extract r232.gcz --genome GCF_000005845.2 --files proteins -c > ecoli.
   - gzip and zstd inputs are read directly.
   - For GTDB, the table is made from `genome_dirs.tsv` (`<dir>/prodigal/<acc>_protein.gff.gz`), as
     `bench/genes/make_genes_table.py` does for the gene files.
+- **`--profile`** says whose files a new set holds: `prodigal` (the default) or `ncbi` (§12). A set keeps the
+  profile it was created with; adding files of another profile to it is refused.
 - **`--gene-scores`** keeps Prodigal's scores. It applies when a set is created; adding to a set uses the set's
   choice, and giving the flag against a set without scores is an error.
 - **`extract --files`** chooses what is written for each selected genome: `genome` (the default, as today), `gff`,
   `genes` and `proteins`, in any combination.
-  - Gene files take GTDB's names: `<acc>_protein.gff`, `<acc>_protein.fna` and `<acc>_protein.faa`. The genome
-    stays `<acc>.fna`, as before.
+  - Gene files take GTDB's names: `<acc>_protein.gff`, `<acc>_protein.fna` and `<acc>_protein.faa`. A set of the
+    `ncbi` profile takes NCBI's: `<acc>_genomic.gff`, `<acc>_cds_from_genomic.fna` and
+    `<acc>_translated_cds.faa`. The genome stays `<acc>.fna`, as before.
   - `-O`, `--nested`, `--tar`, `-c`, `--gzip` and `--verify` work as they do for genomes; `-c` takes one kind
     of file at a time, and `--tag-headers` applies to the genome only.
   - So do the selections: `--taxon`, `--genome`, `--list`, `--where`, `--sql`.
 - **`--set NAME`** picks the gene set when an archive has more than one.
-- **`info`** lists the gene sets: genomes covered, genes, stored size, and whether scores are kept.
+- **`info`** lists the gene sets: genomes covered, genes, stored size, and whose files they are ("Prodigal's GFF,
+  without its scores", "NCBI's GFF").
 - **`list --columns`** and SQL gain `genes` (the count, or null; `genes_SET` when there are several sets).
 - **`verify`** decodes every blob, checks it against the directory, rebuilds every genome's files and checks
   their checksum; `verify --quick` checks the blob checksums only.
@@ -456,8 +466,9 @@ GFF-only query skip the genome. That is worth it only if GFF-only queries become
      `extract --files`, `info`, `verify`, `subset` and `compact`.
    - R232: add the genes to the current archive, `bench/m5/r232_reps.gcz`, with `genes add` and no rebuild.
      Scores are left out, as by default. Record sizes and times in DESIGN.md.
-2. **Generic profile** (§5.5). Tests: the 15 genomes and eleven callers of `bench/genecallers`, with NCBI PGAP's
-   GFF first.
+2. **Generic profile** (§5.5). Built 2026-12-21 for NCBI's and PGAP's files (§12), tested on the 15 genomes of
+   `bench/genecallers`. Still to build: FASTA header templates for Bakta, Prokka and FragGeneScan, `##FASTA`
+   trailers, and the Prodigal profile's variants for Pyrodigal and Prodigal-gv (§5.5).
 3. **Coder tuning** for the score columns, if they come into use.
 
 Tests:
@@ -479,6 +490,21 @@ strand start index, `-0.00`, tables, a moved gene, no table, tables that disagre
 real files (a GFF of another genome, a GFF without `transl_table`), and `hostile.rs` mutations of gene blobs and
 GFF text. Not built: a test that interrupts `genes add` at each write; the code shares `append`'s truncate-back
 path.
+
+Built for the generic profile:
+
+- unit tests:
+  - a hand-made genome with a Sec `transl_except`, a pseudo minus-strand CDS and an edited FASTA, which gives one
+    correction;
+  - NCBI's header habits;
+  - a CDS across the origin, and two exceptions in one CDS;
+  - each refusal of §12;
+  - a line with more than ten attributes;
+- `hostile.rs` mutations of generic gene blobs and of NCBI GFF text;
+- a command-line test: `genes add --profile ncbi`, NCBI's file names on extract, and the refusals of
+  `--gene-scores`, of a set's other profile, and of a CDS that does not end in a stop codon;
+- the 45 files of the 15 PGAP runs, and the 45 of NCBI's own files, compared byte for byte, also after `subset` and
+  `compact`.
 
 ## 9. Probes behind the numbers
 
@@ -534,3 +560,103 @@ On the 2,300 genomes of §9 (7,416,999 genes), in an archive of 1.10 GB built fr
 - A genes add of 20 genomes, which hits 15 packs, costs 2.02 bytes per gene: small blobs compress less well. Adding
   genes for a whole pack at once is best, as for R232.
 - The R232 run is recorded in DESIGN.md §24.
+
+## 12. The generic profile as built, for NCBI and PGAP (2026-12-21)
+
+`genes add --profile ncbi` (code `gff.rs`, gene blob version 2, profile 2) keeps any GFF3 file and rebuilds NCBI's
+gene and protein FASTA files from it.
+
+**The GFF** is stored line by line, so it comes back exactly.
+
+- A line with 9 tab-separated fields whose first is a contig name is a feature; any other line (comments,
+  directives, `###`) is kept as text.
+- Each feature is split into columns, each compressed with zstd -19:
+  - the contig, as a change from the line before;
+  - the start, as a gap from the line before on the same contig;
+  - a shape: source, type, strand, phase and the attribute keys in order, coded as an index into a dictionary;
+  - the score, as text;
+  - one column per attribute key for the values.
+- The end of a gene, CDS or pseudogene line is predicted from the genome where it can be: on the plus strand, the
+  k-th in-frame stop codon after the start; on the minus strand, the k-th in-frame start codon before the next
+  stop. Only k is stored, else the length. This saves 1.4 bytes per gene for PGAP.
+- A value is replaced by a one-byte marker when it is:
+  - the line's locus tag (or contains it), or the coordinates `seqid:start..end`;
+  - the locus tag after or equal to the one before (`_00005`, `_00010`, …);
+  - equal to an earlier value on the same line (`Name` and `protein_id`), or to the last value of the same key;
+  - an `Ontology_term` that lists the GO IDs of the line's `go_process`, `go_function` and `go_component`, in that
+    order (held for all 35,500 lines checked).
+
+  These markers took PGAP from 17.6 to 13.8 bytes per gene.
+
+**The FASTA files** follow NCBI's rules, checked on every record of the 30 sets of files:
+
+- one record per CDS `ID`, in order of the first line, except that a CDS across the origin comes first on its
+  contig. NCBI orders by the lowest base.
+- The header is `lcl|<seqid>_cds_<protein_id or locus tag>_<n>` followed by:
+  - `[gene=]`, `[locus_tag=]`, `[db_xref=]`, `[protein=product]`;
+  - `[pseudo=true]`, `[partial=]`;
+  - `[exception=]`;
+  - `[transl_except=(pos:…,aa:…)]`, with positions counted from the CDS's 5' end;
+  - `[frame=]` when the phase is not 0;
+  - `[protein_id=]`;
+  - `[location=]`, with `<`, `>`, `join` and `complement`;
+  - `[gbkey=CDS]`.
+
+  Values are percent-decoded. The protein file has `_prot_` for `_cds_`.
+- Three habits differ between PGAP's own output and NCBI's published files. They are one byte per genome, chosen at
+  `genes add` as the choice that fits the FASTA files given (PGAP's when none are given):
+  - `db_xref`: the CDS's own cross-references, that is its `Dbxref` without GenBank and NCBI_GP and without its
+    gene's; failing that, those it shares with its gene;
+  - `partial=5'`, `3'` or `5',3'` on partial pseudo CDS;
+  - an empty key for a pseudo CDS without `protein_id` in GenBank (GCA) files.
+- The gene sequence is the joined parts, reverse-complemented on the minus strand (IUPAC codes too), without the
+  bases the phase skips.
+- The protein:
+  - an ambiguous codon is the amino acid all its readings share, else X;
+  - a last incomplete codon is translated when its two bases fix the amino acid;
+  - the first residue of a CDS complete at its 5' end is M; for a pseudo CDS, only if its codon is a start codon
+    of the table, else `-`;
+  - `transl_except` gives U (Sec), O (Pyl) and others;
+  - one stop at the end is dropped.
+- Pseudo CDS are in both files. Lines are 70 wide, as stored per genome.
+
+Where a record does not follow the rules, its difference is stored as a correction (prefix length, suffix length,
+middle bytes). None were needed on these 30 sets of files.
+
+**Refused**:
+
+- a seqid that is not a contig of the genome;
+- a `##sequence-region` of another length;
+- coordinates outside the contig, apart from an end beyond it on a CDS across the origin;
+- a CDS whose lines lie on different contigs or strands;
+- a CDS without a translation table, or with one the genes table contradicts;
+- a CDS that does not end in a stop codon of its table, unless it is a pseudo CDS, partial at its 3' end
+  (`end_range`, or a 3' end within a codon of the contig's end), or not the last part of its gene;
+- a `##FASTA` section, not supported yet;
+- gene or protein FASTA files with another number of records than the GFF has CDS.
+
+**Measured** on the 15 genomes of `bench/genecallers`:
+
+| Files | Genes | Stored | Bytes per gene | GFF alone, xz -9e | The three files gzipped (PGAP: gzip -9; NCBI: as downloaded) |
+|---|---|---|---|---|---|
+| PGAP 2026-06-18 build 8602, run here | 44,227 | 609.6 kB | **13.78** | 33.2 | 632 |
+| NCBI's own, downloaded 2026-12-21 (RefSeq and GenBank) | 43,904 | 1.14 MB | **26.02** | 43.6 | 650 |
+
+- All 45 files of each set came back byte for byte after `extract --files gff,genes,proteins`, and again after
+  `subset` and `compact`. `verify` passed.
+- Every one of the 87,808 FASTA records in NCBI's own files was rebuilt by rule.
+- Adding a set of 15 genomes takes 6–10 s on 16 threads, most of it spent reading and checking the FASTA files.
+- NCBI's files cost more than PGAP's for their extra attributes. `Dbxref` takes 6.5 bytes per gene: it repeats the
+  protein ID and the gene's `GeneID`, which markers could take out.
+
+**Other callers' GFF files** stored with this profile, to check that any GFF3 comes back:
+
+| Caller | Result |
+|---|---|
+| GeneMarkS-2 (converted), Glimmer3 (converted), Prodigal-gv, Pyrodigal | stored, every GFF back byte for byte: 5.0, 5.3, 16.5 and 17.0 bytes per gene, against 10.7, 9.5, 26.3 and 26.4 for `xz -9e` |
+| MetaGeneAnnotator (converted), FragGeneScan | refused in table-4 and table-25 genomes: their genes end at UGA, which is not a stop there |
+| Balrog | refused in one genome: a gene ends 2 bases past its contig |
+| Bakta, Prokka | refused: `##FASTA` section |
+
+Their FASTA files would come back in NCBI's form, not the caller's; the header templates of §5.5 are not built.
+The Prodigal profile stays the one for Prodigal's own files: it keeps them in 1.57 bytes per gene.

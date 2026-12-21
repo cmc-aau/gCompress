@@ -1219,8 +1219,8 @@ impl Archive {
     }
 
     /// A decoded gene blob.
-    pub fn read_gene_blob(&self, b: &BlobRef) -> Result<genes::Blob> {
-        genes::Blob::parse(&self.read_gene_bytes(b)?).with_context(|| format!("gene blob of pack {}", b.pack))
+    pub fn read_gene_blob(&self, b: &BlobRef) -> Result<genes::AnyBlob> {
+        genes::AnyBlob::parse(&self.read_gene_bytes(b)?).with_context(|| format!("gene blob of pack {}", b.pack))
     }
 
     /// The gene set `name`, or the only one when `name` is `None`.
@@ -1256,10 +1256,11 @@ impl Archive {
         blobs.par_iter().try_for_each(|b| -> Result<()> {
             let bytes = self.read_gene_bytes(b)?;
             if decode {
-                let blob = genes::Blob::parse(&bytes).with_context(|| format!("gene blob of pack {}", b.pack))?;
+                let blob = genes::AnyBlob::parse(&bytes).with_context(|| format!("gene blob of pack {}", b.pack))?;
+                let entries = blob.entries();
                 for l in &b.live {
-                    let e = blob.entries.get(l.slot as usize).context("gene set directory: slot out of range")?;
-                    if e.index != l.index || e.genes != l.genes {
+                    let e = entries.get(l.slot as usize).context("gene set directory: slot out of range")?;
+                    if e.0 != l.index || e.1 != l.genes {
                         bail!("gene blob of pack {} does not match the gene set directory", b.pack);
                     }
                 }
@@ -1780,7 +1781,7 @@ impl Archive {
 }
 
 /// How `genes add` stores genes.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct GeneAddOptions {
     /// The gene set: a new one is created.
     pub set: String,
@@ -1790,6 +1791,15 @@ pub struct GeneAddOptions {
     pub replace: bool,
     /// Where the genes come from, for the catalogue.
     pub source: String,
+    /// The profile of the GFF files ([`genes::PROFILE_PRODIGAL`] or
+    /// [`crate::gff::PROFILE_NCBI`]); a set keeps the profile it was created with.
+    pub profile: u8,
+}
+
+impl Default for GeneAddOptions {
+    fn default() -> Self {
+        GeneAddOptions { set: String::new(), scores: None, replace: false, source: String::new(), profile: genes::PROFILE_PRODIGAL }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1800,6 +1810,11 @@ pub struct GeneAddSummary {
     pub blob_bytes: u64,
     pub replaced: usize,
     pub scores: bool,
+    pub profile: u8,
+    /// FASTA records given with the genes and checked, and those a rule did not rebuild
+    /// exactly, which got a stored correction.
+    pub fasta_records: u64,
+    pub fasta_fixed: u64,
     pub new_set: bool,
     pub old_bytes: u64,
     pub archive_bytes: u64,
@@ -1835,10 +1850,17 @@ impl std::error::Error for GenesRefused {}
 /// A genome's genes checked against its sequence and ready for a blob.
 struct CheckedGenes {
     index: u32,
-    genes: genes::GenomeGenes,
     hash: u64,
-    start_k: Vec<u32>,
-    start_types: Vec<[u8; 4]>,
+    n_genes: u32,
+    /// FASTA records checked, and those that needed a correction (generic profile).
+    records: u64,
+    fixed: u64,
+    kind: Checked,
+}
+
+enum Checked {
+    Prodigal { genes: genes::GenomeGenes, start_k: Vec<u32>, start_types: Vec<[u8; 4]> },
+    Gff { genes: crate::gff::GffGenome, names: Vec<Vec<u8>> },
 }
 
 /// Add the genes of `rows` to the gene set `opts.set` of the archive at `path`, in place, like
@@ -1855,6 +1877,14 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
     let old_len = ar.file_len;
     let cat = &ar.catalog;
     let existing = cat.gene_sets.iter().position(|s| s.name == opts.set);
+    if let Some(i) = existing {
+        if cat.gene_sets[i].profile != opts.profile {
+            bail!("gene set {} holds {} genes; these are {}", opts.set, genes::profile_name(cat.gene_sets[i].profile), genes::profile_name(opts.profile));
+        }
+    }
+    if opts.profile != genes::PROFILE_PRODIGAL && opts.scores == Some(true) {
+        bail!("--gene-scores applies to Prodigal's GFF files; other profiles keep every attribute");
+    }
     let scores = match (existing.map(|i| cat.gene_sets[i].scores), opts.scores) {
         (Some(a), Some(b)) if a != b => bail!("gene set {} was created {} scores; --gene-scores applies only when a set is created", opts.set, if a { "with" } else { "without" }),
         (Some(a), _) => a,
@@ -1894,6 +1924,7 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
     let pending: Mutex<HashMap<u32, (usize, Vec<CheckedGenes>)>> = Mutex::new(remaining.into_iter().map(|(p, n)| (p, (n, Vec::new()))).collect());
     let refused: Mutex<Vec<Refused>> = Mutex::new(Vec::new());
     let any_refused = AtomicBool::new(false);
+    let fasta_counts: Mutex<(u64, u64)> = Mutex::new((0, 0));
     let mut out = file.try_clone()?;
     {
         use std::io::{Seek, SeekFrom};
@@ -1911,10 +1942,19 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
                 let faa = row.faa.as_deref().map(genes::read_text_file).transpose()?;
                 let contigs = genes::contigs_of(data);
                 let input = genes::GeneInput { gff: &gff, fna: fna.as_deref(), faa: faa.as_deref(), table: row.table };
+                if opts.profile == crate::gff::PROFILE_NCBI {
+                    let raw = crate::gff::raw_contigs(data);
+                    let (gg, hash) = crate::gff::parse_ncbi(&input, &raw)?;
+                    let n_genes = gg.n_genes() as u32;
+                    let records = n_genes as u64 * (fna.is_some() as u64 + faa.is_some() as u64);
+                    let fixed = gg.fixed_records();
+                    return Ok(CheckedGenes { index: g.index, hash, n_genes, records, fixed, kind: Checked::Gff { genes: gg, names: raw.into_iter().map(|c| c.name).collect() } });
+                }
                 let (gg, hash) = genes::parse_prodigal(&input, &contigs, scores)?;
                 let b = genes::BlobGenome::new(g.index, &gg, hash, &contigs)?;
                 let (start_k, start_types) = (b.start_k, b.start_types);
-                Ok(CheckedGenes { index: g.index, genes: gg, hash, start_k, start_types })
+                let n_genes = gg.n_genes() as u32;
+                Ok(CheckedGenes { index: g.index, hash, n_genes, records: 0, fixed: 0, kind: Checked::Prodigal { genes: gg, start_k, start_types } })
             })();
             let checked = match checked {
                 Ok(c) => c,
@@ -1941,9 +1981,31 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
             };
             let Some(mut members) = done else { return Ok(()) };
             members.sort_by_key(|c| c.index);
-            let bgs: Vec<genes::BlobGenome> = members.iter_mut().map(|c| genes::BlobGenome { index: c.index, genes: &c.genes, hash: c.hash, start_k: std::mem::take(&mut c.start_k), start_types: std::mem::take(&mut c.start_types) }).collect();
-            let blob = genes::encode_blob(&bgs, scores)?;
-            let live: Vec<Live> = members.iter().enumerate().map(|(slot, c)| Live { index: c.index, slot: slot as u32, genes: c.genes.n_genes() as u32 }).collect();
+            let live: Vec<Live> = members.iter().enumerate().map(|(slot, c)| Live { index: c.index, slot: slot as u32, genes: c.n_genes }).collect();
+            {
+                let mut f = fasta_counts.lock().unwrap_or_else(|e| e.into_inner());
+                f.0 += members.iter().map(|c| c.records).sum::<u64>();
+                f.1 += members.iter().map(|c| c.fixed).sum::<u64>();
+            }
+            let blob = if opts.profile == crate::gff::PROFILE_NCBI {
+                let mut bgs = Vec::with_capacity(members.len());
+                let mut names = Vec::with_capacity(members.len());
+                for c in &members {
+                    if let Checked::Gff { genes, names: n } = &c.kind {
+                        bgs.push(crate::gff::BlobGenome { index: c.index, genes, hash: c.hash });
+                        names.push(n.clone());
+                    }
+                }
+                crate::gff::encode_blob(&bgs, &names, opts.profile)?
+            } else {
+                let mut bgs = Vec::with_capacity(members.len());
+                for c in members.iter_mut() {
+                    if let Checked::Prodigal { genes, start_k, start_types } = &mut c.kind {
+                        bgs.push(genes::BlobGenome { index: c.index, genes, hash: c.hash, start_k: std::mem::take(start_k), start_types: std::mem::take(start_types) });
+                    }
+                }
+                genes::encode_blob(&bgs, scores)?
+            };
             let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
             let offset = w.1;
             w.0.write_all(&blob).context("writing gene blob")?;
@@ -1961,8 +2023,9 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
         let (mut w, pos, mut blobs) = writer.into_inner().unwrap_or_else(|e| e.into_inner());
         blobs.sort_by_key(|b| (b.pack, b.offset));
         let mut cat = ar.catalog.clone();
-        let mut sum = GeneAddSummary { scores, old_bytes: old_len, replaced: present.len(), ..Default::default() };
+        let mut sum = GeneAddSummary { scores, profile: opts.profile, old_bytes: old_len, replaced: present.len(), ..Default::default() };
         sum.blobs = blobs.len();
+        (sum.fasta_records, sum.fasta_fixed) = *fasta_counts.lock().unwrap_or_else(|e| e.into_inner());
         sum.blob_bytes = blobs.iter().map(|b| b.len).sum();
         sum.genomes = blobs.iter().map(|b| b.live.len()).sum();
         sum.genes = blobs.iter().flat_map(|b| &b.live).map(|l| l.genes as u64).sum();
@@ -1970,7 +2033,7 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
             Some(i) => i,
             None => {
                 sum.new_set = true;
-                cat.gene_sets.push(GeneSet { name: opts.set.clone(), profile: genes::PROFILE_PRODIGAL, scores, source: String::new(), added: crate::timestamp::now_iso(), blobs: Vec::new() });
+                cat.gene_sets.push(GeneSet { name: opts.set.clone(), profile: opts.profile, scores, source: String::new(), added: crate::timestamp::now_iso(), blobs: Vec::new() });
                 cat.gene_sets.len() - 1
             }
         };
@@ -2074,7 +2137,7 @@ pub struct GeneReader<'a> {
     set: usize,
     located: HashMap<(u32, u32), (usize, u32, u32)>,
     #[allow(clippy::type_complexity)]
-    cache: std::sync::Mutex<HashMap<usize, (std::sync::Arc<std::sync::OnceLock<std::result::Result<std::sync::Arc<genes::Blob>, String>>>, usize)>>,
+    cache: std::sync::Mutex<HashMap<usize, (std::sync::Arc<std::sync::OnceLock<std::result::Result<std::sync::Arc<genes::AnyBlob>, String>>>, usize)>>,
 }
 
 impl<'a> GeneReader<'a> {
@@ -2092,6 +2155,11 @@ impl<'a> GeneReader<'a> {
         GeneReader { ar, set, located, cache: std::sync::Mutex::new(cache) }
     }
 
+    /// The profile of the set.
+    pub fn profile(&self) -> u8 {
+        self.ar.catalog.gene_sets[self.set].profile
+    }
+
     /// The genome has genes in the set.
     pub fn has(&self, g: &GenomeEntry) -> bool {
         self.located.contains_key(&(g.pack, g.index))
@@ -2105,10 +2173,8 @@ impl<'a> GeneReader<'a> {
         let blob = cell.get_or_init(|| self.ar.read_gene_blob(&self.ar.catalog.gene_sets[self.set].blobs[bi]).map(std::sync::Arc::new).map_err(|e| format!("{e:#}")));
         let result = (|| -> Result<genes::Files> {
             let blob = blob.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
-            let contigs = genes::contigs_of(fasta);
-            let gg = blob.genome(slot as usize, &contigs)?;
-            let files = genes::render(&gg, &contigs, if verify { genes::Want::ALL } else { want })?;
-            if verify && files.hash() != blob.entries[slot as usize].hash {
+            let files = blob.files(slot as usize, fasta, if verify { genes::Want::ALL } else { want })?;
+            if verify && Some(files.hash()) != blob.entries().get(slot as usize).map(|e| e.2) {
                 bail!("the gene files do not match their checksum");
             }
             Ok(files)

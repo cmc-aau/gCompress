@@ -636,3 +636,80 @@ fn gene_mutations() {
     }
     report(&sites);
 }
+
+/// An NCBI-style GFF of the genes of [`genome_with_genes`]: a region per contig, a gene and a CDS
+/// line per gene, with locus tags, products, GO terms and a pseudogene.
+fn ncbi_gff(contigs: &[gcompress::genes::Contig], g: &gcompress::genes::GenomeGenes) -> Vec<u8> {
+    let mut out = String::from("##gff-version 3\n#!processor NCBI annotwriter\n");
+    let mut gi = 0;
+    for (c, contig) in contigs.iter().enumerate() {
+        let name = String::from_utf8_lossy(contig.name()).into_owned();
+        out += &format!("##sequence-region {name} 1 {}\n{name}\tRefSeq\tregion\t1\t{}\t.\t+\t.\tID={name}:1..{};gbkey=Src;mol_type=genomic DNA\n", contig.seq.len(), contig.seq.len(), contig.seq.len());
+        for _ in 0..g.contig_genes[c] {
+            let x = g.genes[gi];
+            gi += 1;
+            let (s, e, st) = (x.start, x.end, if x.minus { '-' } else { '+' });
+            let tag = format!("T_{gi:05}");
+            let pseudo = if gi % 5 == 0 { ";pseudo=true" } else { "" };
+            out += &format!("{name}\t.\tgene\t{s}\t{e}\t.\t{st}\t.\tID=gene-{tag};Name=abc{gi};gbkey=Gene;gene=abc{gi};locus_tag={tag}{pseudo}\n");
+            out += &format!("{name}\tProtein Homology\tCDS\t{s}\t{e}\t.\t{st}\t0\tID=cds-{tag};Parent=gene-{tag};Name=gnl|extdb|{tag};Ontology_term=GO:0001,GO:0002;gbkey=CDS;gene=abc{gi};go_function=x%2C y|0002||IEA;go_process=z|0001||IEA;locus_tag={tag};product=protein {gi}{pseudo};protein_id=gnl|extdb|{tag};transl_table=11\n");
+        }
+    }
+    out.into_bytes()
+}
+
+/// Gene blobs of the generic profile, and NCBI GFF files, damaged at random must be refused,
+/// never panic.
+#[test]
+fn gff_mutations() {
+    use gcompress::genes::{GeneInput, Want};
+    use gcompress::gff::{encode_blob, parse_ncbi, raw_contigs, BlobGenome, GffBlob, PROFILE_NCBI};
+    quiet_panics();
+    let iters: usize = std::env::var("GCOMPRESS_FUZZ_ITERS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
+    let mut r = Rng(0x2545_f491_4f6c_dd1d);
+    let mut sites = BTreeMap::new();
+    for case in 0..20 {
+        let (contigs, g) = genome_with_genes(&mut r);
+        let fasta: Vec<u8> = contigs.iter().flat_map(|c| [b">".as_slice(), &c.header, b"\n", &c.seq, b"\n"].concat()).collect();
+        let raw = raw_contigs(&fasta);
+        let gff = ncbi_gff(&contigs, &g);
+        let (parsed, hash) = parse_ncbi(&GeneInput { gff: &gff, ..Default::default() }, &raw).unwrap_or_else(|e| panic!("case {case}: {e:#}"));
+        let names = vec![raw.iter().map(|c| c.name.clone()).collect::<Vec<_>>()];
+        let blob = encode_blob(&[BlobGenome { index: 3, genes: &parsed, hash }], &names, PROFILE_NCBI).unwrap();
+        let back = GffBlob::parse(&blob).unwrap().genome(0, &raw).unwrap();
+        assert_eq!(back, parsed);
+        let files = back.render(&raw, Want::ALL).unwrap();
+        assert_eq!(files.gff, gff);
+        assert_eq!(files.hash(), hash);
+        for it in 0..iters / 10 {
+            let mut m = blob.clone();
+            for _ in 0..1 + r.below(3) {
+                let i = r.below(m.len());
+                m[i] ^= 1 + r.below(255) as u8;
+            }
+            if r.below(4) == 0 {
+                m.truncate(r.below(m.len()));
+            }
+            run(&mut sites, "generic gene blob", &format!("case={case} it={it}"), || {
+                if let Ok(b) = GffBlob::parse(&m) {
+                    if let Ok(gg) = b.genome(0, &raw) {
+                        let _ = gg.render(&raw, Want::ALL);
+                    }
+                }
+            });
+            let mut t = gff.clone();
+            for _ in 0..1 + r.below(3) {
+                let i = r.below(t.len());
+                t[i] = b"0123456789\t;=-+.#\n %ACGTxyz"[r.below(27)];
+            }
+            run(&mut sites, "NCBI GFF", &format!("case={case} it={it}"), || {
+                if let Ok((p, _)) = parse_ncbi(&GeneInput { gff: &t, ..Default::default() }, &raw) {
+                    let b = encode_blob(&[BlobGenome { index: 0, genes: &p, hash: 0 }], &names, PROFILE_NCBI).unwrap();
+                    let back = GffBlob::parse(&b).unwrap().genome(0, &raw).unwrap();
+                    assert_eq!(back.render(&raw, Want::ALL).unwrap().gff, t);
+                }
+            });
+        }
+    }
+    report(&sites);
+}

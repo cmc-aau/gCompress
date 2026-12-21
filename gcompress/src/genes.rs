@@ -30,7 +30,7 @@ pub const GENE_MAGIC: &[u8; 4] = b"GCZG";
 const GENE_VERSION: u8 = 1;
 const FLAG_SCORES: u8 = 1;
 /// zstd level of the columns.
-const COLUMN_LEVEL: i32 = 19;
+pub(crate) const COLUMN_LEVEL: i32 = 19;
 /// Upper bound on a decompressed column.
 const MAX_COLUMN_BYTES: u64 = 1 << 34;
 /// Profile of a gene set: what its GFF files look like.
@@ -605,7 +605,7 @@ pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) 
 }
 
 /// Fail with the first line where `given` (as gCompress would write it) and `rebuilt` differ.
-fn first_difference(what: &str, given: &[u8], rebuilt: &[u8]) -> Result<()> {
+pub(crate) fn first_difference(what: &str, given: &[u8], rebuilt: &[u8]) -> Result<()> {
     if given == rebuilt {
         return Ok(());
     }
@@ -759,16 +759,16 @@ pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> 
     Ok(f)
 }
 
-fn zigzag(v: i64) -> u64 {
+pub(crate) fn zigzag(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64
 }
 
-fn unzigzag(v: u64) -> i64 {
+pub(crate) fn unzigzag(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 
 /// Values as byte planes: the width in bytes, then byte 0 of every value, byte 1...
-fn planes(vals: &[u64]) -> Vec<u8> {
+pub(crate) fn planes(vals: &[u64]) -> Vec<u8> {
     // one byte wide at least, so that the number of values can be read back
     let width = vals.iter().map(|v| (64 - v.leading_zeros()).div_ceil(8).max(1)).max().unwrap_or(0) as usize;
     let mut out = Vec::with_capacity(1 + width * vals.len());
@@ -779,7 +779,7 @@ fn planes(vals: &[u64]) -> Vec<u8> {
     out
 }
 
-fn unplanes(data: &[u8]) -> Result<Vec<u64>> {
+pub(crate) fn unplanes(data: &[u8]) -> Result<Vec<u64>> {
     let (&width, rest) = data.split_first().context("empty column")?;
     let width = width as usize;
     if width > 8 || (width == 0 && !rest.is_empty()) {
@@ -1165,6 +1165,72 @@ impl Blob {
     }
 }
 
+/// The name of a profile, as `genes add --profile` takes it.
+pub fn profile_name(profile: u8) -> &'static str {
+    match profile {
+        PROFILE_PRODIGAL => "prodigal",
+        crate::gff::PROFILE_NCBI => "ncbi",
+        _ => "unknown",
+    }
+}
+
+/// A profile by name.
+pub fn profile_by_name(name: &str) -> Result<u8> {
+    match name {
+        "prodigal" => Ok(PROFILE_PRODIGAL),
+        "ncbi" => Ok(crate::gff::PROFILE_NCBI),
+        _ => bail!("unknown gene profile {name:?}: use prodigal or ncbi"),
+    }
+}
+
+/// The ends of the three file names of a genome's genes in a profile: GTDB's names for
+/// Prodigal's files, NCBI's for NCBI's.
+pub fn file_suffixes(profile: u8) -> [&'static str; 3] {
+    match profile {
+        crate::gff::PROFILE_NCBI => ["_genomic.gff", "_cds_from_genomic.fna", "_translated_cds.faa"],
+        _ => ["_protein.gff", "_protein.fna", "_protein.faa"],
+    }
+}
+
+/// A gene blob of either profile.
+pub enum AnyBlob {
+    Prodigal(Blob),
+    Gff(crate::gff::GffBlob),
+}
+
+impl AnyBlob {
+    pub fn parse(bytes: &[u8]) -> Result<AnyBlob> {
+        match bytes.get(4) {
+            Some(&GENE_VERSION) => Ok(AnyBlob::Prodigal(Blob::parse(bytes)?)),
+            Some(&crate::gff::BLOB_VERSION) => Ok(AnyBlob::Gff(crate::gff::GffBlob::parse(bytes)?)),
+            Some(v) if bytes.starts_with(GENE_MAGIC) => bail!("unsupported gene blob version {v}"),
+            _ => bail!("not a gene blob"),
+        }
+    }
+
+    /// The genomes of the blob: index in the pack, genes and checksum of each.
+    pub fn entries(&self) -> Vec<(u32, u32, u64)> {
+        match self {
+            AnyBlob::Prodigal(b) => b.entries.iter().map(|e| (e.index, e.genes, e.hash)).collect(),
+            AnyBlob::Gff(b) => b.entries.iter().map(|e| (e.index, e.genes, e.hash)).collect(),
+        }
+    }
+
+    /// The files of the genome in `slot`, whose FASTA is `fasta`.
+    pub fn files(&self, slot: usize, fasta: &[u8], want: Want) -> Result<Files> {
+        match self {
+            AnyBlob::Prodigal(b) => {
+                let contigs = contigs_of(fasta);
+                render(&b.genome(slot, &contigs)?, &contigs, want)
+            }
+            AnyBlob::Gff(b) => {
+                let contigs = crate::gff::raw_contigs(fasta);
+                b.genome(slot, &contigs)?.render(&contigs, want)
+            }
+        }
+    }
+}
+
 /// A gene set as the catalogue's gene set directory records it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GeneSet {
@@ -1278,7 +1344,7 @@ pub fn read_sets(r: &mut Reader, n: u64) -> Result<Vec<GeneSet>> {
     for _ in 0..n {
         let mut s = GeneSet { name: r.str()?, profile: r.u8()?, scores: r.u8()? != 0, source: r.str()?, added: r.str()?, blobs: Vec::new() };
         check_set_name(&s.name)?;
-        if s.profile != PROFILE_PRODIGAL {
+        if s.profile != PROFILE_PRODIGAL && s.profile != crate::gff::PROFILE_NCBI {
             bail!("gene set {}: unknown profile {}", s.name, s.profile);
         }
         let nb = r.count(13)?;

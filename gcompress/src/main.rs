@@ -83,9 +83,10 @@ struct GenesArgs {
 
 #[derive(Subcommand)]
 enum GenesCmd {
-    /// Add genes from Prodigal's GFF files. Each GFF must have been called on the genome as
-    /// stored, and state its translation table (or the genes table gives it); if any genome's
-    /// genes do not fit, every genome is still checked and nothing is written
+    /// Add genes from GFF files: Prodigal's, or NCBI's with --profile ncbi. Each GFF must have
+    /// been called on the genome as stored, and state its translation table (or the genes table
+    /// gives it); if any genome's genes do not fit, every genome is still checked and nothing is
+    /// written
     Add(GenesAddArgs),
     /// Drop a gene set, or the genes of some genomes; the space is unused until `compact`
     Drop(GenesDropArgs),
@@ -103,6 +104,11 @@ struct GenesAddArgs {
     /// Keep Prodigal's scores (decided when the set is created)
     #[arg(long)]
     gene_scores: bool,
+    /// What the GFF files are: prodigal (Prodigal's GFF, with its gene and protein FASTA) or
+    /// ncbi (NCBI's GFF from PGAP, RefSeq or GenBank, with its cds_from_genomic and
+    /// translated_cds FASTA). Decided when the set is created
+    #[arg(long, value_parser = ["prodigal", "ncbi"], default_value = "prodigal")]
+    profile: String,
     /// Replace the genes of genomes that already have genes in the set
     #[arg(long)]
     replace: bool,
@@ -523,8 +529,9 @@ struct ExtractArgs {
     #[arg(long)]
     null: bool,
     /// What to write for each genome, comma-separated: genome (its FASTA, <accession>.fna; the
-    /// default), and from its genes gff, genes and proteins (Prodigal's GFF, gene FASTA and
-    /// protein FASTA, as <accession>_protein.gff, .fna and .faa)
+    /// default), and from its genes gff, genes and proteins (the GFF, gene FASTA and protein
+    /// FASTA: <accession>_protein.gff, .fna and .faa for Prodigal's genes;
+    /// <accession>_genomic.gff, _cds_from_genomic.fna and _translated_cds.faa for NCBI's)
     #[arg(long, value_delimiter = ',', value_parser = ["genome", "gff", "genes", "proteins"], default_value = "genome")]
     files: Vec<String>,
     /// The gene set to write genes from, when the archive has several
@@ -825,7 +832,7 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
         info!(" - stream {:4}: {:>15} -> {:>13} bytes", name, s.stream_raw[i], s.stream_comp[i]);
     }
     if let (Some((set, file)), Some(rows)) = (&a.genes, gene_rows) {
-        add_genes_from(&a.output, set, file, &rows, a.gene_scores.then_some(true), false, None)
+        add_genes_from(&a.output, set, file, &rows, a.gene_scores.then_some(true), false, None, gcompress::genes::PROFILE_PRODIGAL)
             .with_context(|| format!("{} was built, without genes; `gcompress genes add` can add them once they fit", a.output.display()))?;
     }
     Ok(())
@@ -1163,14 +1170,15 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
                 emit(g, format!("{}.fna{gz}", g.accession), data, true)?;
             }
             if let Some(mut f) = files {
+                let [sg, sn, sa] = gcompress::genes::file_suffixes(gene_reader.as_ref().map_or(gcompress::genes::PROFILE_PRODIGAL, |r| r.profile()));
                 if want.gff {
-                    emit(g, format!("{}_protein.gff{gz}", g.accession), &mut f.gff, false)?;
+                    emit(g, format!("{}{sg}{gz}", g.accession), &mut f.gff, false)?;
                 }
                 if want.fna {
-                    emit(g, format!("{}_protein.fna{gz}", g.accession), &mut f.fna, true)?;
+                    emit(g, format!("{}{sn}{gz}", g.accession), &mut f.fna, true)?;
                 }
                 if want.faa {
-                    emit(g, format!("{}_protein.faa{gz}", g.accession), &mut f.faa, true)?;
+                    emit(g, format!("{}{sa}{gz}", g.accession), &mut f.faa, true)?;
                 }
             }
             Ok(())
@@ -1336,11 +1344,12 @@ fn find_table<'a>(ar: &'a Archive, name: &str) -> Result<&'a gcompress::table::T
 }
 
 /// Add the genes of `rows` to gene set `set` of `archive`, and log what was stored.
-fn add_genes_from(archive: &std::path::Path, set: &str, file: &std::path::Path, rows: &[gcompress::genes::GeneRow], scores: Option<bool>, replace: bool, refused_out: Option<&std::path::Path>) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn add_genes_from(archive: &std::path::Path, set: &str, file: &std::path::Path, rows: &[gcompress::genes::GeneRow], scores: Option<bool>, replace: bool, refused_out: Option<&std::path::Path>, profile: u8) -> Result<()> {
     use gcompress::archive::{add_genes, GeneAddOptions, GenesRefused};
     let t0 = Instant::now();
     info!("Checking and storing the genes of {} genomes in gene set {set}.", commas(rows.len() as u64));
-    let opts = GeneAddOptions { set: set.to_string(), scores, replace, source: file.display().to_string() };
+    let opts = GeneAddOptions { set: set.to_string(), scores, replace, source: file.display().to_string(), profile };
     let s = match add_genes(archive, rows, &opts, max_memory()) {
         Ok(s) => s,
         Err(e) => {
@@ -1360,11 +1369,18 @@ fn add_genes_from(archive: &std::path::Path, set: &str, file: &std::path::Path, 
         commas(s.genes),
         commas(s.genomes as u64),
         if s.new_set { "new " } else { "" },
-        if s.scores { "with Prodigal's scores" } else { "without scores" },
+        match (s.profile, s.scores) {
+            (gcompress::genes::PROFILE_PRODIGAL, true) => "Prodigal's GFF, with its scores",
+            (gcompress::genes::PROFILE_PRODIGAL, false) => "Prodigal's GFF, without scores",
+            _ => "NCBI's GFF",
+        },
         scaled(s.blob_bytes, "B"),
         plural(s.blobs as u64, "gene blob", "gene blobs"),
         s.blob_bytes as f64 / s.genes.max(1) as f64
     );
+    if s.fasta_records > 0 {
+        info!("Rebuilt {} of the {} gene and protein FASTA records given exactly by rule; {} have a stored correction.", commas(s.fasta_records - s.fasta_fixed), commas(s.fasta_records), commas(s.fasta_fixed));
+    }
     if s.replaced > 0 {
         info!("Replaced the genes of {} genomes; the old ones are unused until `gcompress compact`.", commas(s.replaced as u64));
     }
@@ -1376,7 +1392,7 @@ fn cmd_genes_add(a: GenesAddArgs) -> Result<()> {
     gcompress::genes::check_set_name(&a.set)?;
     let rows = gcompress::genes::read_genes_table(&a.genes)?;
     info!("Read {} genomes from {}.", commas(rows.len() as u64), a.genes.display());
-    add_genes_from(&a.archive, &a.set, &a.genes, &rows, a.gene_scores.then_some(true), a.replace, a.refused.as_deref())
+    add_genes_from(&a.archive, &a.set, &a.genes, &rows, a.gene_scores.then_some(true), a.replace, a.refused.as_deref(), gcompress::genes::profile_by_name(&a.profile)?)
 }
 
 fn cmd_genes_drop(a: GenesDropArgs) -> Result<()> {
@@ -1854,7 +1870,11 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
             plural(genes, "gene", "genes"),
             scaled(bytes, "B"),
             bytes as f64 / genes.max(1) as f64,
-            if s.scores { "with Prodigal's scores" } else { "without scores" },
+            match (s.profile, s.scores) {
+                (gcompress::genes::PROFILE_PRODIGAL, true) => "Prodigal's GFF, with its scores",
+                (gcompress::genes::PROFILE_PRODIGAL, false) => "Prodigal's GFF, without scores",
+                _ => "NCBI's GFF",
+            },
             s.source
         )?;
     }
@@ -2449,7 +2469,7 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     warn_not_found(&s);
     if let Some((set, file)) = &a.genes {
         let rows = gcompress::genes::read_genes_table(file)?;
-        add_genes_from(&a.archive, set, file, &rows, a.gene_scores.then_some(true), false, None)?;
+        add_genes_from(&a.archive, set, file, &rows, a.gene_scores.then_some(true), false, None, gcompress::genes::PROFILE_PRODIGAL)?;
     }
     if s.unchanged {
         info!("Nothing to add, restore, remove, reclassify or store: {} is unchanged.", a.archive.display());

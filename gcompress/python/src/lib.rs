@@ -308,8 +308,9 @@ impl Archive {
     }
 
     /// One of a genome's gene files as text, rebuilt from its stored genes and its sequence:
-    /// "gff" (Prodigal's GFF), "genes" (gene FASTA) or "proteins" (protein FASTA). `set` names
-    /// the gene set when the archive has several.
+    /// "gff" (the caller's GFF: Prodigal's, or NCBI's for a set of the ncbi profile), "genes"
+    /// (gene FASTA) or "proteins" (protein FASTA). `set` names the gene set when the archive
+    /// has several.
     #[pyo3(signature = (accession, kind="proteins", set=None))]
     fn gene_file(&self, py: Python<'_>, accession: &str, kind: &str, set: Option<&str>) -> PyResult<String> {
         use gcompress_core::genes::Want;

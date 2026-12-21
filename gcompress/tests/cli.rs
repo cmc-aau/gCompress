@@ -954,3 +954,76 @@ fn tables_where_sql_and_their_lifecycle() {
     ok(&["extract", &comp, "--all", "--null", "--verify", "-q"]);
     ok(&["list", &comp, "--columns", "accession,genus"]);
 }
+
+/// An NCBI-style GFF of the first open reading frames on the plus strand of a genome's first
+/// contig.
+fn orf_gff(fasta: &[u8]) -> String {
+    let text = String::from_utf8_lossy(fasta);
+    let mut lines = text.lines();
+    let name = lines.next().unwrap()[1..].split_whitespace().next().unwrap();
+    let seq: Vec<u8> = lines.take_while(|l| !l.starts_with('>')).flat_map(|l| l.bytes()).collect();
+    let mut out = format!("##gff-version 3\n#!processor NCBI annotwriter\n##sequence-region {name} 1 {}\n", seq.len());
+    let (mut i, mut n) = (0, 0);
+    while i + 3 <= seq.len() && n < 6 {
+        if &seq[i..i + 3] == b"ATG" {
+            let stop = (i..seq.len() - 2).step_by(3).find(|&j| matches!(&seq[j..j + 3], b"TAA" | b"TAG" | b"TGA"));
+            if let Some(j) = stop.filter(|&j| j - i >= 60) {
+                n += 1;
+                let (s, e) = (i + 1, j + 3);
+                out += &format!("{name}\tRefSeq\tgene\t{s}\t{e}\t.\t+\t.\tID=gene-T_{n:04};Name=T_{n:04};gbkey=Gene;locus_tag=T_{n:04}\n");
+                out += &format!("{name}\tProtein Homology\tCDS\t{s}\t{e}\t.\t+\t0\tID=cds-P{n}.1;Parent=gene-T_{n:04};Name=P{n}.1;gbkey=CDS;locus_tag=T_{n:04};product=protein {n};protein_id=P{n}.1;transl_table=11\n");
+                i = j + 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    assert!(n >= 2, "too few reading frames");
+    out
+}
+
+#[test]
+fn ncbi_genes_add_extract_and_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let genomes = write_genomes(d, 0..3, "genomes.tsv");
+    let archive = p("a.gcz");
+    ok(&["build", "-g", &p("genomes.tsv"), "-o", &archive, "-q"]);
+    let mut table = String::from("accession\tgff\n");
+    let mut gffs = BTreeMap::new();
+    for (acc, fasta) in &genomes {
+        let gff = orf_gff(fasta);
+        std::fs::write(p(&format!("{acc}.gff")), &gff).unwrap();
+        table += &format!("{acc}\t{}\n", p(&format!("{acc}.gff")));
+        gffs.insert(acc.clone(), gff);
+    }
+    std::fs::write(p("genes.tsv"), &table).unwrap();
+    fails(&["genes", "add", &archive, "ncbi", &p("genes.tsv"), "--profile", "ncbi", "--gene-scores", "-q"], "--gene-scores applies to Prodigal's GFF files");
+    ok(&["genes", "add", &archive, "ncbi", &p("genes.tsv"), "--profile", "ncbi", "-q"]);
+    let info = text_of(&["info", &archive]);
+    assert!(info.contains("NCBI"), "{info}");
+    // a set keeps its profile
+    fails(&["genes", "add", &archive, "ncbi", &p("genes.tsv"), "--replace", "-q"], "these are prodigal");
+    // the files come back under NCBI's names; the GFF exactly
+    let out = p("out");
+    ok(&["extract", &archive, "--all", "--set", "ncbi", "--files", "gff,genes,proteins", "-O", &out, "--verify", "-q"]);
+    for (acc, gff) in &gffs {
+        assert_eq!(&std::fs::read_to_string(format!("{out}/{acc}_genomic.gff")).unwrap(), gff);
+        let fna = std::fs::read_to_string(format!("{out}/{acc}_cds_from_genomic.fna")).unwrap();
+        let faa = std::fs::read_to_string(format!("{out}/{acc}_translated_cds.faa")).unwrap();
+        assert!(fna.contains("_cds_P1.1_1 [locus_tag=T_0001] [protein=protein 1] [protein_id=P1.1] [location="), "{fna}");
+        assert!(faa.starts_with(&format!(">lcl|{}_prot_P1.1_1 ", gff.lines().nth(2).unwrap().split(' ').nth(1).unwrap())) && faa.lines().nth(1).unwrap().starts_with('M'), "{faa}");
+    }
+    // a CDS that does not end in a stop codon of this genome is refused, and nothing is written
+    let before = std::fs::read(&archive).unwrap();
+    let gff = &gffs["GCF_000000000.1"];
+    let cds: Vec<&str> = gff.lines().find(|l| l.contains("\tCDS\t")).unwrap().split('\t').collect();
+    let end: u64 = cds[4].parse().unwrap();
+    let moved = gff.replacen(&format!("\tCDS\t{}\t{end}\t", cds[3]), &format!("\tCDS\t{}\t{}\t", cds[3], end - 3), 1);
+    std::fs::write(p("moved.gff"), moved).unwrap();
+    std::fs::write(p("moved.tsv"), table.replace(&p("GCF_000000000.1.gff"), &p("moved.gff"))).unwrap();
+    let err = String::from_utf8(gcompress(&["genes", "add", &archive, "other", &p("moved.tsv"), "--profile", "ncbi", "-q"]).stderr).unwrap();
+    assert!(err.contains("GCF_000000000.1") && err.contains("nothing was written"), "{err}");
+    assert_eq!(std::fs::read(&archive).unwrap(), before);
+}
