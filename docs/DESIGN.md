@@ -1619,6 +1619,72 @@ The files differ in byte order from 42 MB on, as two builds with the same compil
 finish), and in one byte of the catalogue, which holds the build time. Encoding takes 3% less CPU time with the
 new compiler; decoding is as fast as before, within the spread of repeated runs.
 
+### 21.1 Repeated on the current code (2026-12-22)
+
+The comparison above predates the faster decoder and match finder (REVIEW E1, E2), the metadata tables (§23) and
+the genes (§24), so it was repeated on commit 29bf3c2. Both compilers built the same exported copy of that commit.
+Under each, the code compiles without warnings, clippy (`--all-targets`) reports nothing, and the 101 tests pass.
+Test sets: the sparse set of §20 and Campylobacterales (14,392 genomes, 49 pooled and 18 species packs, built with
+`--representatives`), the latter also with GTDB's Prodigal genes and with GTDB's metadata as a table. Each test ran
+the two binaries alternately, in random order, with the inputs in the page cache, on a host with a load of 5–22
+from other work. Raw timings and scripts: `bench/review/rust_1.100_recheck_*`.
+
+**The results are the same.**
+
+- Built at one thread, the two sparse archives have the same size (305,587,775 bytes) and the same first
+  305,559,249 bytes, which is all of the pack data. 209 bytes differ, all in the catalogue at the end of the file,
+  which holds the build time.
+- At 16 and 32 threads every stream has the same size to the byte, for both sets, with genes and with the table.
+  The files differ by up to 6 bytes in size, as much between two builds with one compiler as between compilers.
+- `list` with pack, index, sizes and MD5, `list --contigs` (1,052,847 lines), `stats`, the table's export and
+  schema, an SQL query with `GROUP BY` and averages, `list --where` and `order` print the same output.
+- Each binary verifies the archives the other built, with and without genes.
+- Each binary, reading the other's archive, writes the same FASTA for the 738 sparse genomes, with the MD5s of the
+  catalogue; the same gzip tar stream for one genus; and the same genome, GFF, gene and protein files for one genus
+  (1,800 files).
+
+**Speed.** CPU time (user and system), as the range over the runs; the change is between the medians.
+
+| Test | Runs each | Rust 1.91.0 | Rust 1.100.1 | Change |
+|---|---|---|---|---|
+| `build -t 16`, sparse | 3 | 308–327 s | 286–301 s | −4.4% |
+| `build -t 32`, Campylobacterales | 2 | 1,215–1,216 s | 1,128–1,208 s | −3.9% |
+| `extract --all --null -t 1`, sparse | 5 | 25.6–27.3 s | 25.5–27.3 s | −1.2% |
+| `extract --all --null -t 16`, sparse | 5 | 26.5–27.3 s | 26.3–26.9 s | −0.3% |
+| `extract --all --null -t 1`, Campylobacterales | 2 | 85.0–85.6 s | 84.9–85.0 s | −0.4% |
+| `extract --all --null -t 16`, Campylobacterales | 4 | 95.5–99.6 s | 94.8–97.5 s | −1.9% |
+| `verify -t 1`, sparse | 3 | 26.8–27.0 s | 26.7–26.9 s | −0.4% |
+| `verify -t 1`, Campylobacterales | 2 | 95.1 s | 94.4–94.5 s | −0.6% |
+| `verify -t 16`, Campylobacterales | 9 | 104.9–110.8 s | 106.6–113.5 s | +2.9% |
+| `extract --taxon g__Helicobacter --verify --null -t 1` | 3 | 21.4 s | 21.3–21.4 s | −0.3% |
+| `extract --taxon g__Helicobacter --gzip 6 --tar -t 16` | 2 | 333–336 s | 331–332 s | −0.9% |
+| `extract --genome --null -t 4`, 10 pooled genomes: total wall | 1 | 10.20 s | 10.22 s | +0.2% |
+| `extract --taxon g__… --null -t 16`, 5 genera: total wall | 1 | 10.53 s | 10.48 s | −0.5% |
+| `genes add -t 32`, Campylobacterales | 2 | 1,188–1,215 s | 958–960 s | −20% |
+| `extract --taxon g__Helicobacter --files gff,genes,proteins --null -t 16` | 3 | 125–126 s | 96–99 s | −22% |
+| `verify -t 16` with genes, Campylobacterales | 2 | 666–668 s | 522–533 s | −21% |
+| `table add`, GTDB metadata | 2 | 10.3–10.4 s | 9.7 s | −6% |
+| `sql` with `GROUP BY`; `list --where`: wall | 5 | 0.03 s; 0.02 s | 0.03 s; 0.02 s | none |
+| `order -t 16`, Campylobacterales | 3 | 171.5 s | 178.8–179.4 s | +4.4% |
+| `order -t 16`, sparse | 10 | 4.9–5.7 s | 5.1–6.2 s | +4.0% |
+| `order -t 16`, sparse as uncompressed FASTA | 6 | 3.3–3.6 s | 3.5–3.7 s | +2.0% |
+| Compiling gCompress (`cargo build --release`, 16 jobs): CPU time | 1 | 184 s | 173 s | −6% |
+| Binary | | 8.95 MB | 8.85 MB | −1.1% |
+
+Peak memory is the same within the spread of repeated runs (sparse build 5.9 GB with both).
+
+With the new compiler, encoding takes 4% less CPU time, decoding is as fast as before, and everything that renders
+genes (the GFF, gene and protein text, and their checksums in `verify`) takes about 20% less. Two tests are slower:
+
+- **`order`**, by about 4%. The runs barely vary, so this is real. Most of it is in reading the gzipped input
+  (inflate is zlib-rs, which is Rust): on uncompressed FASTA the difference is 2%. `build` reads the same files and
+  is faster overall, and `order` runs once per archive.
+- **`verify` at 16 threads on Campylobacterales**, by about 3% (2.6% in wall time). It is not in the decoder or the
+  MD5: at one thread `verify` and decoding with the MD5 check are 0.3–0.6% faster. The ranges of the two compilers
+  overlap, so it may be how the threads were scheduled on a shared host.
+
+Not covered: the Python module and a full R232 build.
+
 ## 22. R232 rebuilt with representatives first (2026-12-19)
 
 The R232 archive was rebuilt with the codec of commit 64411ed (the single-table literal model of §19.4,

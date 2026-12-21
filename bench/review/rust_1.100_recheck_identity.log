@@ -1,0 +1,76 @@
+== archive sizes (bytes)
+748341563 campy_1.100.1_0.gcz
+748341562 campy_1.100.1_1.gcz
+748341559 campy_1.91.0_0.gcz
+748341562 campy_1.91.0_1.gcz
+768790934 genes_1.100.1_0.gcz
+768790940 genes_1.100.1_1.gcz
+768790938 genes_1.91.0_0.gcz
+768790939 genes_1.91.0_1.gcz
+305587774 sparse_1.100.1_0.gcz
+305587773 sparse_1.100.1_1.gcz
+305587773 sparse_1.100.1_2.gcz
+305587773 sparse_1.91.0_0.gcz
+305587774 sparse_1.91.0_1.gcz
+305587774 sparse_1.91.0_2.gcz
+750689848 table_1.100.1_0.gcz
+750689846 table_1.100.1_1.gcz
+750689847 table_1.91.0_0.gcz
+750689847 table_1.91.0_1.gcz
+== stats, apart from the path and the timestamps
+SAME   stats sparse
+SAME   stats campy
+SAME   stats genes
+SAME   stats table
+== listings: accession, pack, index, sizes, md5, taxonomy, genes
+SAME   list sparse (739 lines)
+SAME   list campy (14393 lines)
+SAME   list genes (14393 lines)
+== contig listings
+SAME   list --contigs campy (1052847 lines)
+== each binary verifies the other's archive
+rc=0 1.91.0 verifies sparse built by 1.100.1
+rc=0 1.100.1 verifies sparse built by 1.91.0
+rc=0 1.91.0 verifies campy built by 1.100.1
+rc=0 1.100.1 verifies campy built by 1.91.0
+rc=0 1.91.0 verifies genes built by 1.100.1
+rc=0 1.100.1 verifies genes built by 1.91.0
+== extracted FASTA, sparse, each binary on the other's archive
+SAME   FASTA of 738 genomes
+SAME   extracted MD5s against the catalogue's
+== gzip output, one genus, as a tar stream at one thread
+SAME   gzip tar of g__Sulfurovum
+== gene files, one genus, each binary on the other's archive
+SAME   genome, GFF, gene and protein files (1800 files)
+== metadata table, SQL and --where
+SAME   table export (14393 lines)
+SAME   sql result (138 lines)
+SAME   list --where (130 genomes)
+SAME   table schema
+== order output
+SAME   order sparse
+== one-thread builds of sparse: whole files compared
+305587775 t1_1.100.1.gcz
+305587775 t1_1.91.0.gcz
+bytes that differ: 209
+305559250 220 200
+305559251 253 115
+305559252  15  33
+305559253 177  63
+305559254 252 203
+305559255 377 114
+305559256 377 310
+305559257 377 204
+305559258 267 314
+305559259 323 325
+305559260  67  40
+305559261 222 176
+305559262 311 231
+305559263  46 104
+305559264  71 222
+305559265 335 123
+305559266 267 132
+305559267 247   4
+305559268  57 102
+305559269 144 102
+identity done
