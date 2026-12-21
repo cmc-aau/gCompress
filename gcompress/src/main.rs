@@ -86,8 +86,8 @@ enum GenesCmd {
     /// Add genes from GFF files: Prodigal's (and Pyrodigal's and Prodigal-gv's), NCBI's with
     /// --profile ncbi, or any other caller's with --profile gff. Each GFF must have
     /// been called on the genome as stored, and state its translation table (or the genes table
-    /// gives it); if any genome's genes do not fit, every genome is still checked and nothing is
-    /// written
+    /// gives it); if any genome's genes are refused, every genome is still checked and nothing
+    /// is written, unless --skip-refused
     Add(GenesAddArgs),
     /// Drop a gene set, or the genes of some genomes; the space is unused until `compact`
     Drop(GenesDropArgs),
@@ -119,6 +119,10 @@ struct GenesAddArgs {
     /// If genes are refused, write every refused genome and why to this file (TSV)
     #[arg(long, value_name = "FILE")]
     refused: Option<PathBuf>,
+    /// Store the genes of the genomes that fit, and skip those refused (by default nothing is
+    /// written if any is refused). With --replace, a refused genome keeps its old genes
+    #[arg(long)]
+    skip_refused: bool,
 }
 
 #[derive(Args)]
@@ -559,6 +563,11 @@ struct ExtractArgs {
     /// A selected genome without genes is an error (by default it is skipped, and counted)
     #[arg(long)]
     require_genes: bool,
+    /// Write each gene's gc_cont as the gene caller computed it, so that the files are byte for
+    /// byte the caller's (with a set that keeps scores). By default it is the GC of the gene
+    /// itself, which Prodigal and Pyrodigal miscount on the minus strand. Prodigal's profile only
+    #[arg(long)]
+    caller_gc: bool,
 }
 
 #[derive(Args)]
@@ -889,7 +898,7 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
         info!(" - stream {:4}: {:>15} -> {:>13} bytes", name, s.stream_raw[i], s.stream_comp[i]);
     }
     if let (Some((set, file)), Some(rows)) = (&a.genes, gene_rows) {
-        add_genes_from(&a.output, set, file, &rows, a.gene_scores.then_some(true), false, None, gcompress::genes::PROFILE_PRODIGAL)
+        add_genes_from(&a.output, set, file, &rows, a.gene_scores.then_some(true), false, None, gcompress::genes::PROFILE_PRODIGAL, false)
             .with_context(|| format!("{} was built, without genes; `gcompress genes add` can add them once they fit", a.output.display()))?;
     }
     Ok(())
@@ -1091,7 +1100,10 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
     }
     let gz = if a.gzip.is_some() { ".gz" } else { "" };
     let want_genome = a.files.iter().any(|f| f == "genome");
-    let want = gcompress::genes::Want { gff: a.files.iter().any(|f| f == "gff"), fna: a.files.iter().any(|f| f == "genes"), faa: a.files.iter().any(|f| f == "proteins") };
+    let want = gcompress::genes::Want { gff: a.files.iter().any(|f| f == "gff"), fna: a.files.iter().any(|f| f == "genes"), faa: a.files.iter().any(|f| f == "proteins"), caller_gc: a.caller_gc };
+    if a.caller_gc && !(want.gff || want.fna || want.faa) {
+        bail!("--caller-gc applies to gene files (--files gff, genes or proteins)");
+    }
     let want_genes = want.gff || want.fna || want.faa;
     let n_kinds = want_genome as usize + want.gff as usize + want.fna as usize + want.faa as usize;
     if n_kinds > 1 && a.stdout && !a.tar {
@@ -1102,6 +1114,9 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
         false => None,
     };
     if let Some(r) = &gene_reader {
+        if a.caller_gc && r.profile() != gcompress::genes::PROFILE_PRODIGAL {
+            bail!("--caller-gc applies to Prodigal's GFF files; this gene set has another profile, whose files have no gc_cont");
+        }
         let without = ids.iter().filter(|&&id| !r.has(&ar.catalog.genomes[id as usize])).count();
         if without > 0 && a.require_genes {
             let first: Vec<&str> = ids.iter().map(|&id| &ar.catalog.genomes[id as usize]).filter(|g| !r.has(g)).take(10).map(|g| g.accession.as_str()).collect();
@@ -1474,25 +1489,36 @@ fn read_genes_arg(set: &str, file: &std::path::Path, scores: bool, held: &dyn Fn
 
 /// Add the genes of `rows` to gene set `set` of `archive`, and log what was stored.
 #[allow(clippy::too_many_arguments)]
-fn add_genes_from(archive: &std::path::Path, set: &str, file: &std::path::Path, rows: &[gcompress::genes::GeneRow], scores: Option<bool>, replace: bool, refused_out: Option<&std::path::Path>, profile: u8) -> Result<()> {
-    use gcompress::archive::{add_genes, GeneAddOptions, GenesRefused};
+fn add_genes_from(archive: &std::path::Path, set: &str, file: &std::path::Path, rows: &[gcompress::genes::GeneRow], scores: Option<bool>, replace: bool, refused_out: Option<&std::path::Path>, profile: u8, skip_refused: bool) -> Result<()> {
+    use gcompress::archive::{add_genes, GeneAddOptions, GenesRefused, Refused};
     let t0 = Instant::now();
     info!("Checking and storing the genes of {} genomes in gene set {set}.", commas(rows.len() as u64));
-    let opts = GeneAddOptions { set: set.to_string(), scores, replace, source: file.display().to_string(), profile };
+    let opts = GeneAddOptions { set: set.to_string(), scores, replace, source: file.display().to_string(), profile, skip_refused };
+    let write_refused = |r: &[Refused]| -> Result<()> {
+        if let Some(path) = refused_out.filter(|_| !r.is_empty()) {
+            let mut text = String::from("accession\treason\n");
+            for x in r {
+                text.push_str(&format!("{}\t{}\n", x.accession, x.reason.replace(['\n', '\t'], " ")));
+            }
+            std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+            warn!("Wrote the {} refused genomes to {}.", commas(r.len() as u64), path.display());
+        }
+        Ok(())
+    };
     let s = match add_genes(archive, rows, &opts, max_memory()) {
         Ok(s) => s,
         Err(e) => {
-            if let (Some(path), Some(r)) = (refused_out, e.downcast_ref::<GenesRefused>()) {
-                let mut text = String::from("accession\treason\n");
-                for x in &r.0 {
-                    text.push_str(&format!("{}\t{}\n", x.accession, x.reason.replace(['\n', '\t'], " ")));
-                }
-                std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
-                warn!("Wrote the {} refused genomes to {}.", commas(r.0.len() as u64), path.display());
+            if let Some(r) = e.downcast_ref::<GenesRefused>() {
+                write_refused(&r.0)?;
             }
             return Err(e);
         }
     };
+    if !s.refused.is_empty() {
+        let first: Vec<&str> = s.refused.iter().take(10).map(|r| r.accession.as_str()).collect();
+        warn!("Skipped {} with refused genes: {}{}.", plural(s.refused.len() as u64, "genome", "genomes"), first.join(", "), if s.refused.len() > 10 { ", ..." } else { "" });
+        write_refused(&s.refused)?;
+    }
     info!(
         "Stored {} genes of {} genomes in {}gene set {set} ({}): {} in {}, {:.2} bytes per gene.",
         commas(s.genes),
@@ -1525,7 +1551,7 @@ fn cmd_genes_add(a: GenesAddArgs) -> Result<()> {
     gcompress::genes::check_set_name(&a.set)?;
     let rows = gcompress::genes::read_genes_table(&a.genes)?;
     info!("Read {} genomes from {}.", commas(rows.len() as u64), a.genes.display());
-    add_genes_from(&a.archive, &a.set, &a.genes, &rows, a.gene_scores.then_some(true), a.replace, a.refused.as_deref(), gcompress::genes::profile_by_name(&a.profile)?)
+    add_genes_from(&a.archive, &a.set, &a.genes, &rows, a.gene_scores.then_some(true), a.replace, a.refused.as_deref(), gcompress::genes::profile_by_name(&a.profile)?, a.skip_refused)
 }
 
 fn cmd_genes_drop(a: GenesDropArgs) -> Result<()> {
@@ -2634,7 +2660,7 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     )?;
     warn_not_found(&s);
     if let (Some((set, file)), Some(rows)) = (&a.genes, gene_rows) {
-        add_genes_from(&a.archive, set, file, &rows, a.gene_scores.then_some(true), false, None, gcompress::genes::PROFILE_PRODIGAL)
+        add_genes_from(&a.archive, set, file, &rows, a.gene_scores.then_some(true), false, None, gcompress::genes::PROFILE_PRODIGAL, false)
             .with_context(|| format!("the append to {} is complete, without genes; `gcompress genes add` can add them once they fit", a.archive.display()))?;
     }
     if s.unchanged {

@@ -2008,11 +2008,15 @@ pub struct GeneAddOptions {
     /// [`crate::gff::PROFILE_NCBI`] or [`crate::gff::PROFILE_GFF`]); a set keeps the profile it
     /// was created with.
     pub profile: u8,
+    /// Store the genes of the genomes that fit and skip those refused (listed in the summary's
+    /// `refused`), instead of writing nothing. A genome refused with `replace` keeps its old
+    /// genes.
+    pub skip_refused: bool,
 }
 
 impl Default for GeneAddOptions {
     fn default() -> Self {
-        GeneAddOptions { set: String::new(), scores: None, replace: false, source: String::new(), profile: genes::PROFILE_PRODIGAL }
+        GeneAddOptions { set: String::new(), scores: None, replace: false, source: String::new(), profile: genes::PROFILE_PRODIGAL, skip_refused: false }
     }
 }
 
@@ -2035,6 +2039,8 @@ pub struct GeneAddSummary {
     pub new_set: bool,
     pub old_bytes: u64,
     pub archive_bytes: u64,
+    /// With `skip_refused`, the genomes skipped and why, by accession.
+    pub refused: Vec<Refused>,
 }
 
 /// A genome whose genes were refused, and why.
@@ -2051,7 +2057,7 @@ pub struct GenesRefused(pub Vec<Refused>);
 impl std::fmt::Display for GenesRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let n = self.0.len();
-        writeln!(f, "the genes of {n} genome{} do not fit the archive's genomes, so nothing was written:", if n == 1 { "" } else { "s" })?;
+        writeln!(f, "the genes of {n} genome{} were refused, so nothing was written:", if n == 1 { "" } else { "s" })?;
         for r in self.0.iter().take(10) {
             writeln!(f, "  {}: {}", r.accession, r.reason.replace('\n', "\n    "))?;
         }
@@ -2183,14 +2189,21 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
                 Ok(CheckedGenes { index: g.index, hash, n_genes, records: 0, fixed: 0, kind: Checked::Prodigal { genes: gg, start_k, start_types } })
             })();
             let checked = match checked {
-                Ok(c) => c,
+                Ok(c) => Some(c),
                 Err(e) => {
-                    any_refused.store(true, Ordering::Relaxed);
-                    refused.lock().unwrap_or_else(|e| e.into_inner()).push(Refused { accession: g.accession.clone(), reason: format!("{e:#}") });
-                    return Ok(());
+                    let reason = format!("{e:#}");
+                    if !any_refused.swap(true, Ordering::Relaxed) {
+                        let then = if opts.skip_refused { "it is skipped" } else { "the other genomes are still checked, but nothing will be written" };
+                        log::warn!("The genes of {} are refused ({}); {then}.", g.accession, reason.replace('\n', " "));
+                    }
+                    refused.lock().unwrap_or_else(|e| e.into_inner()).push(Refused { accession: g.accession.clone(), reason });
+                    if !opts.skip_refused {
+                        return Ok(());
+                    }
+                    None
                 }
             };
-            if any_refused.load(Ordering::Relaxed) {
+            if any_refused.load(Ordering::Relaxed) && !opts.skip_refused {
                 // nothing will be written: only the checks go on
                 return Ok(());
             }
@@ -2198,7 +2211,7 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
                 let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
                 let entry = p.get_mut(&g.pack).context("pack not planned")?;
                 entry.0 -= 1;
-                entry.1.push(checked);
+                entry.1.extend(checked);
                 if entry.0 == 0 {
                     p.remove(&g.pack).map(|e| e.1)
                 } else {
@@ -2206,6 +2219,10 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
                 }
             };
             let Some(mut members) = done else { return Ok(()) };
+            if members.is_empty() {
+                // every genome of the pack was refused
+                return Ok(());
+            }
             members.sort_by_key(|c| c.index);
             let live: Vec<Live> = members.iter().enumerate().map(|(slot, c)| Live { index: c.index, slot: slot as u32, genes: c.n_genes }).collect();
             {
@@ -2240,22 +2257,25 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
             Ok(())
         })?;
         drop(progress);
-        let refused = std::mem::take(&mut *refused.lock().unwrap_or_else(|e| e.into_inner()));
-        if !refused.is_empty() {
-            let mut refused = refused;
-            refused.sort_by(|a, b| a.accession.cmp(&b.accession));
+        let mut refused = std::mem::take(&mut *refused.lock().unwrap_or_else(|e| e.into_inner()));
+        refused.sort_by(|a, b| a.accession.cmp(&b.accession));
+        let (mut w, pos, mut blobs) = writer.into_inner().unwrap_or_else(|e| e.into_inner());
+        if !refused.is_empty() && (!opts.skip_refused || blobs.is_empty()) {
             return Err(GenesRefused(refused).into());
         }
-        let (mut w, pos, mut blobs) = writer.into_inner().unwrap_or_else(|e| e.into_inner());
         blobs.sort_by_key(|b| (b.pack, b.offset));
         let mut cat = ar.catalog.clone();
-        let mut sum = GeneAddSummary { scores, profile: opts.profile, old_bytes: old_len, replaced: present.len(), ..Default::default() };
+        // a genome refused keeps its old genes
+        let skipped: std::collections::HashSet<&str> = refused.iter().map(|r| r.accession.as_str()).collect();
+        let replaced = present.iter().filter(|&&id| !skipped.contains(ar.catalog.genomes[id as usize].accession.as_str())).count();
+        let mut sum = GeneAddSummary { scores, profile: opts.profile, old_bytes: old_len, replaced, ..Default::default() };
         sum.blobs = blobs.len();
         (sum.fasta_records, sum.fasta_fixed) = *fasta_counts.lock().unwrap_or_else(|e| e.into_inner());
         sum.caller_differences = std::mem::take(&mut *differences.lock().unwrap_or_else(|e| e.into_inner()));
         sum.blob_bytes = blobs.iter().map(|b| b.len).sum();
         sum.genomes = blobs.iter().map(|b| b.live.len()).sum();
         sum.genes = blobs.iter().flat_map(|b| &b.live).map(|l| l.genes as u64).sum();
+        sum.refused = refused;
         let si = match existing {
             Some(i) => i,
             None => {
@@ -2391,7 +2411,8 @@ impl<'a> GeneReader<'a> {
     }
 
     /// The gene files of genome `g`, whose FASTA is `fasta`, or `None` if it has no genes.
-    /// With `verify`, all three files are written and checked against the stored checksum.
+    /// With `verify`, all three files are written and checked against the stored checksum
+    /// (with `want.caller_gc`, the files are then written again with the caller's gene GC).
     pub fn files(&self, g: &GenomeEntry, fasta: &[u8], want: genes::Want, verify: bool) -> Result<Option<genes::Files>> {
         let Some(&(bi, slot, _)) = self.located.get(&(g.pack, g.index)) else { return Ok(None) };
         let cell = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&bi).map(|e| e.0.clone()).context("gene blob not planned")?;
@@ -2402,7 +2423,10 @@ impl<'a> GeneReader<'a> {
             if verify && Some(files.hash()) != blob.entries().get(slot as usize).map(|e| e.2) {
                 bail!("the gene files do not match their checksum");
             }
-            Ok(files)
+            match verify && want.caller_gc {
+                true => blob.files(slot as usize, fasta, want),
+                false => Ok(files),
+            }
         })()
         .with_context(|| format!("genes of {}", g.accession));
         // the last genome of this blob lets it go

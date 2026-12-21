@@ -251,9 +251,11 @@ gcompress extract    gtdb.gcz ... --files genome,gff,genes,proteins [--set SET] 
   gene's ends, start and stop must fit, and the translation table must be stated, by the GFF's
   Model Data lines or by the table's third column. Each gene's `gc_cont` must be the GC of its
   bases in the stored genome, as the caller computes it, which catches most genes called on a
-  slightly different sequence even from a GFF alone. If any genome's genes do not fit, every
-  genome is still checked, the first ten are reported (`--refused` writes them all), and nothing
-  is written.
+  slightly different sequence even from a GFF alone. If any genome's genes are refused, the
+  first is reported at once, every genome is still checked, the first ten are reported at the
+  end (`--refused` writes them all), and nothing is written. With `--skip-refused`, the genes of
+  the other genomes are stored and the refused genomes are skipped (with `--replace`, they keep
+  their old genes).
 - Proteins are translated with NCBI's genetic codes, all 27 of them (tables 1–6, 9–16 and
   21–33), with each table's start and stop codons. Prodigal 2.6.3 has three tables wrong: TGA
   is W in its table 10 (NCBI: C), TAG a stop in its table 16 (NCBI: L), and in its table 24 AGA
@@ -269,6 +271,10 @@ gcompress extract    gtdb.gcz ... --files genome,gff,genes,proteins [--set SET] 
   that of a neighbouring window), and the scores (`conf`, `score`, `cscore`, `sscore`, `rscore`,
   `uscore`, `tscore` and column 6) are left out unless the set was created with
   `--gene-scores` (4 times the space: 6.6 bytes per gene). `--tar` and `-c` take them too.
+  `--caller-gc` writes the caller's own `gc_cont` instead, so that with a set kept with scores
+  the files are Prodigal's (or Pyrodigal's, or Prodigal-gv's) byte for byte and can be checked
+  against their MD5s; without scores, the gene and protein FASTA files are. In Python:
+  `gene_file(acc, kind, caller_gc=True)`.
 - A genome selected without genes is skipped and counted (`--require-genes` makes it an
   error). `list --columns genes` and SQL see a `genes` column: the number of genes, or null.
 - Like `table add`, `genes add` writes after the last footer, so an interrupted one changes

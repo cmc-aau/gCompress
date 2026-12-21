@@ -124,7 +124,7 @@ keeps case and IUPAC codes exactly, so this view is always available.
 **Gene GC.** `gc_cont` is the share of G and C among the gene's bases, start to stop, printed with three decimals.
 That is what Prodigal computes on the + strand. On the − strand, Prodigal's routine (`calc_orf_gc`) counts the
 stop codon and then bases shifted two positions to the right, so its value is wrong. gCompress prints the correct
-value and stores nothing for it. Across the 2,300 genomes:
+value and stores nothing for it; `extract --caller-gc` prints Prodigal's instead (§14). Across the 2,300 genomes:
 
 | | Genes | Same as Prodigal's |
 |---|---|---|
@@ -544,9 +544,11 @@ the two deliberate ones: `gc_cont`, and scores when they are not kept.
 1. **Scores** are not stored by default. `--gene-scores` stores them.
 2. **File names** are GTDB's: `<acc>_protein.gff`, `<acc>_protein.fna`, `<acc>_protein.faa`.
 3. **Genes that don't fit the genome are refused.** No verbatim fallback, and no `--strict-genes` flag: matching
-   the archive's genomic FASTA is a requirement. One failing genome stops the whole command, which writes nothing.
+   the archive's genomic FASTA is a requirement. One failing genome stops the whole command, which writes nothing
+   (later, `--skip-refused` stores the others instead: §14).
 4. **The R232 archive.** Genes are added to the current archive.
-5. **Gene GC** is computed from the gene, not copied from Prodigal.
+5. **Gene GC** is computed from the gene, not copied from Prodigal (later, `extract --caller-gc` writes the
+   caller's: §14).
 6. **The translation table** must be stated in the GFF or in the genes table; gCompress never assumes one.
 
 ## 11. As built (2026-12-21)
@@ -733,3 +735,45 @@ writes them, the table given where the GFF states none:
   end at UGA, which is not a stop there), and Balrog in one genome, whose gene ends 2 bases past its contig.
 - Blobs written by the previous build (version 2, `--profile ncbi`) read and verify unchanged; that build refuses
   the new profile ("unknown profile 3").
+
+## 14. Second review: faster genes, the caller's GC, skipping refused genomes (2026-12-22)
+
+**Faster genes (review E5).** Codons are read through 256-entry tables: a base's index in TCAG order, its
+complement, and each byte as Prodigal reads it (`contigs_of`). A minus-strand codon is indexed without building
+it, since in TCAG order a base's complement is its index with bit 1 flipped. The stored format and every file
+written are unchanged: all 8,709 files of the subset below are the same as before, and the format fixture
+(`tests/format.rs`) still decodes to its MD5s.
+
+Measured on the 2,903 Helicobacter genomes of `r232_reps.gcz` (`subset --taxon g__Helicobacter`, 12 packs, 4.55
+million genes without scores), 16 threads, the two binaries run alternately, 2–4 runs each:
+
+| | CPU before | CPU after | Wall before | Wall after |
+|---|---|---|---|---|
+| `verify` | 96–99 s | 46–47 s | 8.2–9.1 s | 6.8–7.1 s |
+| `extract --files gff,genes,proteins --tar` | 96 s | 43–45 s | 7.2–7.6 s | 6.2–6.5 s |
+| `extract --files gff` | 68–72 s | 38–40 s | 5.7–7.0 s | 6.1–6.2 s |
+| `extract --files proteins` | 95–97 s | 41–43 s | 7.3–8.2 s | 6.0–6.4 s |
+| `genes add` (GFF only, from NFS) | 168 s | 90–91 s | 13.7–13.9 s | 9.9–10.0 s |
+| for comparison: `extract --null` (genomes only) | 20–21 s | 20 s | 5.6–5.8 s | 5.7 s |
+
+The genes' own share of CPU time fell 2.3–2.9 times. Wall times are now within 0.5–1.4 s of decoding the genomes
+alone, which bounds them.
+
+**The caller's gene GC (U3).** `extract --caller-gc` (and `gene_file(..., caller_gc=True)` in Python) writes each
+gene's `gc_cont` by the caller's rule (`caller_gc`, the one `genes add` checks against): Prodigal's and
+Pyrodigal's window on the − strand, the gene's own bases for Prodigal-gv. Nothing more is stored. With
+`--verify`, the files are first rebuilt as stored and checked, then written again with the caller's GC.
+- For the 2,903 Helicobacter genomes, kept without scores, all 2,903 gene FASTA and protein files are GTDB's byte
+  for byte, and so are the GFF files once GTDB's scores are taken out.
+- For one genome kept with `--gene-scores`, the three files are those of Prodigal 2.6.3, Pyrodigal 3.7.1 and
+  Prodigal-gv 2.11.0 byte for byte. Without the option, Prodigal's and Pyrodigal's GFF differ (in `gc_cont`) and
+  Prodigal-gv's does not, as its rule is gCompress's.
+
+**Skipping refused genomes (U2).** `genes add --skip-refused` stores the genes of the genomes that fit and skips
+the others, which are listed (`--refused` writes them all with their reasons). A pack whose genomes are all
+refused gets no blob; a run in which every genome is refused writes nothing, as before. With `--replace`, a
+refused genome keeps its old genes. Without the option, the first refusal is now logged when it happens, not only
+at the end, and the error says the genes were "refused" with each reason (a missing file, for example) rather
+than that they "do not fit". On the Helicobacter subset with one empty GFF and one missing file: without the
+option, both are reported and the archive is unchanged; with it, 2,901 genomes' genes are stored in 9.2 s and
+`verify` passes.

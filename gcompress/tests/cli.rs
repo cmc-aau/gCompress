@@ -1164,8 +1164,9 @@ fn gunzip(path: &Path) -> Vec<u8> {
 
 /// The Prodigal profile end to end (review U13), on a genome cut from GTDB R232 and Prodigal
 /// 2.6.3's own files for it (`tests/data/genes_input`): `genes add` with scores, the three files
-/// back as Prodigal wrote them (gene GC aside), `verify`, the `genes` column, a refused GFF that
-/// writes nothing, `--replace` and `genes drop`.
+/// back as Prodigal wrote them (gene GC aside, or exactly with `--caller-gc`, U3), `verify`, the
+/// `genes` column, a refused GFF that writes nothing or with `--skip-refused` is skipped (U2),
+/// `--replace` and `genes drop`.
 #[test]
 fn prodigal_genes_add_extract_replace_and_drop() {
     let dir = tempfile::tempdir().unwrap();
@@ -1190,7 +1191,15 @@ fn prodigal_genes_add_extract_replace_and_drop() {
         let want = String::from_utf8(gunzip(Path::new(&file(ext)))).unwrap();
         let got = std::fs::read_to_string(format!("{out}/{acc}_protein.{name}")).unwrap();
         assert_eq!(mask_gc(&got), mask_gc(&want), "{acc}_protein.{name}");
+        assert_ne!(got, want, "Prodigal's gene GC differs on the minus strand");
     }
+    // with the caller's gene GC, byte for byte Prodigal's files
+    let exact = p("exact");
+    ok(&["extract", &archive, "--all", "--files", "gff,genes,proteins", "--caller-gc", "-O", &exact, "--verify", "-q"]);
+    for (ext, name) in [("gff", "gff"), ("ffn", "fna"), ("faa", "faa")] {
+        assert!(std::fs::read(format!("{exact}/{acc}_protein.{name}")).unwrap() == gunzip(Path::new(&file(ext))), "{acc}_protein.{name}");
+    }
+    fails(&["extract", &archive, "--all", "--caller-gc", "-c", "-q"], "--caller-gc applies to gene files");
     let gff = String::from_utf8(gunzip(Path::new(&file("gff")))).unwrap();
     let n_genes = gff.lines().filter(|l| l.contains("\tCDS\t")).count();
     ok(&["verify", &archive, "-q"]);
@@ -1208,6 +1217,21 @@ fn prodigal_genes_add_extract_replace_and_drop() {
     assert!(err.contains(acc) && err.contains("nothing was written"), "{err}");
     assert!(std::fs::read_to_string(p("refused.tsv")).unwrap().contains(acc));
     assert_eq!(std::fs::read(&archive).unwrap(), before);
+    // skipped, the genome keeps its old genes; a run with nothing left to store writes nothing
+    let err = String::from_utf8(gcompress(&["genes", "add", &archive, "prodigal", &p("moved.tsv"), "--replace", "--skip-refused", "-q"]).stderr).unwrap();
+    assert!(err.contains("nothing was written"), "{err}");
+    assert_eq!(std::fs::read(&archive).unwrap(), before);
+    // two copies of the genome, one with genes that do not fit: the other is stored
+    let two = p("two.gcz");
+    std::fs::write(p("two_genomes.tsv"), format!("{acc}\t{}\t{}\nGCF_900000002.1\t{}\t{}\n", file("fna"), TAXA[0], file("fna"), TAXA[0])).unwrap();
+    ok(&["build", "-g", &p("two_genomes.tsv"), "-o", &two, "-q"]);
+    std::fs::write(p("two.tsv"), format!("{acc}\t{}\nGCF_900000002.1\t{}\n", p("moved.gff"), file("gff"))).unwrap();
+    fails(&["genes", "add", &two, "prodigal", &p("two.tsv"), "-q"], "nothing was written");
+    let err = String::from_utf8(gcompress(&["genes", "add", &two, "prodigal", &p("two.tsv"), "--skip-refused", "--refused", &p("refused2.tsv")]).stderr).unwrap();
+    assert!(err.contains(&format!("Skipped 1 genome with refused genes: {acc}")), "{err}");
+    assert!(std::fs::read_to_string(p("refused2.tsv")).unwrap().contains(acc));
+    assert_eq!(text_of(&["list", &two, "--columns", "accession,genes", "--no-header"]), format!("{acc}\t\nGCF_900000002.1\t{n_genes}\n"));
+    ok(&["verify", &two, "-q"]);
     // replaced from the GFF alone, the set keeps its scores
     std::fs::write(p("gff.tsv"), format!("{acc}\t{}\n", file("gff"))).unwrap();
     ok(&["genes", "add", &archive, "prodigal", &p("gff.tsv"), "--replace", "-q"]);

@@ -357,14 +357,15 @@ impl Archive {
     /// One of a genome's gene files as text, rebuilt from its stored genes and its sequence:
     /// "gff" (the caller's GFF: Prodigal's, or NCBI's for a set of the ncbi profile), "genes"
     /// (gene FASTA) or "proteins" (protein FASTA). `set` names the gene set when the archive
-    /// has several.
-    #[pyo3(signature = (accession, kind="proteins", set=None))]
-    fn gene_file(&self, py: Python<'_>, accession: &str, kind: &str, set: Option<&str>) -> PyResult<String> {
+    /// has several. With `caller_gc`, each gene's gc_cont is the gene caller's value, as in
+    /// Prodigal's own files, not the GC of the gene itself (Prodigal's profile).
+    #[pyo3(signature = (accession, kind="proteins", set=None, caller_gc=false))]
+    fn gene_file(&self, py: Python<'_>, accession: &str, kind: &str, set: Option<&str>, caller_gc: bool) -> PyResult<String> {
         use gcompress_core::genes::Want;
         let want = match kind {
-            "gff" => Want { gff: true, fna: false, faa: false },
-            "genes" => Want { gff: false, fna: true, faa: false },
-            "proteins" => Want { gff: false, fna: false, faa: true },
+            "gff" => Want { gff: true, caller_gc, ..Want::NONE },
+            "genes" => Want { fna: true, caller_gc, ..Want::NONE },
+            "proteins" => Want { faa: true, caller_gc, ..Want::NONE },
             _ => return Err(PyValueError::new_err(format!("kind must be gff, genes or proteins, not {kind:?}"))),
         };
         self.id(accession)?;

@@ -135,32 +135,52 @@ pub fn ends_gene(table: u32, c: [u8; 3]) -> bool {
     stop_code(table).is_some_and(|code| amino(code, &c) == b'*')
 }
 
-fn base_index(b: u8) -> Option<usize> {
-    match b {
-        b'T' => Some(0),
-        b'C' => Some(1),
-        b'A' => Some(2),
-        b'G' => Some(3),
-        _ => None,
-    }
+/// The index of a base in TCAG order, the order of the genetic codes' codons; 4 for any other
+/// byte. In this order a base's complement has its index with bit 1 flipped (T-A, C-G).
+static BASE_INDEX: [u8; 256] = {
+    let mut t = [4u8; 256];
+    t[b'T' as usize] = 0;
+    t[b'C' as usize] = 1;
+    t[b'A' as usize] = 2;
+    t[b'G' as usize] = 3;
+    t
+};
+
+/// The index of codon `a b c` in a genetic code; 64 or more if it has an N.
+#[inline(always)]
+fn codon_index(a: u8, b: u8, c: u8) -> usize {
+    let (a, b, c) = (BASE_INDEX[a as usize] as usize, BASE_INDEX[b as usize] as usize, BASE_INDEX[c as usize] as usize);
+    if (a | b | c) & 4 != 0 { 64 } else { a * 16 + b * 4 + c }
 }
+
+/// The index of the minus-strand codon whose bases are `seq[i..i + 3]` on the plus strand.
+#[inline(always)]
+fn minus_codon_index(seq: &[u8], i: usize) -> usize {
+    let (a, b, c) = (BASE_INDEX[seq[i + 2] as usize] as usize, BASE_INDEX[seq[i + 1] as usize] as usize, BASE_INDEX[seq[i] as usize] as usize);
+    if (a | b | c) & 4 != 0 { 64 } else { (a ^ 2) * 16 + (b ^ 2) * 4 + (c ^ 2) }
+}
+
+/// The indices of ATG, GTG and TTG, the start codons.
+const START_INDICES: [usize; 3] = [35, 51, 3];
 
 /// The amino acid of a codon (three bases of a gene's own strand); `X` if it has an N.
+#[inline(always)]
 fn amino(code: &[u8; 64], c: &[u8]) -> u8 {
-    match (base_index(c[0]), base_index(c[1]), base_index(c[2])) {
-        (Some(a), Some(b), Some(d)) => code[a * 16 + b * 4 + d],
-        _ => b'X',
-    }
+    code.get(codon_index(c[0], c[1], c[2])).copied().unwrap_or(b'X')
 }
 
+/// The complement of a base of a contig as gCompress reads it (A, C, G, T or N).
+static COMPLEMENT: [u8; 256] = {
+    let mut t = [b'N'; 256];
+    t[b'A' as usize] = b'T';
+    t[b'C' as usize] = b'G';
+    t[b'G' as usize] = b'C';
+    t[b'T' as usize] = b'A';
+    t
+};
+
 fn complement(b: u8) -> u8 {
-    match b {
-        b'A' => b'T',
-        b'C' => b'G',
-        b'G' => b'C',
-        b'T' => b'A',
-        _ => b'N',
-    }
+    COMPLEMENT[b as usize]
 }
 
 fn is_start(c: &[u8]) -> bool {
@@ -202,16 +222,36 @@ fn seq_id<'a>(source: &str, c: usize, contig: &'a Contig) -> std::borrow::Cow<'a
 /// and of the lines that follow, only the characters from `A` to `z` count, as Prodigal reads
 /// them.
 pub fn contigs_of(fasta: &[u8]) -> Vec<Contig> {
+    // each byte as Prodigal reads it: A, C, G and T in either case as themselves, any other
+    // character from `A` to `z` as N, and the rest dropped (0)
+    static VIEW: [u8; 256] = {
+        let mut t = [0u8; 256];
+        let mut i = b'A' as usize;
+        while i <= b'z' as usize {
+            t[i] = b'N';
+            i += 1;
+        }
+        let mut k = 0;
+        while k < 4 {
+            let b = b"ACGT"[k];
+            t[b as usize] = b;
+            t[b.to_ascii_lowercase() as usize] = b;
+            k += 1;
+        }
+        t
+    };
     let mut out: Vec<Contig> = Vec::new();
-    for line in fasta.split(|&b| b == b'\n') {
+    for line in memchr::memchr_iter(b'\n', fasta).chain([fasta.len()]).scan(0, |from, end| {
+        let line = &fasta[(*from).min(end)..end];
+        *from = end + 1;
+        Some(line)
+    }) {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if let Some(h) = line.strip_prefix(b">") {
             out.push(Contig { header: h.to_vec(), seq: Vec::new() });
         } else if let Some(c) = out.last_mut() {
-            c.seq.extend(line.iter().filter(|b| (b'A'..=b'z').contains(b)).map(|b| match b.to_ascii_uppercase() {
-                x @ (b'A' | b'C' | b'G' | b'T') => x,
-                _ => b'N',
-            }));
+            c.seq.reserve(line.len());
+            c.seq.extend(line.iter().map(|&b| VIEW[b as usize]).filter(|&v| v != 0));
         }
     }
     out
@@ -385,11 +425,11 @@ fn start_candidates(seq: &[u8], s: u64, left_partial: bool, code: &[u8; 64]) -> 
     let mut out = Vec::new();
     let mut i = s as usize - 1 + if left_partial { 0 } else { 3 };
     while i + 3 <= seq.len() {
-        let c = minus_codon(seq, i);
-        if amino(code, &c) == b'*' {
+        let k = minus_codon_index(seq, i);
+        if code.get(k) == Some(&b'*') {
             break;
         }
-        if is_start(&c) {
+        if START_INDICES.contains(&k) {
             out.push(i as u64 + 3);
         }
         i += 3;
@@ -817,10 +857,15 @@ pub struct Want {
     pub gff: bool,
     pub fna: bool,
     pub faa: bool,
+    /// Write each gene's `gc_cont` as its gene caller computed it, not the GC of the gene itself
+    /// (Prodigal's profile; see [`caller_gc`]). The files then differ from those the stored
+    /// checksum is of.
+    pub caller_gc: bool,
 }
 
 impl Want {
-    pub const ALL: Want = Want { gff: true, fna: true, faa: true };
+    pub const ALL: Want = Want { gff: true, fna: true, faa: true, caller_gc: false };
+    pub const NONE: Want = Want { gff: false, fna: false, faa: false, caller_gc: false };
 }
 
 /// The files of one genome's genes.
@@ -899,7 +944,11 @@ pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> 
             if g.genetic_code_attr {
                 let _ = write!(attrs, ";genetic_code={}", tables[c]);
             }
-            let _ = write!(attrs, ";gc_cont={}", gene_gc(&contig.seq, gene.start, gene.end));
+            let gc = match want.caller_gc {
+                true => caller_gc(&contig.seq, gene, g.source.ends_with("-gv")),
+                false => gene_gc(&contig.seq, gene.start, gene.end),
+            };
+            let _ = write!(attrs, ";gc_cont={gc}");
             let strand = if gene.minus { '-' } else { '+' };
             if want.gff {
                 f.gff.extend_from_slice(name);
@@ -1773,6 +1822,32 @@ mod tests {
         assert_eq!(amino(genetic_code(25).unwrap(), b"TGA"), b'G');
         assert_eq!(amino(genetic_code(11).unwrap(), b"ATG"), b'M');
         assert_eq!(amino(genetic_code(11).unwrap(), b"ANG"), b'X');
+    }
+
+    /// The table lookups agree with reading codons base by base: every codon of A, C, G, T and
+    /// N, on both strands.
+    #[test]
+    fn codon_lookups() {
+        let order = b"TCAG";
+        let code = genetic_code(11).unwrap();
+        for a in b"ACGTN" {
+            for b in b"ACGTN" {
+                for c in b"ACGTN" {
+                    let seq = [*a, *b, *c];
+                    let pos = |x: u8| order.iter().position(|&o| o == x);
+                    let want = match (pos(*a), pos(*b), pos(*c)) {
+                        (Some(i), Some(j), Some(k)) => code[i * 16 + j * 4 + k],
+                        _ => b'X',
+                    };
+                    assert_eq!(amino(code, &seq), want);
+                    let minus = minus_codon(&seq, 0);
+                    assert_eq!(code.get(minus_codon_index(&seq, 0)).copied().unwrap_or(b'X'), amino(code, &minus));
+                    assert_eq!(START_INDICES.contains(&minus_codon_index(&seq, 0)), is_start(&minus));
+                }
+            }
+        }
+        let c = contigs_of(b">a\r\nacgtRYn-*.\r\n\nAC\n>b\n>c\nG");
+        assert_eq!(c.iter().map(|c| c.seq.as_slice()).collect::<Vec<_>>(), [&b"ACGTNNNAC"[..], b"", b"G"]);
     }
 
     #[test]
