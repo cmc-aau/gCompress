@@ -41,6 +41,15 @@ sql = ["dep:rusqlite"]
 # the `gcompress` binary
 cli = ["dep:clap", "dep:clap_complete", "dep:log4rs"]
 
+# these tests run the binary (and some of the command-line tests, SQL)
+[[test]]
+name = "cli"
+required-features = ["cli", "sql"]
+
+[[test]]
+name = "stream"
+required-features = ["cli"]
+
 [dev-dependencies]
 tempfile = "3"
 

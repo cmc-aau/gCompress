@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-21 11:38, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-21 11:50, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -34,7 +34,7 @@ reviewed.
 | 4. Queries (7) | 6: Q1–Q5, Q7 | Q6 was measured and dropped |
 | 5. Streaming (5) | S3, S4 (with the format change: 1.5–1.6x on pooled packs), S5; S2 in part | none: R232 is rebuilt with the new literal model ([DESIGN.md](DESIGN.md) §22). S1 is advice on usage, not a change |
 | 6. Features (24) | all 24 | none |
-| 9. Second review (2026-12-21) | E1, E2: decoding about a quarter and encoding about a fifth faster on pooled packs, same format. E3 was measured and not adopted. All 29 bugs, B20–B48, are fixed. E9, U5, U7 and U14 are done, and E11 in part (the index; R232 plans 2.5–3.8x faster, build memory 12–32% lower) | E4–E8, E10, E12, the rest of E11, one compression idea (C1), 12 quality-of-life items (U1–U4, U6, U8–U13) |
+| 9. Second review (2026-12-21) | E1, E2: decoding about a quarter and encoding about a fifth faster on pooled packs, same format. E3 was measured and not adopted. All 29 bugs, B20–B48, are fixed. E9, U5, U7, U13 and U14 are done, and E11 in part (the index; R232 plans 2.5–3.8x faster, build memory 12–32% lower) | E4–E8, E10, E12, the rest of E11, one compression idea (C1), 11 quality-of-life items (U1–U4, U6, U8–U12) |
 
 How far the addressed items were taken:
 
@@ -85,6 +85,8 @@ How far the addressed items were taken:
 - **E9, E11 (the index), U5, U7 and U14**: 101 tests pass and clippy is clean, with Rust 1.100.1;
   Rust 1.91.0 builds the binary. R232's plans are the same as before, and both E11 sets verify
   with the binary before the change.
+- **U13**: 103 tests pass, with and without default features, and clippy is clean on both. A codec
+  constant or the GFF writer changed by hand fails the format test and nothing else.
 
 ## 1. Summary
 
@@ -459,7 +461,7 @@ spread); largest-pack-first scheduling (no faster, 70% more memory); branch-free
 | U10 | **Metadata.** The NULL spellings are fixed and miss GTDB's own `na` (`ncbi_isolate` is `"na"` 425,305 times). `table add` shows inferred types only at debug level. `table list` and `table describe` do not exist (`table schema` does). Booleans are 0/1 in SQL but `t`/`f` in the summary. Exported reals are normalised (`0.10` becomes `0.1`). | agent |
 | U11 | **SQL limits.** A large sort writes temporary files to `/var/tmp` (1.85 GB in the test), although the README says a query cannot write a file. There is no limit on time or memory: a recursive query runs until killed. | agent |
 | U12 | **Python.** No `with` or `close()`, no batch access to genes, `accessions=` rejects a set, a mistyped taxon returns an empty list, a panic surfaces as `PanicException` (not caught by `except Exception`), and the binding's own test is run by nothing and skips tables and genes. | agent |
-| U13 | **Tests.** Nothing pins the on-disk format: with one literal-model constant changed, all 79 tests pass and the binary cannot read existing archives. A small committed archive with expected MD5s would catch it. No command-line test covers genes. `cargo test --no-default-features` fails. The mutation fuzz does not reach the table and gene column parsers (`fuzz_ext.rs` does, and found the overflows of B46). | agent |
+| U13 | **Tests.** Nothing pins the on-disk format: with one literal-model constant changed, all 79 tests pass and the binary cannot read existing archives. A small committed archive with expected MD5s would catch it. No command-line test covers genes. `cargo test --no-default-features` fails. The mutation fuzz does not reach the table and gene column parsers (`fuzz_ext.rs` does, and found the overflows of B46). | agent. **Done**: `tests/data/fixture.gcz` (83 kB; made by `tests/data/make_fixture.sh` from six genomes cut from R232, with soft-masked bases, runs of N, IUPAC letters, a genome stored verbatim, CRLF, a pooled pack, a referencing pack from an append, a metadata table, and Prodigal's and Pyrodigal's genes, gene blob versions 1, 3 and 5) must decode to the 26 MD5s of `tests/data/fixture.tsv`: genomes, gene files and table (`tests/format.rs`). With the literal model's `FLAG_RATE` 5 → 4, every other test passes and this one fails; so it does with one word of the GFF writer changed. `prodigal_genes_add_extract_replace_and_drop` (`tests/cli.rs`) runs `genes add` with Prodigal 2.6.3's own files for one genome, extracts them back, and covers a refused GFF, `--refused`, `--replace` and `genes drop`. `cargo test --no-default-features` passes: the two tests that run the binary require the `cli` feature. The column parsers' fuzz is `tests/fuzz_columns.rs` (B46) |
 | U14 | **Documentation.** The README says R232 has not been rebuilt with the current literal model, shows "Format (v2)" and a sample `info` with container v1. `rust-version = "1.100"` is a pin, not a minimum: 1.91 builds it. `<ARCHIVE>` has no description in any help text. `clap`, `clap_complete` and `log4rs` are dependencies of the library and of the Python wheel, though only the binary uses them. `sql.rs` allows `unsafe` for the whole module where three items need it. | agent. **Done**: the README gives the rebuilt R232 (132.9 GB, then 135.85 GB with genes, in a current `info` sample) and the container-3 format, with the gene blob versions; `rust-version` is `"1.91"`, which Rust 1.91.0 builds (the toolchain file still selects 1.100.1); every `<ARCHIVE>` has help text; `clap`, `clap_complete` and `log4rs` are the default feature `cli`, which the binary requires and the Python module leaves out (its dependency tree has none of them); `sql.rs` allows `unsafe` on its three `unsafe impl`s only |
 
 ### 9.5 Suggested order
@@ -468,5 +470,5 @@ spread); largest-pack-first scheduling (no faster, 70% more memory); branch-free
    a quarter more build time.
 2. The bugs that give wrong results or lose work in ordinary use are fixed: B20, B22, B24–B28, B30, B31, B33.
 3. The cheap guards are in, and so is the rest of §9.1: B21, B23, B29, B32, B34–B48.
-4. U13's format fixture and a genes command-line test, before any further codec change.
+4. U13's format fixture and a genes command-line test, before any further codec change (done).
 5. E4, E5 and U2, which together take hours off an R232 build with genes and its verify.

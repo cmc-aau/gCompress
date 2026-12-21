@@ -16,6 +16,7 @@
 # Benchmarks: results, logs and small genome lists are tracked;
 # inputs, archives, binaries and extracted output are not
 *.gcz
+!/gcompress/tests/data/fixture.gcz
 *.gcz.tmp
 *.bin
 /bench/raw/

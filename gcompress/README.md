@@ -492,6 +492,9 @@ Safety of the files themselves:
   error, not a panic or a huge allocation. `tests/hostile.rs` holds the cases and a mutation fuzz;
   for a longer run, `GCOMPRESS_FUZZ_ITERS=20000 cargo test --test hostile mutation_fuzz` (a debug
   build, so that arithmetic overflow is caught too; `GCOMPRESS_FUZZ_SEED` changes the mutations).
+* `tests/format.rs` pins the format: `tests/data/fixture.gcz`, made by an earlier build, must still
+  decode to the MD5s in `tests/data/fixture.tsv`. After a deliberate format change, make it again
+  with `tests/data/make_fixture.sh` and record the new digests as that script says.
 
 ## Library
 
