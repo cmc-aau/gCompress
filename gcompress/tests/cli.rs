@@ -1357,3 +1357,98 @@ fn sql_time_and_memory_limits() {
     assert_eq!(text_of(&["--max-memory", "0", "sql", &archive, big]), "count(*)\n1000000\n");
     fails(&["sql", &archive, "SELECT 1", "--timeout", "0"], "greater than 0");
 }
+
+/// Review U1 and U8: `build --keep-going` leaves out a missing, a bzip2 and a truncated gzip
+/// input, in packs of their own and in a pooled pack, writes the rest and a genome table of
+/// those left out, which `append` then takes; `build --dry-run` reports every problem a build
+/// would meet before writing, and writes nothing.
+#[test]
+fn keep_going_and_a_dry_run_that_checks() {
+    use std::io::Write as _;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let expected = write_genomes(d, 0..12, "genomes.tsv");
+    std::fs::remove_file(p("GCF_000000003.1.fna")).unwrap();
+    std::fs::write(p("GCF_000000008.1.fna"), b"BZh91AY&SY not really bzip2").unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+    gz.write_all(&expected["GCF_000000010.1"]).unwrap();
+    let gz = gz.finish().unwrap();
+    std::fs::write(p("GCF_000000010.1.fna"), &gz[..gz.len() / 2]).unwrap();
+    let err = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
+
+    // the dry run: every problem, the plan, nothing written
+    let dry = gcompress(&["build", "-g", &p("genomes.tsv"), "-o", &p("missing_dir/a.gcz"), "--table", &format!("meta={}", p("no_table.tsv")), "--dry-run"]);
+    let e = err(&dry);
+    assert!(!dry.status.success() && e.contains("the dry run found 3 problems"), "{e}");
+    assert!(e.contains("output: cannot write") && e.contains("tables and genes:") && e.contains("input files: 2 input file(s) cannot be read"), "{e}");
+    assert!(!String::from_utf8_lossy(&dry.stdout).is_empty(), "the plan is printed");
+    assert!(!d.join("missing_dir").exists());
+    // (a truncated gzip is found only when it is read)
+    assert!(!e.contains("GCF_000000010.1"), "{e}");
+
+    for (name, pack_args) in [("own.gcz", vec!["--min-pack-bases", "1", "--max-pack-bases", "1"]), ("pooled.gcz", vec![])] {
+        let archive = p(name);
+        let g = p("genomes.tsv");
+        let mut args = vec!["build", "-g", &g, "-o", &archive, "--keep-going", "-t", "3"];
+        args.extend(pack_args.iter().copied());
+        let out = gcompress(&args);
+        let e = err(&out);
+        assert!(out.status.code() == Some(1) && e.contains("3 genomes could not be read and were left out") && e.contains(".failed.tsv"), "{e}");
+        let listed = text_of(&["list", &archive]);
+        assert_eq!(listed.lines().count(), 9, "{listed}");
+        assert!(!listed.contains("GCF_000000003.1") && !listed.contains("GCF_000000008.1") && !listed.contains("GCF_000000010.1"));
+        ok(&["verify", &archive, "-q"]);
+        let failed = std::fs::read_to_string(format!("{archive}.failed.tsv")).unwrap();
+        assert_eq!(failed.lines().map(|l| l.split('\t').next().unwrap()).collect::<Vec<_>>(), ["GCF_000000003.1", "GCF_000000008.1", "GCF_000000010.1"]);
+        // fixed, they are appended from that list
+        for acc in ["GCF_000000003.1", "GCF_000000008.1", "GCF_000000010.1"] {
+            std::fs::write(p(&format!("{acc}.fna")), &expected[acc]).unwrap();
+        }
+        ok(&["append", &archive, "-g", &format!("{archive}.failed.tsv"), "-q"]);
+        assert_eq!(text_of(&["list", &archive]).lines().count(), 12);
+        ok(&["verify", &archive, "-q"]);
+        for (acc, data) in &expected {
+            assert_eq!(&ok(&["extract", &archive, "--genome", acc, "-c", "-q"]), data, "{acc}");
+        }
+        // broken again for the next round
+        std::fs::remove_file(p("GCF_000000003.1.fna")).unwrap();
+        std::fs::write(p("GCF_000000008.1.fna"), b"BZh91AY&SY not really bzip2").unwrap();
+        std::fs::write(p("GCF_000000010.1.fna"), &gz[..gz.len() / 2]).unwrap();
+    }
+    fails(&["build", "-g", &p("genomes.tsv"), "-o", &p("x.gcz"), "--keep-going", "--dry-run"], "--keep-going applies to a build that writes");
+}
+
+/// Review E6: an in-place change leaves no side file when it finishes; one left by a change
+/// that was killed names the footer in use, and a wrong one is not trusted.
+#[test]
+fn the_side_file_of_an_unfinished_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    write_genomes(d, 0..6, "genomes.tsv");
+    let archive = p("a.gcz");
+    ok(&["build", "-g", &p("genomes.tsv"), "-o", &archive, "-q"]);
+    std::fs::write(p("t.tsv"), "accession\tx\nGCF_000000001.1\t1\n").unwrap();
+    ok(&["table", "add", &archive, "t", &p("t.tsv"), "-q"]);
+    let mark = format!("{archive}.appending");
+    assert!(!Path::new(&mark).exists());
+    let end = std::fs::metadata(&archive).unwrap().len();
+    let listed = text_of(&["list", &archive]);
+    // a killed append: bytes after the footer, among them something that looks like a footer
+    let mut tail = vec![7u8; 3 << 20];
+    tail[1000..1008].copy_from_slice(b"GCZFOOT1");
+    let mut f = std::fs::OpenOptions::new().append(true).open(&archive).unwrap();
+    std::io::Write::write_all(&mut f, &tail).unwrap();
+    drop(f);
+    for content in [format!("{end}\n"), "12345\n".to_string(), "nonsense".to_string()] {
+        std::fs::write(&mark, &content).unwrap();
+        let out = gcompress(&["list", &archive]);
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout) == listed, "{content}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("ignoring {} bytes", 3 << 20)), "{content}");
+    }
+    let rep = gcompress(&["repair", &archive]);
+    assert!(rep.status.success() && String::from_utf8_lossy(&rep.stderr).contains("removed"), "{}", String::from_utf8_lossy(&rep.stderr));
+    assert!(!Path::new(&mark).exists());
+    assert_eq!(std::fs::metadata(&archive).unwrap().len(), end);
+}

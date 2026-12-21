@@ -390,13 +390,13 @@ fn encode_symbols(s: &[u8], tokens: &[Token], p: &MatchParams, blocks: &Blocks) 
             ti += 1;
             if pos == be {
                 // empty tail token of this block
-                debug_assert!(t.m.is_none() && t.lits == 0);
+                debug_assert!(t.m().is_none() && t.lits() == 0);
                 break;
             }
             c.cat = 0;
-            m.lits[lctx].code(&mut c, t.lits);
+            m.lits[lctx].code(&mut c, t.lits());
             c.cat = 1;
-            for _ in 0..t.lits {
+            for _ in 0..t.lits() {
                 let sym = s[pos];
                 let pr = if m.lit.wants_pred() { predict(s, &cache, pos) } else { 4 };
                 m.lit.encode(&mut c, hist, pr, sym);
@@ -404,11 +404,11 @@ fn encode_symbols(s: &[u8], tokens: &[Token], p: &MatchParams, blocks: &Blocks) 
                 pos += 1;
             }
             if pos == be {
-                debug_assert!(t.m.is_none());
+                debug_assert!(t.m().is_none());
                 break;
             }
-            let (mt, kind) = t.m.expect("token stream ends early");
-            code_match(&mut c, &mut m, &cache, pos as u64, t.lits == 0, lctx, mins, Some((mt, kind))).expect("encoder match");
+            let (mt, kind) = t.m().expect("token stream ends early");
+            code_match(&mut c, &mut m, &cache, pos as u64, t.lits() == 0, lctx, mins, Some((mt, kind))).expect("encoder match");
             cache.push(Diag::of(&mt, pos as u64));
             if mt.len == 0 {
                 m.lit.after_jump();
@@ -1157,19 +1157,24 @@ mod tests {
     /// than decoded at minutes of CPU per MB (review B46).
     #[test]
     fn hostile_zero_length_tokens() {
+        assert_eq!(std::mem::size_of::<Token>(), 20);
+        for t in [None, Some((Match { rc: true, ref_start: u32::MAX as u64 - 1, len: 7 }, Kind::Rep(3))), Some((Match { rc: false, ref_start: 0, len: 0 }, Kind::Near(-65536))), Some((Match { rc: true, ref_start: 9, len: 1 << 31 }, Kind::Far))] {
+            let tok = Token::new(u32::MAX as u64, t);
+            assert_eq!((tok.lits(), tok.m()), (u32::MAX as u64, t));
+        }
         let mut seed = 1u64;
         let s: Vec<u8> = (0..400).map(|_| (rng(&mut seed) % 4) as u8).collect();
         let p = MatchParams::default();
         let blocks = Blocks::single();
         let mut tokens = vec![
-            Token { lits: 100, m: Some((Match { rc: false, ref_start: 50, len: 0 }, Kind::Far)) },
-            Token { lits: 0, m: Some((Match { rc: false, ref_start: 40, len: 0 }, Kind::Near(10))) },
+            Token::new(100, Some((Match { rc: false, ref_start: 50, len: 0 }, Kind::Far))),
+            Token::new(0, Some((Match { rc: false, ref_start: 40, len: 0 }, Kind::Near(10)))),
         ];
         for i in 0..100_000 {
             // back to the diagonal that is second in the cache
-            tokens.push(Token { lits: 0, m: Some((Match { rc: false, ref_start: if i % 2 == 0 { 50 } else { 40 }, len: 0 }, Kind::Rep(1))) });
+            tokens.push(Token::new(0, Some((Match { rc: false, ref_start: if i % 2 == 0 { 50 } else { 40 }, len: 0 }, Kind::Rep(1)))));
         }
-        tokens.push(Token { lits: 300, m: None });
+        tokens.push(Token::new(300, None));
         let (coded, _) = encode_symbols(&s, &tokens, &p, &blocks);
         let mut exc = Writer::new();
         exc.uvar(0);

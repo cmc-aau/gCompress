@@ -151,7 +151,9 @@ enum TableCmd {
     Drop(TableDropArgs),
     /// Write a table as TSV
     Export(TableExportArgs),
-    /// List the tables, or the columns of one with their types
+    /// List the tables, or the columns of one with their types (also `table list` and
+    /// `table describe`)
+    #[command(visible_aliases = ["list", "describe"])]
     Schema(TableSchemaArgs),
 }
 
@@ -172,7 +174,7 @@ struct TableAddArgs {
     #[arg(long, value_delimiter = ',', value_name = "COLUMN=TYPE", value_parser = parse_type)]
     types: Vec<(String, ColType)>,
     /// Also read this value as missing, in every column (repeatable), e.g. --null unknown.
-    /// Empty cells, none, NA and N/A always are
+    /// Empty cells, NA, N/A, na, n/a, and none and null in any case always are
     #[arg(long = "null", value_name = "VALUE")]
     nulls: Vec<String>,
     /// Replace the table of this name
@@ -483,7 +485,13 @@ struct BuildArgs {
     /// With --genes, keep Prodigal's scores
     #[arg(long, requires = "genes")]
     gene_scores: bool,
-    /// Only print the packing plan
+    /// Leave out a genome whose input file cannot be read (missing, unreadable, truncated
+    /// gzip, bzip2 or xz) and build the rest; the genomes left out are written to
+    /// OUTPUT.failed.tsv, a genome table for `append`, and the exit status is 1
+    #[arg(long)]
+    keep_going: bool,
+    /// Write nothing: check what a build checks before it writes (the output path, the
+    /// tables, the genes table, pack sizes and every input file) and print the packing plan
     #[arg(long)]
     dry_run: bool,
     /// Decode each pack right after encoding it and check every genome against its input
@@ -667,6 +675,34 @@ fn open_archive(path: &std::path::Path) -> Result<std::mem::ManuallyDrop<Arc<Arc
     Ok(std::mem::ManuallyDrop::new(Arc::new(ar)))
 }
 
+/// The accessions of a selection made only of `--genome` and `--list` (not `--list -`, which
+/// can be read once only), normalised; `None` for any other selection.
+fn accessions_only(sel: &Selection) -> Result<Option<Vec<String>>> {
+    if sel.all || !sel.taxon.is_empty() || sel.sql.is_some() || sel.where_.is_some() || sel.list.as_ref().is_some_and(|p| p.as_os_str() == "-") || (sel.genome.is_empty() && sel.list.is_none()) {
+        return Ok(None);
+    }
+    let mut accs: Vec<String> = sel.genome.iter().map(|a| gcompress::catalog::normalize_accession(a).to_string()).collect();
+    if let Some(p) = &sel.list {
+        accs.extend(read_accessions(p)?);
+    }
+    Ok(Some(accs))
+}
+
+/// Open an archive for a command that reads only the genomes `wanted` names (review E7): only
+/// those genomes are parsed from the catalogue. If one of them is not in the archive, it is
+/// opened whole, for the suggestions of what was meant, unless `misses_ok`.
+fn open_archive_for(path: &std::path::Path, wanted: Option<Vec<String>>, misses_ok: bool) -> Result<std::mem::ManuallyDrop<Arc<Archive>>> {
+    let Some(wanted) = wanted else { return open_archive(path) };
+    let set: std::collections::HashSet<&str> = wanted.iter().map(|a| a.as_str()).filter(|a| !a.is_empty()).collect();
+    let mut ar = Archive::open_only(path, &set)?;
+    log::debug!("Read {} of the {} genomes named from the catalogue.", ar.catalog.genomes.len(), set.len());
+    if ar.catalog.genomes.len() < set.len() && !misses_ok {
+        return open_archive(path);
+    }
+    ar.max_memory = max_memory();
+    Ok(std::mem::ManuallyDrop::new(Arc::new(ar)))
+}
+
 #[derive(Args)]
 struct TaxaArgs {
     /// The archive (.gcz)
@@ -831,6 +867,9 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
     if !a.dry_run {
         check_writable_output(&a.output, Some(a.force))?;
     }
+    if a.keep_going && a.dry_run {
+        bail!("--keep-going applies to a build that writes; --dry-run writes nothing");
+    }
     info!("Reading genome table from file:");
     let genomes = read_genomes_tsv(&a.genomes)?;
     let est: u64 = genomes.iter().map(|g| g.est_bases).sum();
@@ -845,27 +884,13 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
     let packs = plan_packs(&genomes, order.as_ref(), &popts);
     info!("Planned {} packs (min {} / max {} bases).", commas(packs.len() as u64), a.min_pack_bases, a.max_pack_bases);
     if a.dry_run {
-        let mut out = std::io::stdout().lock();
-        for (i, p) in packs.iter().enumerate() {
-            let b: u64 = p.iter().map(|&g| genomes[g].est_bases).sum();
-            let first = &genomes[p[0]].taxonomy;
-            let last = &genomes[*p.last().unwrap()].taxonomy;
-            writeln!(out, "{i}\t{}\t{b}\t{}\t{}", p.len(), first.rsplit(';').next().unwrap_or(""), last.rsplit(';').next().unwrap_or(""))?;
-        }
-        return Ok(());
+        return build_dry_run(&a, &genomes, &packs);
     }
     if a.output.exists() && !a.force {
         bail!("{} already exists; use --force to replace it", a.output.display());
     }
     // tables are read first: a bad table should not cost a build
-    let known: std::collections::HashSet<String> = genomes.iter().map(|g| gcompress::catalog::normalize_accession(&g.accession).to_string()).collect();
-    // a table's rows are stored in catalogue order: the order of the packs planned
-    let planned: HashMap<&str, u64> = packs.iter().flatten().enumerate().map(|(i, &g)| (gcompress::catalog::normalize_accession(&genomes[g].accession), i as u64)).collect();
-    let tables = read_table_args(&a.table, &|acc| planned.get(acc).copied())?;
-    let gene_rows = match &a.genes {
-        Some((set, file)) => Some(read_genes_arg(set, file, a.gene_scores, &|acc| known.contains(acc), None)?),
-        None => None,
-    };
+    let (tables, gene_rows) = build_tables_and_genes(&a, &genomes, &packs)?;
     let seq_codec = if a.seq_codec == "zstd" { SeqCodec::Zstd } else { SeqCodec::Gseq };
     if seq_codec == SeqCodec::Gseq {
         check_pack_sizes(&genomes, &packs, &[])?;
@@ -884,7 +909,7 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
         if a.representatives.is_some() { " representatives=first" } else { "" }
     );
     info!("Encoding {} packs{}.", commas(packs.len() as u64), if a.verify { ", checking each against its input" } else { "" });
-    let s = build_archive(&genomes, &packs, &a.output, &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables, force: a.force })?;
+    let s = build_archive(&genomes, &packs, &a.output, &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables, force: a.force, keep_going: a.keep_going })?;
 
     info!("Wrote {}:", a.output.display());
     info!(
@@ -899,10 +924,84 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
     for (i, name) in STREAM_NAMES.iter().enumerate() {
         info!(" - stream {:4}: {:>15} -> {:>13} bytes", name, s.stream_raw[i], s.stream_comp[i]);
     }
-    if let (Some((set, file)), Some(rows)) = (&a.genes, gene_rows) {
+    // the genomes left out by --keep-going: their genes too, and a genome table to append them
+    let left_out: std::collections::HashSet<&str> = s.failed.iter().map(|&(gi, _)| gcompress::catalog::normalize_accession(&genomes[gi].accession)).collect();
+    if let (Some((set, file)), Some(mut rows)) = (&a.genes, gene_rows) {
+        rows.retain(|r| !left_out.contains(gcompress::catalog::normalize_accession(&r.accession)));
         add_genes_from(&a.output, set, file, &rows, a.gene_scores.then_some(true), false, None, gcompress::genes::PROFILE_PRODIGAL, false)
             .with_context(|| format!("{} was built, without genes; `gcompress genes add` can add them once they fit", a.output.display()))?;
     }
+    if !s.failed.is_empty() {
+        let mut list = a.output.as_os_str().to_owned();
+        list.push(".failed.tsv");
+        let list = PathBuf::from(list);
+        let mut text = String::new();
+        for (k, &(gi, ref why)) in s.failed.iter().enumerate() {
+            let g = &genomes[gi];
+            text.push_str(&format!("{}\t{}\t{}\n", g.accession, g.path, g.taxonomy));
+            if k < gcompress::catalog::MISSES_SHOWN {
+                warn!("Left out: {why}.");
+            }
+        }
+        if s.failed.len() > gcompress::catalog::MISSES_SHOWN {
+            warn!("... and {} more left out.", commas((s.failed.len() - gcompress::catalog::MISSES_SHOWN) as u64));
+        }
+        std::fs::write(&list, text).with_context(|| format!("writing {}", list.display()))?;
+        bail!(
+            "{} could not be read and {} left out of {} (--keep-going); they are listed in {}, which `gcompress append {} -g {}` takes once their files are fixed",
+            plural(s.failed.len() as u64, "genome", "genomes"),
+            if s.failed.len() == 1 { "was" } else { "were" },
+            a.output.display(),
+            list.display(),
+            a.output.display(),
+            list.display()
+        );
+    }
+    Ok(())
+}
+
+/// The tables and the genes table of a build, read and checked against the genomes planned.
+#[allow(clippy::type_complexity)]
+fn build_tables_and_genes(a: &BuildArgs, genomes: &[gcompress::plan::InputGenome], packs: &[Vec<usize>]) -> Result<(Vec<NewTable>, Option<Vec<gcompress::genes::GeneRow>>)> {
+    let known: std::collections::HashSet<&str> = genomes.iter().map(|g| gcompress::catalog::normalize_accession(&g.accession)).collect();
+    // a table's rows are stored in catalogue order: the order of the packs planned
+    let planned: HashMap<&str, u64> = packs.iter().flatten().enumerate().map(|(i, &g)| (gcompress::catalog::normalize_accession(&genomes[g].accession), i as u64)).collect();
+    let tables = read_table_args(&a.table, &|acc| planned.get(acc).copied())?;
+    let gene_rows = match &a.genes {
+        Some((set, file)) => Some(read_genes_arg(set, file, a.gene_scores, &|acc| known.contains(acc), None)?),
+        None => None,
+    };
+    Ok((tables, gene_rows))
+}
+
+/// `build --dry-run` (review U8): every check a build makes before it writes, each reported,
+/// then the packing plan on stdout: pack, genomes, bases, first and last species.
+fn build_dry_run(a: &BuildArgs, genomes: &[gcompress::plan::InputGenome], packs: &[Vec<usize>]) -> Result<()> {
+    let mut problems = 0;
+    let mut check = |what: &str, r: Result<()>| {
+        if let Err(e) = r {
+            error!("{what}: {e:#}");
+            problems += 1;
+        }
+    };
+    check("output", check_writable_output(&a.output, Some(a.force)));
+    check("tables and genes", build_tables_and_genes(a, genomes, packs).map(|_| ()));
+    if a.seq_codec != "zstd" {
+        check("pack sizes", check_pack_sizes(genomes, packs, &[]));
+    }
+    check("input files", check_inputs(genomes));
+    let mut out = std::io::stdout().lock();
+    for (i, p) in packs.iter().enumerate() {
+        let b: u64 = p.iter().map(|&g| genomes[g].est_bases).sum();
+        let first = &genomes[p[0]].taxonomy;
+        let last = &genomes[*p.last().unwrap()].taxonomy;
+        writeln!(out, "{i}\t{}\t{b}\t{}\t{}", p.len(), first.rsplit(';').next().unwrap_or(""), last.rsplit(';').next().unwrap_or(""))?;
+    }
+    out.flush()?;
+    if problems > 0 {
+        bail!("the dry run found {}; nothing was written", plural(problems, "problem (above)", "problems (above)"));
+    }
+    info!("The dry run found no problems: the output can be written, and every input file, table and gene file read.");
     Ok(())
 }
 
@@ -1037,8 +1136,16 @@ fn read_table(name: &str, files: &[PathBuf], key: Option<&str>, types: &[(String
     for (column, why) in &rep.notes {
         warn!("Table {name}, column {column}: {why}.");
     }
-    let types: Vec<String> = t.entry.columns.iter().skip(1).map(|c| format!("{} {}", c.name, c.ty.name())).collect();
-    log::debug!("Table {name}: {}", types.join(", "));
+    // the inferred types, by type (review U10): a column read as text by surprise shows here
+    let mut by_type: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for c in t.entry.columns.iter().skip(1) {
+        by_type.entry(c.ty.name()).or_default().push(&c.name);
+    }
+    for (ty, cols) in &by_type {
+        let shown: Vec<&str> = cols.iter().take(12).copied().collect();
+        let more = if cols.len() > shown.len() { format!(", and {} more", cols.len() - shown.len()) } else { String::new() };
+        info!(" - {}: {}{more}", plural(cols.len() as u64, &format!("{ty} column"), &format!("{ty} columns")), shown.join(", "));
+    }
     Ok(t)
 }
 
@@ -1098,8 +1205,21 @@ fn extract_regions(ar: &Archive, a: &ExtractArgs) -> Result<()> {
 
 fn cmd_extract(a: ExtractArgs) -> Result<()> {
     let t0 = Instant::now();
-    let ar = open_archive(&a.archive)?;
-    if !a.region.is_empty() || a.regions.is_some() {
+    let regions = !a.region.is_empty() || a.regions.is_some();
+    let wanted = match regions {
+        // the accessions of the regions; a region that does not parse is reported later
+        true if a.regions.as_ref().is_none_or(|p| p.as_os_str() != "-") => {
+            let mut specs = a.region.clone();
+            if let Some(p) = &a.regions {
+                specs.extend(read_accessions(p)?);
+            }
+            Some(specs.iter().filter_map(|s| s.parse::<gcompress::archive::Region>().ok()).map(|r| gcompress::catalog::normalize_accession(&r.accession).to_string()).collect())
+        }
+        true => None,
+        false => accessions_only(&a.sel)?,
+    };
+    let ar = open_archive_for(&a.archive, wanted, regions)?;
+    if regions {
         if let Some(sep) = &a.tag_headers {
             if sep.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 bail!("--tag-headers: the separator must not contain whitespace (the accession would no longer be part of the sequence name)");
@@ -1455,7 +1575,9 @@ fn list_contigs(ar: &Archive, ids: &[u32], out: &mut impl Write) -> Result<()> {
 }
 
 fn cmd_list(a: ListArgs) -> Result<()> {
-    let ar = open_archive(&a.archive)?;
+    // a stored table's column needs the whole genome table
+    let tables = a.columns.iter().any(|n| !CATALOG_COLUMNS.iter().any(|c| c.0 == n.trim()));
+    let ar = open_archive_for(&a.archive, if tables { None } else { accessions_only(&a.sel)? }, false)?;
     let (ids, n_missing) = select(&ar, &a.sel, true)?;
     if n_missing > 0 {
         bail!("{n_missing} requested taxa or accessions not found in the archive");
@@ -2774,7 +2896,7 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         &fresh,
         &packs,
         &refs,
-        &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables: Vec::new(), force: false },
+        &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables: Vec::new(), force: false, keep_going: false },
         &aopts,
     )?;
     warn_not_found(&s);

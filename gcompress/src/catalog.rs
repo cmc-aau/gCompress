@@ -111,6 +111,30 @@ pub fn pack_sections(sections: &[(u8, u64, Vec<u8>)]) -> Result<Vec<u8>> {
     Ok(w.buf)
 }
 
+/// The gene set directory, stored as `z` with `items` sets, of a catalogue of `n_packs` packs.
+fn read_gene_dir(items: u64, z: &[u8], n_packs: usize) -> Result<Vec<GeneSet>> {
+    let raw = unzstd(z)?;
+    let mut r = Reader::new(&raw);
+    // a set takes 9 bytes at least
+    if items == 0 || items > (raw.len() / 9) as u64 {
+        bail!("catalogue gene set directory holds fewer entries than it claims");
+    }
+    let sets = crate::genes::read_sets(&mut r, items)?;
+    if !r.is_empty() {
+        bail!("trailing bytes in catalogue gene set directory");
+    }
+    let mut names = std::collections::HashSet::new();
+    for s in &sets {
+        if !names.insert(s.name.as_str()) {
+            bail!("catalogue names gene set {} twice", s.name);
+        }
+        if let Some(b) = s.blobs.iter().find(|b| b.pack as usize >= n_packs) {
+            bail!("gene set {}: a blob of pack {} out of range", s.name, b.pack);
+        }
+    }
+    Ok(sets)
+}
+
 /// Decompress one zstd section, refusing one that grows beyond [`MAX_SECTION_BYTES`].
 fn unzstd(data: &[u8]) -> Result<Vec<u8>> {
     use std::io::Read;
@@ -212,9 +236,26 @@ impl Catalog {
 
     /// Read a catalogue as stored in an archive, in any version.
     pub fn from_stored(data: &[u8]) -> Result<Catalog> {
+        Self::from_stored_with(data, None)
+    }
+
+    /// [`Self::from_stored`] keeping only the genomes whose (normalised) accessions are in
+    /// `only`, in catalogue order, and the taxa they use (review E7). The other entries are
+    /// read but not built: a point lookup in R232 takes a third of the time and memory. Genome
+    /// ids are those of this partial table, so such a catalogue is for reading those genomes and
+    /// must never be written back. Packs, tables and gene sets are all there.
+    pub fn from_stored_only(data: &[u8], only: &std::collections::HashSet<&str>) -> Result<Catalog> {
+        Self::from_stored_with(data, Some(only))
+    }
+
+    fn from_stored_with(data: &[u8], only: Option<&std::collections::HashSet<&str>>) -> Result<Catalog> {
         if !data.starts_with(CATALOG_MAGIC) {
             // versions 1 and 2: one zstd frame over the record stream
-            return Catalog::deserialize(&zstd::stream::decode_all(data).context("decompressing the catalogue")?);
+            let mut c = Catalog::deserialize(&zstd::stream::decode_all(data).context("decompressing the catalogue")?)?;
+            if let Some(only) = only {
+                c.keep_only(only);
+            }
+            return Ok(c);
         }
         let mut r = Reader::new(data);
         r.fixed(4)?;
@@ -318,6 +359,9 @@ impl Catalog {
         // on a machine with many cores, spreading them over all the threads costs more in the
         // allocator than it saves.
         const TASKS: usize = 12;
+        if let Some(only) = only {
+            return c.parse_only(only, &raw, &sections, n_taxa_sec, gene_sec, table_sec);
+        }
         let taxa: Vec<Vec<String>> = (2..2 + n_taxa_sec)
             .into_par_iter()
             .with_min_len(n_taxa_sec.div_ceil(TASKS).max(1))
@@ -346,7 +390,13 @@ impl Catalog {
             rest = tail;
         }
         let (n_taxa, n_packs) = (c.taxa.len(), c.packs.len());
-        slices.into_par_iter().enumerate().with_min_len(n_gen_sec.div_ceil(TASKS).max(1)).try_for_each(|(k, out)| -> Result<()> {
+        // the gene set directory is read beside the genome table (review E7): it needs only
+        // the pack count
+        let parse_genes = || match gene_sec {
+            Some((items, z)) => read_gene_dir(items, z, n_packs),
+            None => Ok(Vec::new()),
+        };
+        let parse_genomes = || slices.into_par_iter().enumerate().with_min_len(n_gen_sec.div_ceil(TASKS).max(1)).try_for_each(|(k, out)| -> Result<()> {
             let mut r = Reader::new(&raw[2 + n_taxa_sec + k]);
             let n = out.len();
             let lens: Vec<usize> = (0..n).map(|_| r.count(1)).collect::<Result<_>>()?;
@@ -384,8 +434,18 @@ impl Catalog {
                 }
             }
             Ok(())
-        })?;
+        });
+        let (parsed, gene_sets) = rayon::join(parse_genomes, parse_genes);
+        parsed?;
+        c.gene_sets = gene_sets?;
         c.genomes = genomes;
+        c.read_tables(table_sec)?;
+        Ok(c)
+    }
+
+    /// The table directory, if the catalogue has one.
+    fn read_tables(&mut self, table_sec: Option<(u64, &[u8])>) -> Result<()> {
+        let c = self;
         if let Some((items, z)) = table_sec {
             let raw = unzstd(z)?;
             let mut r = Reader::new(&raw);
@@ -404,28 +464,108 @@ impl Catalog {
                 bail!("catalogue names table {} twice", t.name);
             }
         }
-        if let Some((items, z)) = gene_sec {
-            let raw = unzstd(z)?;
-            let mut r = Reader::new(&raw);
-            // a set takes 9 bytes at least
-            if items == 0 || items > (raw.len() / 9) as u64 {
-                bail!("catalogue gene set directory holds fewer entries than it claims");
+        Ok(())
+    }
+
+    /// The rest of [`Self::from_stored_only`], after the head and the packs: the genomes of
+    /// `only` and their taxa, then the tables and gene sets.
+    fn parse_only(
+        mut self,
+        only: &std::collections::HashSet<&str>,
+        raw: &[Vec<u8>],
+        sections: &[(u8, u64, &[u8])],
+        n_taxa_sec: usize,
+        gene_sec: Option<(u64, &[u8])>,
+        table_sec: Option<(u64, &[u8])>,
+    ) -> Result<Catalog> {
+        // the taxa as slices of the sections; only those used become strings
+        let mut taxa: Vec<&str> = Vec::new();
+        for i in 2..2 + n_taxa_sec {
+            let mut r = Reader::new(&raw[i]);
+            for _ in 0..sections[i].1 {
+                taxa.push(std::str::from_utf8(r.bytes()?)?);
             }
-            c.gene_sets = crate::genes::read_sets(&mut r, items)?;
             if !r.is_empty() {
-                bail!("trailing bytes in catalogue gene set directory");
-            }
-            let mut names = std::collections::HashSet::new();
-            for s in &c.gene_sets {
-                if !names.insert(s.name.as_str()) {
-                    bail!("catalogue names gene set {} twice", s.name);
-                }
-                if let Some(b) = s.blobs.iter().find(|b| b.pack as usize >= c.packs.len()) {
-                    bail!("gene set {}: a blob of pack {} out of range", s.name, b.pack);
-                }
+                bail!("trailing bytes in catalogue taxonomy");
             }
         }
-        Ok(c)
+        let n_packs = self.packs.len();
+        let chunks: Vec<Vec<GenomeEntry>> = (2 + n_taxa_sec..sections.len())
+            .into_par_iter()
+            .map(|i| -> Result<Vec<GenomeEntry>> {
+                let mut r = Reader::new(&raw[i]);
+                let n = sections[i].1 as usize;
+                let lens: Vec<usize> = (0..n).map(|_| r.count(1)).collect::<Result<_>>()?;
+                let mut hits: Vec<(usize, GenomeEntry)> = Vec::new();
+                for (k, &len) in lens.iter().enumerate() {
+                    let a = std::str::from_utf8(r.fixed(len)?)?;
+                    if only.contains(a) {
+                        hits.push((k, GenomeEntry { accession: a.to_string(), ..Default::default() }));
+                    }
+                }
+                // each column is read through, and kept for the hits
+                let mut column = |set: &mut dyn FnMut(&mut GenomeEntry, u64), wide: bool| -> Result<()> {
+                    let mut h = hits.iter_mut().peekable();
+                    for k in 0..n {
+                        let v = if wide { r.uvar()? } else { r.u32()? as u64 };
+                        if let Some((_, g)) = h.next_if(|(at, _)| *at == k) {
+                            set(g, v);
+                        }
+                    }
+                    Ok(())
+                };
+                column(&mut |g, v| g.taxon = v as u32, false)?;
+                column(&mut |g, v| g.pack = v as u32, false)?;
+                column(&mut |g, v| g.index = v as u32, false)?;
+                column(&mut |g, v| g.raw_size = v, true)?;
+                column(&mut |g, v| g.seq_len = v, true)?;
+                column(&mut |g, v| g.n_records = v as u32, false)?;
+                let flags = r.fixed(n)?;
+                let md5 = r.fixed(16 * n)?;
+                if !r.is_empty() {
+                    bail!("trailing bytes in catalogue genome table");
+                }
+                for (k, g) in hits.iter_mut() {
+                    g.raw_mode = flags[*k] != 0;
+                    g.md5.copy_from_slice(&md5[16 * *k..16 * *k + 16]);
+                    if g.taxon as usize >= taxa.len() || g.pack as usize >= n_packs {
+                        bail!("catalogue entry out of range for {}", g.accession);
+                    }
+                }
+                Ok(hits.into_iter().map(|(_, g)| g).collect())
+            })
+            .collect::<Result<_>>()?;
+        self.genomes = chunks.into_iter().flatten().collect();
+        let mut used = vec![u32::MAX; taxa.len()];
+        for g in &mut self.genomes {
+            let t = g.taxon as usize;
+            if used[t] == u32::MAX {
+                used[t] = self.taxa.len() as u32;
+                self.taxa.push(taxa[t].to_string());
+            }
+            g.taxon = used[t];
+        }
+        self.read_tables(table_sec)?;
+        if let Some((items, z)) = gene_sec {
+            self.gene_sets = read_gene_dir(items, z, n_packs)?;
+        }
+        Ok(self)
+    }
+
+    /// Keep only the genomes of `only` and the taxa they use (see [`Self::from_stored_only`]).
+    fn keep_only(&mut self, only: &std::collections::HashSet<&str>) {
+        self.genomes.retain(|g| only.contains(g.accession.as_str()));
+        let mut used = vec![u32::MAX; self.taxa.len()];
+        let mut kept = Vec::new();
+        for g in &mut self.genomes {
+            let t = g.taxon as usize;
+            if used[t] == u32::MAX {
+                used[t] = kept.len() as u32;
+                kept.push(std::mem::take(&mut self.taxa[t]));
+            }
+            g.taxon = used[t];
+        }
+        self.taxa = kept;
     }
 
     fn check_references(&self) -> Result<()> {
@@ -914,6 +1054,39 @@ mod tests {
                 assert!(Catalog::from_stored(&stored[..cut.min(stored.len() - 1)]).is_err(), "{n} genomes cut at {cut}");
             }
         }
+    }
+
+    /// Review E7: a partial catalogue holds exactly the genomes asked for, in catalogue
+    /// order, as the whole one has them, with their taxa; the rest as the whole one has it.
+    #[test]
+    fn a_partial_catalogue_holds_the_genomes_asked_for() {
+        let mut c = sample(2 * GENOME_CHUNK + 77);
+        c.gene_sets = vec![GeneSet { name: "g".into(), profile: crate::genes::PROFILE_PRODIGAL, blobs: vec![crate::genes::BlobRef { pack: 3, slots: 2, ..Default::default() }], ..Default::default() }];
+        let stored = c.to_stored().unwrap();
+        let whole = Catalog::from_stored(&stored).unwrap();
+        let picks = [0, 1, 5, GENOME_CHUNK - 1, GENOME_CHUNK, GENOME_CHUNK + 3, 2 * GENOME_CHUNK + 76];
+        let mut asked: Vec<&str> = picks.iter().rev().map(|&i| c.genomes[i].accession.as_str()).collect();
+        asked.push("GCF_999999999.9");
+        let only: std::collections::HashSet<&str> = asked.into_iter().collect();
+        let part = Catalog::from_stored_only(&stored, &only).unwrap();
+        assert_eq!(part.genomes.len(), picks.len());
+        for (g, &i) in part.genomes.iter().zip(&picks) {
+            let w = &whole.genomes[i];
+            assert_eq!((&g.accession, g.pack, g.index, g.raw_size, g.seq_len, g.n_records, g.md5, g.raw_mode), (&w.accession, w.pack, w.index, w.raw_size, w.seq_len, w.n_records, w.md5, w.raw_mode));
+            assert_eq!(part.taxa[g.taxon as usize], whole.taxa[w.taxon as usize]);
+        }
+        // the taxa of those genomes only, each once
+        let mut used: Vec<u32> = part.genomes.iter().map(|g| g.taxon).collect();
+        used.dedup();
+        assert_eq!(used, (0..part.taxa.len() as u32).collect::<Vec<_>>());
+        assert_eq!((part.packs.len(), part.gene_sets.len(), &part.meta, &part.params), (whole.packs.len(), 1, &whole.meta, &whole.params));
+        // nothing asked for that is there
+        let none: std::collections::HashSet<&str> = ["nope"].into_iter().collect();
+        let empty = Catalog::from_stored_only(&stored, &none).unwrap();
+        assert!(empty.genomes.is_empty() && empty.taxa.is_empty());
+        // the catalogue of versions 1 and 2
+        let old = Catalog::from_stored_only(&zstd::bulk::compress(&c.serialize(), 3).unwrap(), &only).unwrap();
+        assert_eq!(old.genomes.iter().map(|g| (&g.accession, &old.taxa[g.taxon as usize])).collect::<Vec<_>>(), part.genomes.iter().map(|g| (&g.accession, &part.taxa[g.taxon as usize])).collect::<Vec<_>>());
     }
 
     #[test]

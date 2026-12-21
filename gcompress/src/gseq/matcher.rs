@@ -70,11 +70,61 @@ pub enum Kind {
     Far,
 }
 
+/// Literals, then a match or the end of a block: 20 bytes, where `(u64, Option<(Match, Kind)>)`
+/// takes 48. Every token of a pack is held until the pack is parsed, and they were a third of
+/// the peak memory of encoding a species pack (review E11). Positions and lengths fit 32 bits
+/// (a stream holds fewer than 2^32 symbols) and a near shift fits 17.
 #[derive(Clone, Copy, Debug)]
 pub struct Token {
-    /// Literals preceding the match (or the end of the sequence).
-    pub lits: u64,
-    pub m: Option<(Match, Kind)>,
+    lits: u32,
+    ref_start: u32,
+    len: u32,
+    near: i32,
+    /// bit 0: a match; bit 1: reverse complement; bits 2-3: 0 rep, 1 near, 2 far; bits 4-7:
+    /// the rep slot
+    tag: u8,
+}
+
+impl Token {
+    /// `lits` literals, then the match `m`, or the end of the block.
+    pub fn new(lits: u64, m: Option<(Match, Kind)>) -> Token {
+        let small = |v: u64| u32::try_from(v).expect("a gseq stream holds fewer than 2^32 symbols");
+        let lits = small(lits);
+        match m {
+            None => Token { lits, ref_start: 0, len: 0, near: 0, tag: 0 },
+            Some((m, kind)) => {
+                let (k, slot, near) = match kind {
+                    Kind::Rep(i) => {
+                        debug_assert!((i as usize) < 16);
+                        (0u8, i, 0)
+                    }
+                    Kind::Near(d) => (1, 0, i32::try_from(d).expect("a near shift fits 32 bits")),
+                    Kind::Far => (2, 0, 0),
+                };
+                Token { lits, ref_start: small(m.ref_start), len: small(m.len), near, tag: 1 | (m.rc as u8) << 1 | k << 2 | slot << 4 }
+            }
+        }
+    }
+
+    /// Literals before the match (or the end of the block).
+    #[inline]
+    pub fn lits(&self) -> u64 {
+        self.lits as u64
+    }
+
+    /// The match, if the token has one.
+    #[inline]
+    pub fn m(&self) -> Option<(Match, Kind)> {
+        if self.tag & 1 == 0 {
+            return None;
+        }
+        let kind = match (self.tag >> 2) & 3 {
+            0 => Kind::Rep(self.tag >> 4),
+            1 => Kind::Near(self.near as i64),
+            _ => Kind::Far,
+        };
+        Some((Match { rc: self.tag & 2 != 0, ref_start: self.ref_start as u64, len: self.len as u64 }, kind))
+    }
 }
 
 /// An alignment diagonal: forward d = cur - ref; reverse complement d = cur + ref.
@@ -603,7 +653,7 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
                             let kind = cache.classify(&m, i as u64);
                             st.literals += (i - lit_start) as u64;
                             st.jumps += 1;
-                            tokens.push(Token { lits: (i - lit_start) as u64, m: Some((m, kind)) });
+                            tokens.push(Token::new((i - lit_start) as u64, Some((m, kind))));
                             cache.push(dg);
                             lit_start = i;
                             jump_ok = i + 1;
@@ -632,7 +682,7 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
                     st.near_matches += matches!(kind, Kind::Near(_)) as u64;
                     st.rc_matches += m.rc as u64;
                     st.matched_bases += m.len;
-                    tokens.push(Token { lits: (cs - lit_start) as u64, m: Some((m, kind)) });
+                    tokens.push(Token::new((cs - lit_start) as u64, Some((m, kind))));
                     cache.push(Diag::of(&m, cs as u64));
                     i = cs + m.len as usize;
                     lit_start = i;
@@ -641,7 +691,7 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
             }
         }
         st.literals += (be - lit_start) as u64;
-        tokens.push(Token { lits: (be - lit_start) as u64, m: None });
+        tokens.push(Token::new((be - lit_start) as u64, None));
         if anchored && b == 0 {
             // index the anchors' tail k-mers that end exactly at the boundary
             while next_ins + k <= be {

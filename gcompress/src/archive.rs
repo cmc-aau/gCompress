@@ -14,6 +14,10 @@
 //! and a new footer after the current footer, so a file may hold several footers; the last
 //! complete one is the archive. Bytes after it (an append that was killed) are ignored on open
 //! and removed by the next `append` or by `repair`.
+//!
+//! While it writes, an in-place change (`append`, tables, genes) keeps the archive's previous
+//! end in a side file, `<archive>.appending`, so that a reader finds the footer in use at once
+//! instead of searching back through what has been written so far (review E6).
 
 use crate::catalog::{Catalog, GenomeEntry, PackEntry};
 use crate::genes::{self, BlobRef, GeneRow, GeneSet, Live};
@@ -109,6 +113,10 @@ pub struct BuildOptions {
     pub force: bool,
     /// Tables of metadata to store (`build` only; `append` takes them in [`AppendOptions`]).
     pub tables: Vec<NewTable>,
+    /// Leave out a genome whose input cannot be read, and go on (`build` only, review U1):
+    /// its pack is encoded without it, and a pack with none left is not written.
+    /// [`BuildSummary::failed`] lists them.
+    pub keep_going: bool,
 }
 
 /// Estimated peak memory of encoding a pack of `bases` residues with `reference` reference
@@ -226,10 +234,15 @@ pub struct BuildSummary {
     pub stream_raw: [u64; pack::N_STREAMS],
     pub stream_comp: [u64; pack::N_STREAMS],
     pub raw_mode_genomes: usize,
+    /// With [`BuildOptions::keep_going`]: the genomes left out (indices into the genome list,
+    /// in order) and why.
+    pub failed: Vec<(usize, String)>,
 }
 
 struct PackResult {
     pack_id: usize,
+    /// The genomes encoded: the pack's, less any left out with `keep_going`.
+    members: Vec<usize>,
     bytes: Vec<u8>,
     metas: Vec<GenomeMeta>,
     infos: Vec<StreamInfo>,
@@ -330,6 +343,24 @@ fn build_archive_at(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, o
     }
     let mut summary = BuildSummary { n_packs: packs.len(), ..Default::default() };
     let (pack_entries, mut genome_entries, pos) = write_packs(&mut w, 16, genomes, packs, 0, &taxon_id, opts, &mut summary, None)?;
+    if !summary.failed.is_empty() {
+        if genome_entries.is_empty() {
+            bail!("none of the {} input files could be read (the first: {})", genomes.len(), summary.failed[0].1);
+        }
+        // only the taxa of the genomes stored
+        let mut used = vec![u32::MAX; taxa.len()];
+        let mut kept = Vec::new();
+        for g in &mut genome_entries {
+            let t = g.taxon as usize;
+            if used[t] == u32::MAX {
+                used[t] = kept.len() as u32;
+                kept.push(std::mem::take(&mut taxa[t]));
+            }
+            g.taxon = used[t];
+        }
+        taxa = kept;
+    }
+    summary.n_packs = pack_entries.len();
     // genome table in plan order (pack, index) for locality
     genome_entries.sort_by_key(|g| (g.pack, g.index));
     summary.n_genomes = genome_entries.len();
@@ -418,7 +449,10 @@ fn write_packs<W: Write>(
     // server's lookups are what take the time, and the encoders then find them cached. A file
     // that cannot be read stops the encoding; the others are still checked, so that the error
     // lists them all.
-    let check_order: Vec<usize> = packs.iter().flatten().copied().collect();
+    // with keep_going, each pack checks its own inputs and leaves out those that fail
+    let keep_going = opts.keep_going && refs.is_none();
+    let failed: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(Vec::new());
+    let check_order: Vec<usize> = if keep_going { Vec::new() } else { packs.iter().flatten().copied().collect() };
     let check_next = std::sync::atomic::AtomicUsize::new(0);
     let check_stop = AtomicBool::new(false);
     let check_bad: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(Vec::new());
@@ -452,6 +486,7 @@ fn write_packs<W: Write>(
             });
         }
         let check_stop = &check_stop;
+        let failed = &failed;
         s.spawn(move || {
             let items: Vec<(usize, &Vec<usize>)> = packs.iter().enumerate().collect();
             let cost = |&(pack_id, members): &(usize, &Vec<usize>)| {
@@ -475,13 +510,47 @@ fn write_packs<W: Write>(
                     return Ok(());
                 }
                 let r = (|| -> Result<PackResult> {
-                    let hint: u64 = members.iter().map(|&gi| genomes[gi].est_bases).sum();
-                    let reference = match refs.and_then(|(rs, ar)| rs[pack_id].map(|p| (p, ar))) {
-                        Some((p, ar)) => ar.pack_symbols(p).with_context(|| format!("decoding reference pack {p}"))?,
-                        None => Vec::new(),
+                    let mut members: Vec<usize> = members.clone();
+                    let leave_out = |gi: usize, why: String| {
+                        let mut f = failed.lock().unwrap_or_else(|e| e.into_inner());
+                        if f.is_empty() {
+                            log::warn!("{why}. The genome is left out (--keep-going); the build goes on.");
+                        }
+                        f.push((gi, why));
                     };
-                    let source = members.iter().map(|&gi| read_genome_file(&genomes[gi].path));
-                    let (bytes, metas, infos) = pack::encode_pack_from_ref(source, members.len(), hint as usize, &opts.codec, reference)?;
+                    if keep_going {
+                        members.retain(|&gi| crate::plan::check_input(&genomes[gi]).map(|why| leave_out(gi, why)).is_none());
+                    }
+                    let (bytes, metas, infos) = loop {
+                        if members.is_empty() {
+                            return Ok(PackResult { pack_id, members, bytes: Vec::new(), metas: Vec::new(), infos: Vec::new() });
+                        }
+                        let hint: u64 = members.iter().map(|&gi| genomes[gi].est_bases).sum();
+                        let reference = match refs.and_then(|(rs, ar)| rs[pack_id].map(|p| (p, ar))) {
+                            Some((p, ar)) => ar.pack_symbols(p).with_context(|| format!("decoding reference pack {p}"))?,
+                            None => Vec::new(),
+                        };
+                        // which member's file could not be read, if one could not
+                        let unread = std::cell::Cell::new(None);
+                        let source = members.iter().enumerate().map(|(k, &gi)| {
+                            let r = read_genome_file(&genomes[gi].path);
+                            if r.is_err() {
+                                unread.set(Some(k));
+                            }
+                            r
+                        });
+                        match pack::encode_pack_from_ref(source, members.len(), hint as usize, &opts.codec, reference) {
+                            Ok(done) => break done,
+                            // with keep_going: the pack again, without that genome
+                            Err(e) => match unread.get().filter(|_| keep_going) {
+                                Some(k) => {
+                                    let gi = members.remove(k);
+                                    leave_out(gi, format!("{}: {e:#}", genomes[gi].accession));
+                                }
+                                None => return Err(e),
+                            },
+                        }
+                    };
                     if opts.verify {
                         // the encoder consumed the reference; decode it again now that the
                         // encoder's buffers are gone
@@ -491,7 +560,7 @@ fn write_packs<W: Write>(
                         };
                         let d = pack::decode_pack_ref(&bytes, None, &reference).with_context(|| format!("verify: pack {pack_id} cannot be decoded"))?;
                         let mut buf = Vec::new();
-                        for (k, (m, &gi)) in metas.iter().zip(members).enumerate() {
+                        for (k, (m, &gi)) in metas.iter().zip(&members).enumerate() {
                             buf.clear();
                             d.render_genome(k, &mut buf)?;
                             if buf.len() as u64 != m.raw_size || pack::md5_of(&buf) != m.md5 {
@@ -500,7 +569,7 @@ fn write_packs<W: Write>(
                         }
                     }
                     done_bases.fetch_add(metas.iter().map(|m| m.raw_size).sum(), Ordering::Relaxed);
-                    Ok(PackResult { pack_id, bytes, metas, infos })
+                    Ok(PackResult { pack_id, members, bytes, metas, infos })
                 })();
                 if r.is_err() {
                     abort.store(true, Ordering::Relaxed);
@@ -532,8 +601,13 @@ fn write_packs<W: Write>(
         let mut guard = AbortOnDrop(abort, false);
         for r in rx {
             let r = r?;
+            if r.members.is_empty() {
+                // every genome of the pack was left out (keep_going): no pack
+                progress.inc(1);
+                continue;
+            }
             w.write_all(&r.bytes).context("writing pack")?;
-            let members = &packs[r.pack_id];
+            let members = &r.members;
             let raw_bytes: u64 = r.metas.iter().map(|m| m.raw_size).sum();
             pack_entries[r.pack_id] = Some(PackEntry {
                 offset: pos,
@@ -586,11 +660,27 @@ fn write_packs<W: Write>(
         log::debug!("All {} input files were checked beside the encoding.", check_order.len());
     }
 
-    let packs_final: Vec<PackEntry> = pack_entries
-        .into_iter()
-        .enumerate()
-        .map(|(i, p)| p.with_context(|| format!("pack {i} missing")))
-        .collect::<Result<_>>()?;
+    let mut failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    failed.sort_unstable();
+    // a pack whose genomes were all left out is not in the archive: the later ones move up
+    let mut new_id = vec![u32::MAX; packs.len()];
+    let mut packs_final: Vec<PackEntry> = Vec::with_capacity(packs.len());
+    for (i, p) in pack_entries.into_iter().enumerate() {
+        match p {
+            Some(p) => {
+                new_id[i] = (pack_base + packs_final.len()) as u32;
+                packs_final.push(p);
+            }
+            None if keep_going && packs[i].iter().all(|gi| failed.binary_search_by_key(gi, |f| f.0).is_ok()) => {}
+            None => bail!("pack {i} missing"),
+        }
+    }
+    if packs_final.len() < packs.len() {
+        for g in &mut genome_entries {
+            g.pack = new_id[g.pack as usize - pack_base];
+        }
+    }
+    summary.failed = failed;
     Ok((packs_final, genome_entries, pos))
 }
 
@@ -977,6 +1067,7 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
     if opts.verify {
         ar.verify_restore(&aopts.restore)?;
     }
+    let _mark = TailMark::new(path, old_len);
     if ar.trailing_bytes > 0 {
         // left by an interrupted append
         file.set_len(old_len)?;
@@ -1072,6 +1163,8 @@ pub struct Archive {
     /// (see [`Archive::lookup`]).
     lookups: AtomicU64,
     accession_index: std::sync::OnceLock<HashMap<u64, u32>>,
+    /// Opened by [`Self::open_only`]: the catalogue holds only some of the genomes.
+    pub partial: bool,
 }
 
 /// Threads that parse the catalogue when an archive is opened.
@@ -1136,6 +1229,47 @@ pub struct CopySummary {
     pub archive_bytes: u64,
 }
 
+
+/// The side file of an in-place change: the decimal end of the archive before it.
+fn tail_mark_path(path: &Path) -> std::path::PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".appending");
+    std::path::PathBuf::from(p)
+}
+
+/// Kept while an in-place change writes after the archive's end `old_len`: written (and synced)
+/// before the first byte, removed when dropped, after the new footer is synced or the file cut
+/// back. A change that is killed leaves it, still naming the footer in use.
+struct TailMark(std::path::PathBuf);
+
+impl TailMark {
+    fn new(path: &Path, old_len: u64) -> TailMark {
+        let mark = tail_mark_path(path);
+        let written = File::create(&mark).and_then(|mut f| {
+            writeln!(f, "{old_len}")?;
+            f.sync_all()
+        });
+        if written.is_err() {
+            // a stale mark must not outlive a change it does not describe
+            let _ = std::fs::remove_file(&mark);
+        }
+        TailMark(mark)
+    }
+}
+
+impl Drop for TailMark {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The footer an in-place change that is running, or was killed, started from, if the side
+/// file names one that is complete.
+fn footer_from_mark(path: &Path, file: &File, file_len: u64) -> Result<Option<(u64, Vec<u8>)>> {
+    let Ok(text) = std::fs::read_to_string(tail_mark_path(path)) else { return Ok(None) };
+    let Some(end) = text.trim().parse::<u64>().ok().filter(|&e| e >= SUPERBLOCK_LEN + FOOTER_LEN && e <= file_len) else { return Ok(None) };
+    Ok(catalog_at(file, end - FOOTER_LEN, false)?.map(|cat| (end - FOOTER_LEN, cat)))
+}
 
 /// Take an exclusive advisory lock on an archive being modified (released when `file` closes).
 fn lock_exclusive(file: &File, path: &Path) -> Result<()> {
@@ -1256,6 +1390,8 @@ pub fn repair_archive(path: &Path) -> Result<Repair> {
         return Ok(Repair::FooterMended);
     }
     let ar = Archive::open_quiet(path)?;
+    // left by a change that was killed; with the tail gone it names nothing
+    let _mark = TailMark(tail_mark_path(path));
     if ar.trailing_bytes > 0 {
         file.set_len(ar.file_len)?;
         file.sync_all()?;
@@ -1281,6 +1417,27 @@ impl Archive {
 
     /// [`Self::open`] without the warning; `trailing_bytes` tells whether there is a stale tail.
     pub fn open_quiet(path: &Path) -> Result<Archive> {
+        Self::open_with(path, None)
+    }
+
+    /// [`Self::open`] for reading only the genomes of `accessions` (normalised, as
+    /// [`crate::catalog::normalize_accession`] gives them): the catalogue holds only those
+    /// genomes and their taxa ([`Catalog::from_stored_only`]), and [`Self::partial`] is set.
+    /// Genome ids are those of the partial table. For a point lookup; nothing that writes the
+    /// archive or reads all of its genomes may use it.
+    pub fn open_only(path: &Path, accessions: &std::collections::HashSet<&str>) -> Result<Archive> {
+        let ar = Self::open_with(path, Some(accessions))?;
+        if ar.trailing_bytes > 0 {
+            crate::progress::warn(format_args!(
+                "{}: ignoring {} bytes after the last complete footer (an append that is running or was interrupted); `gcompress repair` removes them",
+                path.display(),
+                ar.trailing_bytes
+            ));
+        }
+        Ok(ar)
+    }
+
+    fn open_with(path: &Path, only: Option<&std::collections::HashSet<&str>>) -> Result<Archive> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let real_len = file.metadata()?.len();
         if real_len < 16 + FOOTER_LEN {
@@ -1296,14 +1453,21 @@ impl Archive {
             None if damaged_final_magic(&file, real_len)? => {
                 bail!("{}: the first bytes of the archive's last footer are damaged, though its catalogue is intact; `gcompress repair` mends them", path.display())
             }
-            None => find_last_footer(&file, real_len)?.context("archive footer missing (incomplete write?)")?,
+            None => match footer_from_mark(path, &file, real_len)? {
+                Some(found) => found,
+                None => find_last_footer(&file, real_len)?.context("archive footer missing (incomplete write?)")?,
+            },
         };
         // on a few threads: on many, starting them and their memory costs more than the
         // parallel parse saves (R232's representatives: 0.12 s on 8 threads, 0.18 s on 96)
         let threads = rayon::current_num_threads().min(CATALOG_THREADS);
+        let parse = || match only {
+            Some(only) => Catalog::from_stored_only(&cat, only),
+            None => Catalog::from_stored(&cat),
+        };
         let catalog = match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
-            Ok(pool) => pool.install(|| Catalog::from_stored(&cat))?,
-            Err(_) => Catalog::from_stored(&cat)?,
+            Ok(pool) => pool.install(parse)?,
+            Err(_) => parse()?,
         };
         // every pack lies between the superblock and the catalogue, so a pack's length is safe
         // to allocate and read
@@ -1320,7 +1484,7 @@ impl Archive {
         let mut ver = [0u8; 4];
         file.read_exact_at(&mut ver, foot + 32)?;
         let format_version = u32::from_le_bytes(ver);
-        Ok(Archive { file, catalog, file_len, trailing_bytes: real_len - file_len, catalog_bytes: cat.len() as u64, format_version, max_memory: None, lookups: AtomicU64::new(0), accession_index: Default::default() })
+        Ok(Archive { file, catalog, file_len, trailing_bytes: real_len - file_len, catalog_bytes: cat.len() as u64, format_version, max_memory: None, lookups: AtomicU64::new(0), accession_index: Default::default(), partial: only.is_some() })
     }
 
     /// The subset of `genomes` whose accessions are not yet in the archive.
@@ -2252,6 +2416,7 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
         let accs: Vec<&str> = present.iter().take(10).map(|&id| cat.genomes[id as usize].accession.as_str()).collect();
         bail!("{} genome{} already {} genes in set {} (use --replace): {}{}", present.len(), if present.len() == 1 { "" } else { "s" }, if present.len() == 1 { "has" } else { "have" }, opts.set, accs.join(", "), if present.len() > 10 { ", ..." } else { "" });
     }
+    let _mark = TailMark::new(path, old_len);
     if ar.trailing_bytes > 0 {
         // left by an interrupted append
         file.set_len(old_len)?;
@@ -2467,6 +2632,7 @@ pub fn drop_genes(path: &Path, set: &str, accessions: Option<&[String]>) -> Resu
             drop.len() as u64
         }
     };
+    let _mark = TailMark::new(path, old_len);
     if ar.trailing_bytes > 0 {
         file.set_len(old_len)?;
     }

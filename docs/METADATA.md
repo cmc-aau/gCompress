@@ -133,7 +133,7 @@ then come the present values:
 | Type | Encoding inside the zstd frame |
 |---|---|
 | integer (also boolean, as 0/1) | zigzag, in **byte planes**: the width (bytes the largest value needs), then the lowest byte of every value, then the next byte of every value, and so on |
-| real | when every value is a decimal of at most 15 digits after the point (as numbers read from text are), the number of digits k and the values times 10^k as integers in byte planes; otherwise the IEEE 754 bits in byte planes |
+| real | when every value is a decimal of at most 15 digits after the point (as numbers read from text are), the number of digits k and the values times 10^k as integers in byte planes; otherwise the IEEE 754 bits in byte planes. Mode 2 (REVIEW.md U10) is the decimal form for a column whose every value was written with the same k digits in plain notation: it is read back, and exported, with those k digits (`0.10` stays `0.10`); mode 1 drops trailing zeros (`0.1`). Readers before U10 refuse mode 2 |
 | text | either the strings' lengths and then their bytes, or, when fewer than a quarter of the values are distinct, a dictionary and the dictionary index of every value |
 | date | as integer: days since 1970-01-01, shown as `YYYY-MM-DD` |
 
@@ -187,8 +187,11 @@ adds; other accessions pass unchanged), and the column is named `accession`.
 ### 4.3 Types
 
 gCompress infers each column's type from all its values: integer if every value parses as one, then real,
-then boolean (`t`/`f`, `true`/`false`), then date (`YYYY-MM-DD`), else text. `''`, `none`, `NA` and `N/A`
-are read as NULL. `--types col=TYPE,…` overrides a column. No other library is needed for this.
+then boolean (`t`/`f`, `true`/`false`), then date (`YYYY-MM-DD`), else text. `''`, `NA`, `N/A`, `na`,
+`n/a`, and `none` and `null` in any case (`None`, `NULL`) are read as NULL (GTDB writes `na`: `ncbi_isolate` has 425,586 of them in R232).
+`--types col=TYPE,…` overrides a column. No other library is needed for this. `table add` (and `build` and
+`append` with `--table`) logs the inferred types, a line per type with the column names; `table list` and
+`table describe` are other names for `table schema`. A boolean reads as 1 and 0 in SQL; `--summary` says so.
 
 ### 4.4 Commands that write tables
 
@@ -271,7 +274,7 @@ csvtk filter2 -t -f '$checkm2_completeness >= 95' metadata.tsv | cut -f1 | gcomp
 - Export writes the values as stored (NULL as an empty cell; a tab or line break inside a value as a space),
   so a table goes out as it came in, but for the spelling of missing values and accessions without `RS_`/`GB_`.
   On R232's metadata every other cell matched the input, but for 24 e-values written `1.44e-7` instead of
-  `1.44e-07`. CSV comes from `gcompress sql --csv`.
+  `1.44e-07`. A real column written with a fixed number of decimals keeps them (mode 2, §4.1). CSV comes from `gcompress sql --csv`.
 
 ### 5.2 Layer 2: what SQL sees
 

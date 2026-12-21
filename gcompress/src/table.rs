@@ -20,7 +20,9 @@
 //!   together, which zstd compresses better than varints.
 //! - real: a mode byte. Mode 1, when every value is a decimal with at most 15 digits after
 //!   the point (as numbers read from text are): the number of digits k, then the values times
-//!   10^k as integers, in byte planes. Mode 0: the IEEE 754 bits, in byte planes.
+//!   10^k as integers, in byte planes. Mode 2 is mode 1 for a column whose every value was
+//!   written with exactly k digits after the point: it is read back with those k digits
+//!   (review U10; readers before it refuse the mode). Mode 0: the IEEE 754 bits, in byte planes.
 //! - text: a mode byte, then either the length of every value and their bytes (mode 0), or a
 //!   dictionary (count, lengths, bytes) and the dictionary index of every value (mode 1).
 //!
@@ -57,8 +59,10 @@ fn column_bound(ty: ColType, rows: usize) -> u64 {
     let per_row: u64 = if ty == ColType::Text { 16 << 10 } else { 32 };
     (1u64 << 20).saturating_add((rows as u64).saturating_mul(per_row)).min(MAX_COLUMN_BYTES)
 }
-/// Cells read as a missing value (NULL).
-pub const NULL_SPELLINGS: [&str; 4] = ["", "none", "NA", "N/A"];
+/// Cells read as a missing value (NULL), as written here.
+pub const NULL_SPELLINGS: [&str; 5] = ["", "NA", "N/A", "na", "n/a"];
+/// Words read as a missing value in any case: `none`, `None`, `NULL`, `Null`, ...
+pub const NULL_WORDS: [&str; 2] = ["none", "null"];
 /// The spellings of true and false a boolean column may use; the column keeps its own.
 const BOOL_SPELLINGS: [(&str, &str); 7] = [("t", "f"), ("true", "false"), ("True", "False"), ("TRUE", "FALSE"), ("yes", "no"), ("Yes", "No"), ("YES", "NO")];
 /// Name of the key column, and of the virtual table over the catalogue.
@@ -66,7 +70,7 @@ pub const KEY: &str = "accession";
 pub const GENOMES: &str = "genomes";
 
 fn is_null(s: &str) -> bool {
-    NULL_SPELLINGS.contains(&s)
+    NULL_SPELLINGS.contains(&s) || NULL_WORDS.iter().any(|w| s.eq_ignore_ascii_case(w))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -251,6 +255,9 @@ pub struct Column {
     /// `true` where the value is missing; empty when none is.
     missing: Vec<bool>,
     pub values: Values,
+    /// A real column whose every value was written with this many digits after the point
+    /// ("0.10", "2.50"): its text keeps them (review U10). `None`: the shortest form.
+    pub digits: Option<u8>,
 }
 
 /// One value of a column, typed.
@@ -306,7 +313,12 @@ impl Column {
             Cell::Int(v) => {
                 let _ = write!(out, "{v}");
             }
-            Cell::Real(v) => write_real(v, out),
+            Cell::Real(v) => match self.digits {
+                Some(k) => {
+                    let _ = write!(out, "{v:.*}", k as usize);
+                }
+                None => write_real(v, out),
+            },
             Cell::Bool(b) => {
                 let (t, f) = match self.ty {
                     ColType::Boolean(k) => BOOL_SPELLINGS[k as usize],
@@ -328,7 +340,7 @@ impl Column {
             Values::Real(v) => Values::Real(keep.iter().map(|&r| v[r as usize]).collect()),
             Values::Text(s, idx) => Values::Text(s.clone(), keep.iter().map(|&r| idx[r as usize]).collect()),
         };
-        Column { ty: self.ty, missing, values }
+        Column { ty: self.ty, missing, values, digits: self.digits }
     }
 }
 
@@ -560,7 +572,17 @@ fn parse_column(name: &str, ty: ColType, cells: &[&str], rows: &dyn Fn(usize) ->
             for i in (0..n).filter(|&i| present(i)) {
                 v[i] = parse_real(cells[i]).ok_or_else(|| bad(i))?;
             }
-            (ty, Values::Real(v))
+            // the digits after the point, when every value has the same number of them
+            let mut digits: Option<Option<usize>> = None;
+            for i in (0..n).filter(|&i| present(i)) {
+                let d = plain_decimals(cells[i]);
+                if *digits.get_or_insert(d) != d {
+                    digits = Some(None);
+                    break;
+                }
+            }
+            let digits = digits.flatten().filter(|&k| k < POW10.len() && exact_at(&(0..n).filter(|&i| present(i)).map(|i| v[i]).collect::<Vec<_>>(), k));
+            return Ok(Column { ty, missing, values: Values::Real(v), digits: digits.map(|k| k as u8) });
         }
         ColType::Boolean(_) => {
             let mut v = vec![0i64; n];
@@ -587,7 +609,25 @@ fn parse_column(name: &str, ty: ColType, cells: &[&str], rows: &dyn Fn(usize) ->
             (ty, Values::Text(s, idx))
         }
     };
-    Ok(Column { ty, missing, values })
+    Ok(Column { ty, missing, values, digits: None })
+}
+
+/// The digits after the point of a number written plainly ("-12.50": 2, "7": 0); `None` for
+/// any other form ("1e3", ".5", "+1").
+fn plain_decimals(s: &str) -> Option<usize> {
+    let body = s.strip_prefix('-').unwrap_or(s);
+    let (whole, frac) = body.split_once('.').unwrap_or((body, ""));
+    let ok = !whole.is_empty() && whole.bytes().all(|b| b.is_ascii_digit()) && frac.bytes().all(|b| b.is_ascii_digit()) && (body.contains('.') == !frac.is_empty());
+    ok.then_some(frac.len())
+}
+
+/// Whether every value is `n / 10^k` for an integer `n` below 2^53, read back exactly.
+fn exact_at(vals: &[f64], k: usize) -> bool {
+    vals.iter().all(|&v| {
+        let n = (v * POW10[k]).round();
+        // through i64, as the decoder does: -0.0 comes back as 0.0, so it is not taken
+        n.abs() < 9_007_199_254_740_992.0 && ((n as i64) as f64 / POW10[k]).to_bits() == v.to_bits()
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -627,13 +667,7 @@ fn read_planes(r: &mut Reader, n: usize) -> Result<Vec<u64>> {
 /// The digits after the point that every value needs, if each is `n / 10^k` for an integer
 /// `n` below 2^53, read back exactly.
 fn decimal_digits(vals: &[f64]) -> Option<usize> {
-    (0..POW10.len()).find(|&k| {
-        vals.iter().all(|&v| {
-            let n = (v * POW10[k]).round();
-            // through i64, as the decoder does: -0.0 comes back as 0.0, so it is not taken
-            n.abs() < 9_007_199_254_740_992.0 && ((n as i64) as f64 / POW10[k]).to_bits() == v.to_bits()
-        })
-    })
+    (0..POW10.len()).find(|&k| exact_at(vals, k))
 }
 
 fn zigzag(v: i64) -> u64 {
@@ -663,6 +697,13 @@ fn encode_column(c: &Column) -> Vec<u8> {
         Values::Int(v) => write_planes(&mut w, &rows.map(|i| zigzag(v[i])).collect::<Vec<_>>()),
         Values::Real(v) => {
             let vals: Vec<f64> = rows.map(|i| v[i]).collect();
+            // mode 2: as mode 1, at the scale every value was written with, which the text keeps
+            if let Some(k) = c.digits.filter(|&k| exact_at(&vals, k as usize)) {
+                w.u8(2);
+                w.u8(k);
+                write_planes(&mut w, &vals.iter().map(|&x| zigzag((x * POW10[k as usize]).round() as i64)).collect::<Vec<_>>());
+                return w.buf;
+            }
             match decimal_digits(&vals) {
                 Some(k) => {
                     w.u8(1);
@@ -955,6 +996,7 @@ impl StoredTable {
             }
             out
         };
+        let mut digits = None;
         let values = match c.ty {
             ColType::Integer | ColType::Date | ColType::Boolean(_) => {
                 let v: Vec<i64> = spread(read_planes(&mut r, present)?).into_iter().map(unzigzag).collect();
@@ -965,9 +1007,12 @@ impl StoredTable {
             }
             ColType::Real => match r.u8()? {
                 0 => Values::Real(spread(read_planes(&mut r, present)?).into_iter().map(f64::from_bits).collect()),
-                1 => {
+                mode @ (1 | 2) => {
                     let k = r.u8()? as usize;
                     let p = *POW10.get(k).ok_or_else(|| anyhow!("{k} decimal digits"))?;
+                    if mode == 2 {
+                        digits = Some(k as u8);
+                    }
                     Values::Real(spread(read_planes(&mut r, present)?).into_iter().map(|x| unzigzag(x) as f64 / p).collect())
                 }
                 m => bail!("unknown real mode {m}"),
@@ -1020,7 +1065,7 @@ impl StoredTable {
         if !r.is_empty() {
             bail!("trailing bytes");
         }
-        Ok(Column { ty: c.ty, missing, values })
+        Ok(Column { ty: c.ty, missing, values, digits })
     }
 
     /// The whole table, decoded.
@@ -1369,7 +1414,8 @@ pub fn encode_raw(name: &str, raw: &RawTable, types: &[(String, ColType)], in_ar
     encode_raw_with(name, raw, types, &[], in_archive, source)
 }
 
-/// [`encode_raw`], with `nulls` read as missing values besides [`NULL_SPELLINGS`].
+/// [`encode_raw`], with `nulls` read as missing values besides [`NULL_SPELLINGS`] and
+/// [`NULL_WORDS`].
 pub fn encode_raw_with(name: &str, raw: &RawTable, types: &[(String, ColType)], nulls: &[String], in_archive: &(dyn Fn(&str) -> bool + Sync), source: &str) -> Result<(NewTable, ImportReport)> {
     encode_raw_ranked(name, raw, types, nulls, &|a| in_archive(a).then_some(0), source)
 }
@@ -1796,8 +1842,16 @@ pub fn summarise(c: &Column) -> String {
         (Values::Real(v), _) => {
             let (lo, hi) = present.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &r| (lo.min(v[r]), hi.max(v[r])));
             let (mut a, mut b) = (String::new(), String::new());
-            write_real(lo, &mut a);
-            write_real(hi, &mut b);
+            match c.digits {
+                Some(k) => {
+                    a = format!("{lo:.*}", k as usize);
+                    b = format!("{hi:.*}", k as usize);
+                }
+                None => {
+                    write_real(lo, &mut a);
+                    write_real(hi, &mut b);
+                }
+            }
             format!("{a} to {b}")
         }
         _ => {
@@ -1828,7 +1882,8 @@ pub fn summarise(c: &Column) -> String {
                     format!("{v:?} ({n})")
                 })
                 .collect();
-            format!("{distinct} distinct; most common {}", shown.join(", "))
+            let sql = if let ColType::Boolean(k) = c.ty { format!("; in SQL {} is 1 and {} is 0", BOOL_SPELLINGS[k as usize].0, BOOL_SPELLINGS[k as usize].1) } else { String::new() };
+            format!("{distinct} distinct; most common {}{sql}", shown.join(", "))
         }
     }
 }
@@ -1990,6 +2045,31 @@ mod tests {
         assert_eq!(texts(&cols[2])[17], "u17");
         assert_eq!(cols[3].cell(1), Cell::Real(1.0 / 3.0));
         assert!(cols[3].is_null(3));
+    }
+
+    /// Review U10: a real column written with a fixed number of decimals keeps them; GTDB's
+    /// `na` is a missing value.
+    #[test]
+    fn reals_keep_their_decimals_and_na_is_missing() {
+        let t = raw("accession\tfixed\tmixed\tzero\tsci\tnote\nG1\t0.10\t0.1\t5\t1e3\tna\nG2\t2.50\t0.25\t7\t2.5\tx\nG3\t\t3\t\t0.5\tn/a\nG4\t-3.00\t\t9\t\ty\nG5\tNULL\tnull\tNone\tNONE\tNull\nG6\t1.00\tnone\t1\t2\tnullable\n", false);
+        let (nt, _) = encode_raw("t", &t, &[("zero".into(), ColType::Real)], &|_| true, "").unwrap();
+        let (_, cols) = roundtrip(&nt);
+        let text = |c: &Column| (0..c.len()).map(|r| {
+            let mut s = String::new();
+            c.write_text(r, &mut s);
+            s
+        }).collect::<Vec<_>>();
+        assert_eq!(cols[1].ty, ColType::Real);
+        assert_eq!(text(&cols[1]), ["0.10", "2.50", "", "-3.00", "", "1.00"]);
+        assert_eq!(text(&cols[2]), ["0.1", "0.25", "3", "", "", ""]);
+        assert_eq!(text(&cols[3]), ["5", "7", "", "9", "", "1"]);
+        assert_eq!(text(&cols[4]), ["1000", "2.5", "0.5", "", "", "2"]);
+        assert_eq!(cols[1].cell(1), Cell::Real(2.5));
+        // none and null in any case are missing; a word that only starts with one is not
+        assert_eq!(text(&cols[5]), ["", "x", "", "y", "", "nullable"]);
+        assert_eq!(cols[5].null_count(), 3);
+        assert_eq!((cols[1].null_count(), cols[2].null_count(), cols[3].null_count()), (2, 3, 2));
+        assert!(summarise(&cols[1]).starts_with("-3.00 to 2.50"), "{}", summarise(&cols[1]));
     }
 
     #[test]

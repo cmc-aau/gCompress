@@ -33,7 +33,8 @@ gcompress order -g genomes.tsv -o order.txt --tree bac120_r232.tree.gz --tree ar
 gcompress -t 48 build -g genomes.tsv --order order.txt -o gtdb.gcz --verify   # --verify: decode each pack after encoding it
 gcompress build -g genomes.tsv --order order.txt --representatives reps.txt -o gtdb.gcz   # representatives at the front of their packs
 gcompress build -g genomes.tsv -o gtdb.gcz --meta release=R232 --meta source=GTDB   # free-form metadata, shown by info
-gcompress build -g genomes.tsv -o gtdb.gcz --dry-run          # print the packing plan only
+gcompress build -g genomes.tsv -o gtdb.gcz --dry-run          # check inputs, tables, genes and output; print the plan; write nothing
+gcompress build -g genomes.tsv -o gtdb.gcz --keep-going       # leave out unreadable inputs, list them in gtdb.gcz.failed.tsv, exit 1
 gcompress --max-memory 64G -t 48 build -g genomes.tsv -o gtdb.gcz   # plan for 64 GB: fewer packs at once if needed
 
 # update to a new release in place: add new genomes, take the new taxonomy, drop withdrawn genomes.
@@ -189,7 +190,7 @@ column; [`docs/METADATA.md`](../docs/METADATA.md) has the design and the measure
 gcompress table add    gtdb.gcz NAME FILE...  [--key COLUMN] [--types col=TYPE,...] [--null VALUE] [--replace | --merge]
 gcompress table drop   gtdb.gcz NAME
 gcompress table export gtdb.gcz NAME [-o FILE] [--columns a,b,...] [--no-header]   # TSV
-gcompress table schema gtdb.gcz [NAME | genomes] [--summary]
+gcompress table schema gtdb.gcz [NAME | genomes] [--summary]   # also `table list` and `table describe`
 ```
 
 - A table is read from TSV, or CSV when the file name says so (`.csv`, `.csv.gz`), plain, gzip
@@ -200,9 +201,13 @@ gcompress table schema gtdb.gcz [NAME | genomes] [--summary]
   order of genomes, whatever the file's, which makes R232's metadata 22% smaller than in GTDB's
   order; `table export` writes them in that order.
 - Types are inferred: integer, real, boolean (`t`/`f`, `true`/`false`, `yes`/`no`, ...), date
-  (`YYYY-MM-DD`), else text. Empty cells, `none`, `NA` and `N/A` are missing values, and
+  (`YYYY-MM-DD`), else text; `table add` logs the columns of each type. Empty cells, `NA`,
+  `N/A`, `na` and `n/a` (GTDB writes `na`), and `none` and `null` in any case (`None`, `NULL`)
+  are missing values, and
   `--null VALUE` adds another spelling (e.g. `--null unknown`). `--types col=TYPE` sets a
-  column's type. Inference never changes a value: numbers that a 64-bit float would round
+  column's type. A real column whose values all have the same number of decimals (`0.10`,
+  `2.50`) is exported with them; otherwise each number in its shortest form. Booleans keep
+  their spelling in exports and are 1 and 0 in SQL. Inference never changes a value: numbers that a 64-bit float would round
   (more than about 15 significant digits) keep the column as text. A warning names a column
   that is text for either reason, or because a few of its values are not numbers: a text
   column compares as text (`"100" < "95"`).
@@ -350,6 +355,13 @@ gains little (8% on average), because what is ahead of it is now the other repre
 which are the slow part of such a pack to decode. Extracting all 1,516 representatives took a
 quarter less CPU time and half the memory.
 
+When `list` or `extract` selects genomes only by accession (`--genome`, `--list FILE`,
+`--region`), only those genomes are built from the catalogue: on GTDB R232's representatives
+archive (901,341 genomes) `list --genome` takes 0.11 s and 145 MB rather than 0.14 s and 253 MB,
+and `extract --genome` 0.30 s and 225 MB rather than 0.34 s and 383 MB. An accession that is
+not in the archive makes it read the whole catalogue, for the suggestions of what was meant;
+so does a column of a stored table in `list --columns`.
+
 ### Memory
 
 A pack is encoded and decoded in memory, and one pack is in progress on every thread. Encoding
@@ -488,7 +500,15 @@ Safety of the files themselves:
   input file is checked (found, opened, its first bytes read) by eight threads that go through
   the files in pack order ahead of the encoders, so the check costs no time of its own: a file
   that cannot be read stops the encoding, the other files are still checked, and the error lists
-  them all. `append` does the same. A failed build leaves no partial archive and never damages
+  them all. `append` does the same. With `build --keep-going`, a genome whose file cannot be
+  read (missing, unreadable, or a gzip, bzip2 or xz file that turns out to be truncated or
+  corrupt while it is encoded) is left out instead: its pack is encoded without it, a pack left
+  with no genomes is not written, and the archive holds the rest. The genomes left out are
+  logged and written to `<output>.failed.tsv` in the genome table's format, and the exit status
+  is 1; once their files are fixed, `gcompress append <output> -g <output>.failed.tsv` adds them.
+  `build --dry-run` makes every check a build makes before it writes (the output path, the
+  tables, the genes table, the pack sizes and every input file), reports all the problems it
+  finds rather than the first, and prints the packing plan. A failed build leaves no partial archive and never damages
   an earlier one. The `.tmp` is locked while it is written, so a second build to the same
   output fails at once; one left by a build that was stopped is replaced only with `--force`.
   `subset` and `compact` work the same way.
@@ -499,7 +519,11 @@ Safety of the files themselves:
 * `append` locks the archive, so a second concurrent append fails instead of interleaving. A
   catalogue always ends where its footer begins, and the old footer stays in the file, so an append
   that is killed leaves an archive that still opens (with a warning) as it was before; the next
-  `append` or `gcompress repair` removes the unfinished tail. The appended data is synced
+  `append` or `gcompress repair` removes the unfinished tail. While it writes, an append (or a
+  table or genes change) keeps the archive's previous end in `<archive>.appending`, removed when
+  it finishes, so that opening the archive meanwhile, or after a killed append, finds the
+  footer in use at once rather than by reading back through the tail (0.01 s against 2 s
+  behind a 4 GiB tail; a side file that names no complete footer is ignored). The appended data is synced
   before the new footer is written, and renames are synced to their directory, so a power
   loss cannot leave a footer in front of data that is not on disk. If only the first bytes of
   the last footer are damaged and its catalogue is intact, the archive is refused rather than

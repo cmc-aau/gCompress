@@ -1,0 +1,83 @@
+# C1: subst_table_c1_on_d4.patch on the working tree (2026-12-22), GC_SUB=0 (current coding), 1 (predicted base), 2 (and the previous base), 5 (and the order of the other three in the row); rate 1024.
+# fetus: 125 Campylobacter fetus (one species pack); cj400: 400 C. jejuni; sparse: 738 pooled genomes; sample: 6,000 random R232 genomes, default plan. Builds -t 32; decode = extract --all --null -t 16, three rounds.
+# kind	set	mode	bytes	wall_s	user_s	peak_KB (build)  |  kind	round	set	mode	wall_s	user_s (decode)
+build	fetus	m0	1150760	3.90	3.36	463088
+build	fetus	m1	1144623	3.87	3.40	465380
+build	fetus	m2	1144498	3.83	3.37	465012
+build	fetus	m5	1144617	3.82	3.36	465336
+build	cj400	m0	4729678	10.73	10.07	1370244
+build	cj400	m1	4680287	10.39	9.97	1370184
+build	cj400	m2	4680845	12.40	11.30	1369332
+build	cj400	m5	4680854	10.40	9.95	1370816
+build	sparse	m0	305459297	28.48	285.41	5549968
+build	sparse	m1	303948913	28.36	295.23	5519772
+build	sparse	m2	303333338	30.88	305.56	5579376
+build	sparse	m5	303468249	29.32	295.24	5485412
+build	sample	m0	1585556395	83.41	1771.64	21601412
+build	sample	m1	1584448375	71.85	1713.70	19772420
+build	sample	m2	1581855627	74.12	1730.97	22085672
+build	sample	m5	1582349589	78.90	1691.20	21397524
+verify fetus m0 OK
+verify fetus m1 OK
+verify fetus m2 OK
+verify fetus m5 OK
+verify cj400 m0 OK
+verify cj400 m1 OK
+verify cj400 m2 OK
+verify cj400 m5 OK
+verify sparse m0 OK
+verify sparse m1 OK
+verify sparse m2 OK
+verify sparse m5 OK
+verify sample m0 OK
+verify sample m1 OK
+verify sample m2 OK
+verify sample m5 OK
+decode	1	fetus	m0	0.22	0.24
+decode	1	fetus	m1	0.23	0.22
+decode	1	fetus	m2	0.23	0.23
+decode	1	fetus	m5	0.24	0.25
+decode	1	cj400	m0	0.90	0.94
+decode	1	cj400	m1	0.90	0.96
+decode	1	cj400	m2	0.91	0.98
+decode	1	cj400	m5	0.90	0.99
+decode	1	sparse	m0	3.35	27.85
+decode	1	sparse	m1	3.20	28.06
+decode	1	sparse	m2	2.72	26.96
+decode	1	sparse	m5	2.78	27.20
+decode	1	sample	m0	9.55	121.70
+decode	1	sample	m1	9.87	123.60
+decode	1	sample	m2	9.58	126.87
+decode	1	sample	m5	10.33	128.11
+decode	2	fetus	m0	0.22	0.21
+decode	2	fetus	m1	0.23	0.23
+decode	2	fetus	m2	0.23	0.25
+decode	2	fetus	m5	0.23	0.22
+decode	2	cj400	m0	0.90	0.97
+decode	2	cj400	m1	0.89	0.97
+decode	2	cj400	m2	0.90	0.96
+decode	2	cj400	m5	0.90	1.00
+decode	2	sparse	m0	3.20	28.11
+decode	2	sparse	m1	2.77	27.04
+decode	2	sparse	m2	3.21	27.43
+decode	2	sparse	m5	2.75	27.85
+decode	2	sample	m0	9.36	124.26
+decode	2	sample	m1	9.76	127.89
+decode	2	sample	m2	10.70	124.22
+decode	2	sample	m5	9.70	126.27
+decode	3	fetus	m0	0.22	0.23
+decode	3	fetus	m1	0.23	0.23
+decode	3	fetus	m2	0.23	0.23
+decode	3	fetus	m5	0.24	0.22
+decode	3	cj400	m0	0.90	0.96
+decode	3	cj400	m1	0.90	0.95
+decode	3	cj400	m2	0.90	0.96
+decode	3	cj400	m5	0.90	0.98
+decode	3	sparse	m0	3.29	27.62
+decode	3	sparse	m1	2.71	26.49
+decode	3	sparse	m2	2.73	26.71
+decode	3	sparse	m5	2.99	28.19
+decode	3	sample	m0	9.69	122.74
+decode	3	sample	m1	10.69	128.46
+decode	3	sample	m2	10.32	124.71
+decode	3	sample	m5	10.41	129.71
