@@ -59,7 +59,10 @@ A bad query raises `ValueError`.
 A missing accession raises `KeyError`, a bad region `ValueError`, a file that cannot be opened
 `OSError`, and damage found while decoding `RuntimeError`.
 
-`gcompress.set_threads(n)` sets the number of decoding threads; call it before the first read.
+`gcompress.set_threads(n)` sets the number of decoding threads, from the next call on. The
+module keeps its own thread pool and makes a new one in a child process, so it works after
+`fork` (the default start method of `multiprocessing` on Linux before Python 3.14).
+`Archive()` takes a `str` or a `pathlib.Path`.
 `gcompress.Archive(path, max_memory=64 * 2**30)` limits how many packs are decoded at once by
 their estimated memory.
 

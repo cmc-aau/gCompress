@@ -15,9 +15,11 @@ pub struct InputGenome {
     pub est_bases: u64,
 }
 
-/// Read a TSV with columns: accession, path to FASTA (.gz allowed), GTDB taxonomy
-/// string, and optionally genome size in bp. Lines starting with '#' are ignored.
-/// Check that every input file exists and is readable metadata-wise, before hours of encoding
+/// The largest genome size a genome table may state (1 Tbp): far above any genome, and small
+/// enough that sums over millions of genomes cannot overflow.
+pub const MAX_GENOME_BASES: u64 = 1 << 40;
+
+/// Check that every input file is a file that can be opened and read, before hours of encoding
 /// reach the one that is not. Lists up to ten problems.
 pub fn check_inputs(genomes: &[InputGenome]) -> Result<()> {
     let progress = crate::progress::Progress::new("Checking input files", genomes.len() as u64, crate::progress::Unit::Items);
@@ -25,7 +27,15 @@ pub fn check_inputs(genomes: &[InputGenome]) -> Result<()> {
         .par_iter()
         .filter_map(|g| {
             let r = match std::fs::metadata(&g.path) {
-                Ok(m) if m.is_file() => None,
+                Ok(m) if m.is_file() => {
+                    // opened and its first bytes read: a file without read permission, or on
+                    // a disk that fails, is found now
+                    let mut head = [0u8; 2];
+                    match std::fs::File::open(&g.path).and_then(|f| std::os::unix::fs::FileExt::read_at(&f, &mut head, 0)) {
+                        Ok(_) => None,
+                        Err(e) => Some(format!("{}: {}: {e}", g.accession, g.path)),
+                    }
+                }
                 Ok(_) => Some(format!("{}: {} is not a file", g.accession, g.path)),
                 Err(e) => Some(format!("{}: {}: {e}", g.accession, g.path)),
             };
@@ -41,17 +51,21 @@ pub fn check_inputs(genomes: &[InputGenome]) -> Result<()> {
     Ok(())
 }
 
-/// Uncompressed length of a gzip file of `len` bytes, from the 32-bit length in its trailer.
-/// The trailer describes only the last member and wraps at 4 GiB, so a value smaller than the
-/// file itself (block gzip, several members, over 4 GiB) is not believed; the fallback is the
-/// usual 3.4x for bacterial FASTA.
-fn gzip_uncompressed_len(path: &Path, len: u64) -> u64 {
+/// Uncompressed length of a file of `len` bytes: its length, or for a gzip file (by its magic,
+/// whatever its name) the 32-bit length in its trailer. The trailer describes only the last
+/// member and wraps at 4 GiB, so a value smaller than the file itself (block gzip, several
+/// members, over 4 GiB) is not believed; the fallback is the usual 3.4x for bacterial FASTA.
+fn uncompressed_len(path: &Path, len: u64) -> u64 {
     use std::os::unix::fs::FileExt;
+    let Ok(f) = std::fs::File::open(path) else { return len };
+    let mut magic = [0u8; 2];
+    if len < 18 || f.read_exact_at(&mut magic, 0).is_err() || magic != [0x1f, 0x8b] {
+        return len;
+    }
     let guess = (len as f64 * 3.4) as u64;
     let mut tail = [0u8; 4];
-    let read = len >= 18 && std::fs::File::open(path).and_then(|f| f.read_exact_at(&mut tail, len - 4)).is_ok();
-    match u64::from(u32::from_le_bytes(tail)) {
-        n if read && n >= len => n,
+    match f.read_exact_at(&mut tail, len - 4).map(|_| u64::from(u32::from_le_bytes(tail))) {
+        Ok(n) if n >= len => n,
         _ => guess,
     }
 }
@@ -89,9 +103,13 @@ pub fn check_pack_sizes(genomes: &[InputGenome], packs: &[Vec<usize>], ref_bases
 pub fn read_genomes_tsv(path: &Path) -> Result<Vec<InputGenome>> {
     let f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut out = Vec::new();
+    // the line each genome is on
+    let mut line_of = Vec::new();
     let mut need_size = Vec::new();
     for (ln, line) in BufReader::new(f).lines().enumerate() {
-        let line = line?;
+        let line = line.with_context(|| format!("{}:{}", path.display(), ln + 1))?;
+        // a byte-order mark is not part of the first accession
+        let line = if ln == 0 { line.strip_prefix('\u{feff}').unwrap_or(&line) } else { &line };
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -100,7 +118,10 @@ pub fn read_genomes_tsv(path: &Path) -> Result<Vec<InputGenome>> {
             bail!("{}:{}: expected >= 3 tab-separated columns", path.display(), ln + 1);
         }
         let est = match cols.get(3) {
-            Some(s) if !s.is_empty() => s.trim().parse::<u64>().with_context(|| format!("line {}: bad genome size", ln + 1))?,
+            Some(s) if !s.is_empty() => match s.trim().parse::<u64>() {
+                Ok(n) if n <= MAX_GENOME_BASES => n,
+                _ => bail!("{}:{}: bad genome size {s:?} (a number of bases, at most {MAX_GENOME_BASES})", path.display(), ln + 1),
+            },
             _ => {
                 need_size.push(out.len());
                 0
@@ -108,6 +129,7 @@ pub fn read_genomes_tsv(path: &Path) -> Result<Vec<InputGenome>> {
         };
         let accession = crate::catalog::normalize_accession(cols[0]);
         crate::catalog::check_accession(accession).with_context(|| format!("{}:{}", path.display(), ln + 1))?;
+        line_of.push(ln + 1);
         out.push(InputGenome {
             accession: accession.to_string(),
             path: cols[1].to_string(),
@@ -126,7 +148,7 @@ pub fn read_genomes_tsv(path: &Path) -> Result<Vec<InputGenome>> {
         .map(|&i| {
             let g = &out[i];
             let len = std::fs::metadata(&g.path).map(|m| m.len()).unwrap_or(0);
-            let e = if g.path.ends_with(".gz") { gzip_uncompressed_len(Path::new(&g.path), len) } else { len };
+            let e = uncompressed_len(Path::new(&g.path), len).min(MAX_GENOME_BASES);
             progress.inc(1);
             (i, e)
         })
@@ -138,8 +160,11 @@ pub fn read_genomes_tsv(path: &Path) -> Result<Vec<InputGenome>> {
     let mut seen = HashMap::new();
     for (i, g) in out.iter().enumerate() {
         if let Some(j) = seen.insert(g.accession.clone(), i) {
-            bail!("duplicate accession {} (lines {} and {})", g.accession, j + 1, i + 1);
+            bail!("{}: accession {} appears twice, on lines {} and {}", path.display(), g.accession, line_of[j], line_of[i]);
         }
+    }
+    if out.is_empty() {
+        bail!("{} lists no genomes", path.display());
     }
     Ok(out)
 }
@@ -238,7 +263,8 @@ pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>
             flush(&mut pool, &mut pool_bases, &mut packs);
             // Split into n roughly equal chunks: a genome goes to the chunk containing the
             // midpoint of its span in the cumulative base count.
-            let n_chunks = bases.div_ceil(opts.max_pack_bases.max(1)).max(1);
+            // no more chunks than genomes, whatever --max-pack-bases is
+            let n_chunks = bases.div_ceil(opts.max_pack_bases.max(1)).clamp(1, species.len() as u64);
             let mut chunks: Vec<Vec<usize>> = vec![Vec::new(); n_chunks as usize];
             let mut cum = 0u64;
             for &g in species {
@@ -298,7 +324,7 @@ mod tests {
         e.write_all(&data).unwrap();
         e.finish().unwrap();
         let len = std::fs::metadata(&one).unwrap().len();
-        assert_eq!(gzip_uncompressed_len(&one, len), data.len() as u64);
+        assert_eq!(uncompressed_len(&one, len), data.len() as u64);
         // a trailer that cannot be the whole file (here: an empty last member) is not believed
         let two = dir.path().join("two.fna.gz");
         let mut bytes = std::fs::read(&one).unwrap();
@@ -306,8 +332,13 @@ mod tests {
         e.write_all(b"").unwrap();
         bytes.extend(e.finish().unwrap());
         std::fs::write(&two, &bytes).unwrap();
-        assert_eq!(gzip_uncompressed_len(&two, bytes.len() as u64), (bytes.len() as f64 * 3.4) as u64);
-        assert_eq!(gzip_uncompressed_len(&dir.path().join("missing.gz"), 1000), 3400);
+        assert_eq!(uncompressed_len(&two, bytes.len() as u64), (bytes.len() as f64 * 3.4) as u64);
+        // a file that cannot be read keeps its length; so does a plain file named .gz, whose
+        // last four bytes are no gzip trailer
+        assert_eq!(uncompressed_len(&dir.path().join("missing.gz"), 1000), 1000);
+        let plain = dir.path().join("plain.fna.gz");
+        std::fs::write(&plain, &data).unwrap();
+        assert_eq!(uncompressed_len(&plain, data.len() as u64), data.len() as u64);
     }
 
     #[test]

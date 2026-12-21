@@ -31,6 +31,9 @@ const GENE_VERSION: u8 = 1;
 /// A Prodigal blob with genomes of Pyrodigal's or Prodigal-gv's variants of the format (bits 1
 /// to 3 of a genome's flags byte).
 const GENE_VERSION_VARIANTS: u8 = 3;
+/// A Prodigal blob with a genome whose `seqhdr`s end in a carriage return (bit 4 of its flags):
+/// its FASTA has CRLF line ends, and Prodigal keeps the `\r` of each header line.
+const GENE_VERSION_CR: u8 = 5;
 const FLAG_SCORES: u8 = 1;
 /// zstd level of the columns.
 pub(crate) const COLUMN_LEVEL: i32 = 19;
@@ -58,32 +61,78 @@ const NEGZERO_COL6: u8 = 1 << 7;
 const LEFT: u8 = 2;
 const RIGHT: u8 = 1;
 
-/// NCBI genetic codes, as amino acids for the codons in TCAG order.
-const CODES: [(u32, &[u8; 64]); 19] = [
-    (1, b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
-    (2, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSS**VVVVAAAADDEEGGGG"),
-    (3, b"FFLLSSSSYY**CCWWTTTTPPPPHHQQRRRRIIMMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
-    (4, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
-    (5, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSSSSVVVVAAAADDEEGGGG"),
-    (6, b"FFLLSSSSYYQQCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
-    (9, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNNKSSSSVVVVAAAADDEEGGGG"),
-    (10, b"FFLLSSSSYY**CCCWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
-    (11, b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
-    (12, b"FFLLSSSSYY**CC*WLLLSPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
-    (13, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSSGGVVVVAAAADDEEGGGG"),
-    (14, b"FFLLSSSSYYY*CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNNKSSSSVVVVAAAADDEEGGGG"),
-    (15, b"FFLLSSSSYY*QCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
-    (16, b"FFLLSSSSYY*LCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
-    (21, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNNKSSSSVVVVAAAADDEEGGGG"),
-    (22, b"FFLLSS*SYY*LCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
-    (23, b"FF*LSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
-    (24, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSSKVVVVAAAADDEEGGGG"),
-    (25, b"FFLLSSSSYY**CCGWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"),
+/// NCBI genetic codes: the amino acids of the codons in TCAG order, and the "Starts" line
+/// (`M` an initiation codon, `*` a codon that can end a gene), for every table of
+/// <https://www.ncbi.nlm.nih.gov/Taxonomy/Utils/wprintgc.cgi> (updated 2024-09-23; numbers 7, 8
+/// and 17–20 are not used). `genetic_codes_match_ncbi` checks them against the page's strings.
+#[rustfmt::skip]
+const CODES: [(u32, &[u8; 64], &[u8; 64]); 27] = [
+    (1, b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"---M------**--*----M---------------M----------------------------"),
+    (2, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSS**VVVVAAAADDEEGGGG", b"----------**--------------------MMMM----------**---M------------"),
+    (3, b"FFLLSSSSYY**CCWWTTTTPPPPHHQQRRRRIIMMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"----------**----------------------MM---------------M------------"),
+    (4, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"--MM------**-------M------------MMMM---------------M------------"),
+    (5, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSSSSVVVVAAAADDEEGGGG", b"---M------**--------------------MMMM---------------M------------"),
+    (6, b"FFLLSSSSYYQQCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"--------------*--------------------M----------------------------"),
+    (9, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNNKSSSSVVVVAAAADDEEGGGG", b"----------**-----------------------M---------------M------------"),
+    (10, b"FFLLSSSSYY**CCCWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"----------**-----------------------M----------------------------"),
+    (11, b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"---M------**--*----M------------MMMM---------------M------------"),
+    (12, b"FFLLSSSSYY**CC*WLLLSPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"----------**--*----M---------------M----------------------------"),
+    (13, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSSGGVVVVAAAADDEEGGGG", b"---M------**----------------------MM---------------M------------"),
+    (14, b"FFLLSSSSYYY*CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNNKSSSSVVVVAAAADDEEGGGG", b"-----------*-----------------------M----------------------------"),
+    (15, b"FFLLSSSSYY*QCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"----------*---*--------------------M----------------------------"),
+    (16, b"FFLLSSSSYY*LCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"----------*---*--------------------M----------------------------"),
+    (21, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNNKSSSSVVVVAAAADDEEGGGG", b"----------**-----------------------M---------------M------------"),
+    (22, b"FFLLSS*SYY*LCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"------*---*---*--------------------M----------------------------"),
+    (23, b"FF*LSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"--*-------**--*-----------------M--M---------------M------------"),
+    (24, b"FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSSKVVVVAAAADDEEGGGG", b"---M------**-------M---------------M---------------M------------"),
+    (25, b"FFLLSSSSYY**CCGWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"---M------**-----------------------M---------------M------------"),
+    (26, b"FFLLSSSSYY**CC*WLLLAPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"----------**--*----M---------------M----------------------------"),
+    (27, b"FFLLSSSSYYQQCCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"--------------*--------------------M----------------------------"),
+    (28, b"FFLLSSSSYYQQCCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"----------**--*--------------------M----------------------------"),
+    (29, b"FFLLSSSSYYYYCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"--------------*--------------------M----------------------------"),
+    (30, b"FFLLSSSSYYEECC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"--------------*--------------------M----------------------------"),
+    (31, b"FFLLSSSSYYEECCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"----------**-----------------------M----------------------------"),
+    (32, b"FFLLSSSSYY*WCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG", b"---M------*---*----M------------MMMM---------------M------------"),
+    (33, b"FFLLSSSSYYY*CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSSKVVVVAAAADDEEGGGG", b"---M-------*-------M---------------M---------------M------------"),
 ];
 
 /// The amino acids of NCBI genetic code `table`, for codons in TCAG order.
 pub fn genetic_code(table: u32) -> Option<&'static [u8; 64]> {
-    CODES.iter().find(|(t, _)| *t == table).map(|(_, c)| *c)
+    CODES.iter().find(|(t, _, _)| *t == table).map(|(_, c, _)| *c)
+}
+
+/// Every genetic code with `*` for each codon that can end a gene: the same as [`CODES`] but for
+/// tables 27, 28 and 31, where a codon codes inside a gene and ends one at its 3' end.
+static STOP_CODES: [[u8; 64]; CODES.len()] = {
+    let mut out = [[0u8; 64]; CODES.len()];
+    let mut t = 0;
+    while t < CODES.len() {
+        let mut i = 0;
+        while i < 64 {
+            out[t][i] = if CODES[t].2[i] == b'*' { b'*' } else { CODES[t].1[i] };
+            i += 1;
+        }
+        t += 1;
+    }
+    out
+};
+
+/// Genetic code `table` for finding where genes end: its amino acids, with `*` for every codon
+/// that can end a gene (see [`STOP_CODES`]). Proteins are translated with [`genetic_code`].
+pub fn stop_code(table: u32) -> Option<&'static [u8; 64]> {
+    CODES.iter().position(|(t, _, _)| *t == table).map(|i| &STOP_CODES[i])
+}
+
+/// NCBI's "Starts" line of genetic code `table`, for codons in TCAG order: `M` where the codon
+/// can start a gene, `*` where it can end one.
+pub fn starts_line(table: u32) -> Option<&'static [u8; 64]> {
+    CODES.iter().find(|(t, _, _)| *t == table).map(|(_, _, s)| *s)
+}
+
+/// Whether codon `c` can end a gene in `table`: a stop codon, or, in tables 27, 28 and 31, a
+/// codon that codes for an amino acid inside a gene but ends one at its 3' end.
+pub fn ends_gene(table: u32, c: [u8; 3]) -> bool {
+    stop_code(table).is_some_and(|code| amino(code, &c) == b'*')
 }
 
 fn base_index(b: u8) -> Option<usize> {
@@ -137,6 +186,15 @@ impl Contig {
     pub fn name(&self) -> &[u8] {
         let end = self.header.iter().position(|&b| b == b' ' || b == b'\t').unwrap_or(self.header.len());
         &self.header[..end]
+    }
+}
+
+/// The name the gene caller of `source` gives contig `c`: its name, or for a header line with
+/// none, `Prodigal_Seq_<n>` as Prodigal and Prodigal-gv write (Pyrodigal leaves it empty).
+fn seq_id<'a>(source: &str, c: usize, contig: &'a Contig) -> std::borrow::Cow<'a, [u8]> {
+    match contig.name() {
+        b"" if !source.starts_with("pyrodigal") => format!("Prodigal_Seq_{}", c + 1).into_bytes().into(),
+        name => name.into(),
     }
 }
 
@@ -194,6 +252,9 @@ pub struct GenomeGenes {
     pub genetic_code_attr: bool,
     /// The version line is repeated before each contig's Sequence Data line (Pyrodigal).
     pub version_per_contig: bool,
+    /// Every `seqhdr` ends in the carriage return of a header line with a CRLF line end, which
+    /// Prodigal keeps in it (and leaves out of the sequence name).
+    pub header_cr: bool,
     /// Column 2 of the gene lines.
     pub source: String,
     /// The distinct `# Model Data:` lines.
@@ -280,6 +341,22 @@ fn gene_gc(seq: &[u8], s: u64, e: u64) -> String {
     let bases = &seq[s as usize - 1..e as usize];
     let gc = bases.iter().filter(|&&b| b == b'G' || b == b'C').count();
     format!("{:.3}", gc as f64 / bases.len() as f64)
+}
+
+/// The `gc_cont` the gene caller wrote for a gene, which ties a GFF to the sequence it was called
+/// on: the share of the gene's bases that are not A or T (the caller reads every letter other
+/// than A, C, G and T as N, and counts N as G or C). On the minus strand, Prodigal and Pyrodigal
+/// (`calc_orf_gc`) count the stop codon and then each later codon's bases two positions to the
+/// right (past the contig's end counts as A or T); Prodigal-gv (`own_minus`) counts the gene's own.
+fn caller_gc(seq: &[u8], g: &Gene, own_minus: bool) -> String {
+    let gc = |i: usize| (i < seq.len() && seq[i] != b'A' && seq[i] != b'T') as usize;
+    let (s, e) = (g.start as usize - 1, g.end as usize);
+    let n: usize = if !g.minus || own_minus {
+        (s..e).map(gc).sum()
+    } else {
+        (s..s + 3).map(gc).sum::<usize>() + (1..(e - s) / 3).map(|k| (s + 3 * k + 2..s + 3 * k + 5).map(gc).sum::<usize>()).sum::<usize>()
+    };
+    format!("{:.3}", n as f64 / (e - s) as f64)
 }
 
 /// The right end of a gene whose 3' (plus strand) or 5' (minus strand) end runs off the right
@@ -474,7 +551,7 @@ pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) 
                 }
                 (None, None) => bail!("line {}: no translation table: the Model Data line states no transl_table and the genes table gives none", n + 1),
             };
-            code = genetic_code(table).with_context(|| format!("line {}: translation table {table} is not one gCompress knows", n + 1))?;
+            code = stop_code(table).with_context(|| format!("line {}: translation table {table} is not one gCompress knows", n + 1))?;
             cur_table = table;
             marks.push(expected.len());
             expected.extend_from_slice(model.as_bytes());
@@ -490,8 +567,9 @@ pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) 
         if f.len() != 9 {
             bail!("line {n}: expected 9 tab-separated columns, found {}", f.len());
         }
-        if f[0].as_bytes() != contig.name() {
-            bail!("line {n}: sequence {} is not contig {} of the genome ({})", f[0], c + 1, String::from_utf8_lossy(contig.name()));
+        let id = seq_id(f[1], c, contig);
+        if f[0].as_bytes() != &*id {
+            bail!("line {n}: sequence {} is not contig {} of the genome ({})", f[0], c + 1, String::from_utf8_lossy(&id));
         }
         if g.genes.is_empty() {
             g.source = f[1].to_string();
@@ -576,8 +654,17 @@ pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) 
             bail!("line {n}: gene length {} is not a multiple of 3", e - s + 1);
         }
         let gene = Gene { start: s, end: e, minus, partial, rbs: rbs_id };
-        right_end_index(&contig.seq, &gene, code).with_context(|| format!("line {n}: the gene at {s}..{e} ({}) {}", f[6], "does not fit the genome's sequence"))?;
+        right_end_index(&contig.seq, &gene, code).with_context(|| {
+            let why = prodigal_table_bug(cur_table).map_or(String::new(), |b| format!(" ({b}; gCompress follows NCBI)"));
+            format!("line {n}: the gene at {s}..{e} ({}) does not fit the genome's sequence{why}", f[6])
+        })?;
+        // the one value of the GFF that depends on every base of a gene: as the caller computes
+        // it, or as gCompress writes it (a GFF that gCompress extracted)
         let gc = gene_gc(&contig.seq, s, e);
+        let caller = caller_gc(&contig.seq, &gene, f[1].ends_with("-gv"));
+        if vals[5] != caller && vals[5] != gc {
+            bail!("line {n}: the gene at {s}..{e} ({}) has gc_cont={}, but its bases in the genome as stored give {caller}: the genes were called on a different sequence", f[6], vals[5]);
+        }
         // the line as gCompress writes it
         expected.extend_from_slice(f[..5].join("\t").as_bytes());
         expected.push(b'\t');
@@ -605,11 +692,14 @@ pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) 
         bail!("the version line is repeated {repeats} times; expected once per contig after the first, or never");
     }
     g.version_per_contig = repeats != 0;
-    // seqhdr is either every contig's name or every contig's whole header line
-    g.full_headers = seqhdrs.iter().zip(contigs).any(|(h, c)| h.as_bytes() != c.name());
+    // seqhdr is either every contig's name or every contig's whole header line; with CRLF
+    // line ends, Prodigal keeps the '\r' at its end
+    g.header_cr = !seqhdrs.is_empty() && seqhdrs.iter().all(|h| h.ends_with('\r'));
+    let strip = |h: &str| -> Vec<u8> { h.as_bytes()[..h.len() - usize::from(g.header_cr)].to_vec() };
+    g.full_headers = seqhdrs.iter().zip(contigs).any(|(h, c)| strip(h) != c.name());
     for (i, (h, c)) in seqhdrs.iter().zip(contigs).enumerate() {
         let want: &[u8] = if g.full_headers { &c.header } else { c.name() };
-        if h.as_bytes() != want {
+        if strip(h) != want {
             bail!("contig {}: seqhdr \"{h}\" is neither the name nor the header line of the genome's contig ({})", i + 1, String::from_utf8_lossy(&c.header));
         }
     }
@@ -621,7 +711,7 @@ pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) 
     let mut from = 0;
     for (c, &m) in marks.iter().enumerate() {
         exp.extend_from_slice(&expected[from..m]);
-        sequence_data_line(&mut exp, c, &contigs[c], g.full_headers);
+        sequence_data_line(&mut exp, c, &contigs[c], &g);
         from = m;
     }
     exp.extend_from_slice(&expected[from..]);
@@ -647,9 +737,50 @@ pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) 
         first_difference("gene FASTA", &with_gc(fna), &files.fna)?;
     }
     if let Some(faa) = input.faa {
-        first_difference("protein FASTA", &with_gc(faa), &files.faa)?;
+        first_difference("protein FASTA", &with_gc(faa), &files.faa).map_err(|e| match caller_differences(&g).first() {
+            Some(d) => e.context(format!("{d}, and gCompress writes the proteins NCBI's table and Prodigal 2.6.3 give")),
+            None => e,
+        })?;
     }
     Ok((g, files.hash()))
+}
+
+/// How Prodigal 2.6.3 translates the tables whose proteins it gets wrong, against NCBI's
+/// genetic codes, which gCompress follows.
+pub fn prodigal_table_bug(table: u32) -> Option<&'static str> {
+    match table {
+        10 => Some("Prodigal translates TGA as W in table 10, where NCBI's table 10 has C"),
+        16 => Some("Prodigal translates TAG as X in table 16, where NCBI's table 16 has L"),
+        24 => Some("Prodigal ends genes at TGA and translates AGA and AGG as R in table 24, where NCBI's table 24 has W, S and K"),
+        _ => None,
+    }
+}
+
+/// Whether a Model Data line is from Prodigal older than 2.6.3, which wrote the first residue of
+/// some 5'-partial genes differently.
+fn old_prodigal(model: &str) -> bool {
+    let Some(i) = model.find("version=Prodigal.v") else { return false };
+    let mut v: Vec<u32> = model[i + 18..].split(|c: char| !c.is_ascii_digit() && c != '.').next().unwrap_or("").split('.').map_while(|x| x.parse().ok()).collect();
+    // 2.50 and 2.60 are 2.5.0 and 2.6.0
+    if let [major, minor @ 10..=99] = v[..] {
+        v = vec![major, minor / 10, minor % 10];
+    }
+    !v.is_empty() && v < vec![2, 6, 3]
+}
+
+/// Why the proteins gCompress writes for a genome's genes may differ from its caller's protein
+/// FASTA: tables Prodigal translates unlike NCBI, and Prodigal before 2.6.3.
+pub fn caller_differences(g: &GenomeGenes) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut tables = g.contig_tables().unwrap_or_default();
+    tables.sort_unstable();
+    tables.dedup();
+    out.extend(tables.into_iter().filter_map(prodigal_table_bug).map(String::from));
+    if let Some(m) = g.models.iter().find(|m| old_prodigal(m)) {
+        let v = m.split("version=").nth(1).and_then(|r| r.split(';').next()).unwrap_or("");
+        out.push(format!("the GFF is from {v}, which translates the first codon of a 5'-partial gene unlike Prodigal 2.6.3"));
+    }
+    out
 }
 
 /// Fail with the first line where `given` (as gCompress would write it) and `rebuilt` differ.
@@ -671,9 +802,12 @@ pub(crate) fn first_difference(what: &str, given: &[u8], rebuilt: &[u8]) -> Resu
     }
 }
 
-fn sequence_data_line(out: &mut Vec<u8>, c: usize, contig: &Contig, full: bool) {
+fn sequence_data_line(out: &mut Vec<u8>, c: usize, contig: &Contig, g: &GenomeGenes) {
     out.extend_from_slice(format!("# Sequence Data: seqnum={};seqlen={};seqhdr=\"", c + 1, contig.seq.len()).as_bytes());
-    out.extend_from_slice(if full { &contig.header } else { contig.name() });
+    out.extend_from_slice(if g.full_headers { &contig.header } else { contig.name() });
+    if g.header_cr {
+        out.push(b'\r');
+    }
     out.extend_from_slice(b"\"\n");
 }
 
@@ -736,12 +870,13 @@ pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> 
                 f.gff.extend_from_slice(g.version_line.as_bytes());
                 f.gff.push(b'\n');
             }
-            sequence_data_line(&mut f.gff, c, contig, g.full_headers);
+            sequence_data_line(&mut f.gff, c, contig, g);
             f.gff.extend_from_slice(g.models[g.contig_model[c] as usize].as_bytes());
             f.gff.push(b'\n');
         }
         let code = genetic_code(tables[c]).with_context(|| format!("translation table {} is not one gCompress knows", tables[c]))?;
-        let name = contig.name();
+        let stops = stop_code(tables[c]).with_context(|| format!("translation table {} is not one gCompress knows", tables[c]))?;
+        let name = &*seq_id(&g.source, c, contig);
         for k in 1..=g.contig_genes[c] as usize {
             let gene = g.genes.get(gi).context("fewer genes than the contigs count")?;
             let sc = g.scores.as_ref().and_then(|v| v.get(gi));
@@ -775,7 +910,7 @@ pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> 
                 }
                 let _ = write!(f.gff, "\t{strand}\t0\tID=");
                 if g.id_by_name {
-                    f.gff.extend_from_slice(name);
+                    f.gff.extend_from_slice(contig.name());
                     let _ = write!(f.gff, "_{k}");
                 } else {
                     let _ = write!(f.gff, "{}_{k}", c + 1);
@@ -805,12 +940,17 @@ pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> 
             if want.faa {
                 f.faa.extend_from_slice(&head);
                 let edge = five_edge(gene);
-                let protein: Vec<u8> = bases
-                    .as_chunks::<3>()
-                    .0
+                let codons = bases.as_chunks::<3>().0;
+                let three_edge = gene.partial & if gene.minus { LEFT } else { RIGHT } != 0;
+                let protein: Vec<u8> = codons
                     .iter()
                     .enumerate()
-                    .map(|(i, cod)| if i == 0 && !edge && is_start(cod) { b'M' } else { amino(code, cod) })
+                    .map(|(i, cod)| match i {
+                        0 if !edge && is_start(cod) => b'M',
+                        // the stop codon, which in tables 27, 28 and 31 codes inside a gene
+                        _ if i + 1 == codons.len() && !three_edge => amino(stops, cod),
+                        _ => amino(code, cod),
+                    })
                     .collect();
                 wrap(&mut f.faa, &protein, 60);
             }
@@ -885,7 +1025,7 @@ impl<'a> BlobGenome<'a> {
         let mut b = BlobGenome { index, genes, hash, start_k: Vec::new(), start_types: Vec::new() };
         let mut gi = 0;
         for (c, contig) in contigs.iter().enumerate() {
-            let code = genetic_code(tables[c]).context("unknown translation table")?;
+            let code = stop_code(tables[c]).context("unknown translation table")?;
             for gene in genes.genes.get(gi..gi + genes.contig_genes[c] as usize).context("gene counts do not add up")? {
                 if let Some(k) = right_end_index(&contig.seq, gene, code)? {
                     b.start_k.push(k);
@@ -936,7 +1076,7 @@ pub fn encode_blob(genomes: &[BlobGenome], scores: bool) -> Result<Vec<u8>> {
             text.str(m);
         }
         text.uvar(g.table as u64);
-        text.u8(g.full_headers as u8 | (g.id_by_name as u8) << 1 | (g.genetic_code_attr as u8) << 2 | (g.version_per_contig as u8) << 3);
+        text.u8(g.full_headers as u8 | (g.id_by_name as u8) << 1 | (g.genetic_code_attr as u8) << 2 | (g.version_per_contig as u8) << 3 | (g.header_cr as u8) << 4);
         let rbs: Vec<u64> = g
             .rbs
             .iter()
@@ -1000,8 +1140,15 @@ pub fn encode_blob(genomes: &[BlobGenome], scores: bool) -> Result<Vec<u8>> {
         .collect();
     let mut w = Writer::new();
     w.fixed(GENE_MAGIC);
-    // version 3 only when a genome needs it, so that older builds still read the rest
-    w.u8(if genomes.iter().any(|bg| bg.genes.id_by_name || bg.genes.genetic_code_attr || bg.genes.version_per_contig) { GENE_VERSION_VARIANTS } else { GENE_VERSION });
+    // version 3 or 5 only when a genome needs it, so that older builds still read the rest
+    let version = if genomes.iter().any(|bg| bg.genes.header_cr) {
+        GENE_VERSION_CR
+    } else if genomes.iter().any(|bg| bg.genes.id_by_name || bg.genes.genetic_code_attr || bg.genes.version_per_contig) {
+        GENE_VERSION_VARIANTS
+    } else {
+        GENE_VERSION
+    };
+    w.u8(version);
     w.u8(if scores { FLAG_SCORES } else { 0 });
     w.uvar(genomes.len() as u64);
     for bg in genomes {
@@ -1054,6 +1201,7 @@ struct GenomeHead {
     id_by_name: bool,
     genetic_code_attr: bool,
     version_per_contig: bool,
+    header_cr: bool,
 }
 
 /// A decoded gene blob.
@@ -1074,7 +1222,7 @@ impl Blob {
             bail!("not a gene blob");
         }
         let v = r.u8()?;
-        if v != GENE_VERSION && v != GENE_VERSION_VARIANTS {
+        if v != GENE_VERSION && v != GENE_VERSION_VARIANTS && v != GENE_VERSION_CR {
             bail!("unsupported gene blob version {v}");
         }
         let scores = r.u8()? & FLAG_SCORES != 0;
@@ -1096,12 +1244,17 @@ impl Blob {
             }
             dir.push((r.uvar()?, r.uvar()?));
         }
+        // a column of numbers holds a value of at most 8 bytes per gene or per contig
+        let per_item = entries.iter().map(|e| u64::from(e.genes)).sum::<u64>().max(entries.iter().map(|e| u64::from(e.contigs)).sum());
+        let number_bound = 1 + 8 * per_item;
         let mut raws = Vec::with_capacity(n_cols);
-        for &(raw_len, len) in &dir {
-            if raw_len > MAX_COLUMN_BYTES || len > r.remaining() as u64 {
+        for (c, &(raw_len, len)) in dir.iter().enumerate() {
+            let bound = if c <= C_RBS_DICT { MAX_COLUMN_BYTES } else { number_bound.min(MAX_COLUMN_BYTES) };
+            if raw_len > bound || len > r.remaining() as u64 {
                 bail!("corrupt gene blob: column length");
             }
-            let mut out = Vec::with_capacity(raw_len as usize);
+            // grown as the frame expands, not reserved from a length the blob states
+            let mut out = Vec::new();
             zstd::stream::read::Decoder::new(r.fixed(len as usize)?)?.take(raw_len + 1).read_to_end(&mut out)?;
             if out.len() as u64 != raw_len {
                 bail!("corrupt gene blob: column length");
@@ -1120,10 +1273,10 @@ impl Blob {
             let models = (0..nm).map(|_| t.str()).collect::<Result<_>>()?;
             let table = t.u32()?;
             let flags = t.u8()?;
-            if flags > if v == GENE_VERSION { 1 } else { 15 } {
+            if flags > match v { GENE_VERSION => 1, GENE_VERSION_VARIANTS => 15, _ => 31 } {
                 bail!("corrupt gene blob: genome flags");
             }
-            heads.push(GenomeHead { version_line, source, models, table, full_headers: flags & 1 != 0, id_by_name: flags & 2 != 0, genetic_code_attr: flags & 4 != 0, version_per_contig: flags & 8 != 0 });
+            heads.push(GenomeHead { version_line, source, models, table, full_headers: flags & 1 != 0, id_by_name: flags & 2 != 0, genetic_code_attr: flags & 4 != 0, version_per_contig: flags & 8 != 0, header_cr: flags & 16 != 0 });
         }
         let mut d = Reader::new(&raws[C_RBS_DICT]);
         let mut rbs = Vec::new();
@@ -1177,6 +1330,7 @@ impl Blob {
             id_by_name: h.id_by_name,
             genetic_code_attr: h.genetic_code_attr,
             version_per_contig: h.version_per_contig,
+            header_cr: h.header_cr,
             source: h.source.clone(),
             models: h.models.clone(),
             contig_model: c[C_CONTIG_MODEL][ci..ci + nc].iter().map(|&m| m as u32).collect(),
@@ -1194,11 +1348,11 @@ impl Blob {
         let mut rtab: HashMap<u32, i64> = HashMap::new();
         let mut ttab: HashMap<[u8; 4], i64> = HashMap::new();
         for (cn, contig) in contigs.iter().enumerate() {
-            let code = genetic_code(tables[cn]).with_context(|| format!("translation table {} is not one gCompress knows", tables[cn]))?;
+            let code = stop_code(tables[cn]).with_context(|| format!("translation table {} is not one gCompress knows", tables[cn]))?;
             let len = contig.seq.len() as i64;
             let mut prev_end = 0i64;
             for _ in 0..g.contig_genes[cn] {
-                let start = prev_end + unzigzag(c[C_GAP][gi]);
+                let start = prev_end.checked_add(unzigzag(c[C_GAP][gi])).context("corrupt gene blob: gene position")?;
                 let sp = c[C_SP][gi];
                 let (minus, partial) = (sp & 1 != 0, (sp >> 1) as u8);
                 if start < 1 || start > len || partial > 3 {
@@ -1217,19 +1371,21 @@ impl Blob {
                 let rbs = u32::try_from(c[C_RBS][gi]).ok().filter(|&r| (r as usize) < g.rbs.len()).context("corrupt gene blob: RBS index")?;
                 let gene = Gene { start: start as u64, end, minus, partial, rbs };
                 if let Some(sv) = g.scores.as_mut() {
+                    // stored values of a damaged blob may be anything: the arithmetic wraps, and
+                    // the genome's checksum finds the result wrong
                     let s = |k: usize| unzigzag(c[C_SCORES + k][gi]);
                     let mut v = [0i64; N_SCORES];
-                    v[CONF] = 10000 - s(0);
+                    v[CONF] = 10000i64.wrapping_sub(s(0));
                     v[CSCORE] = s(1);
                     v[USCORE] = s(2);
-                    v[RSCORE] = rtab.get(&rbs).copied().unwrap_or(0) + s(3);
+                    v[RSCORE] = rtab.get(&rbs).copied().unwrap_or(0).wrapping_add(s(3));
                     rtab.insert(rbs, v[RSCORE]);
                     let key = start_key(&contig.seq, &gene);
-                    v[TSCORE] = ttab.get(&key).copied().unwrap_or(0) + s(4);
+                    v[TSCORE] = ttab.get(&key).copied().unwrap_or(0).wrapping_add(s(4));
                     ttab.insert(key, v[TSCORE]);
-                    v[SSCORE] = v[RSCORE] + v[USCORE] + v[TSCORE] + s(5);
-                    v[SCORE] = v[CSCORE] + v[SSCORE] + s(6);
-                    sv.push(Scores { v, col6: predict_col6(v[SCORE]) + s(7), negzero: c[C_NEGZERO][gi] as u8 });
+                    v[SSCORE] = v[RSCORE].wrapping_add(v[USCORE]).wrapping_add(v[TSCORE]).wrapping_add(s(5));
+                    v[SCORE] = v[CSCORE].wrapping_add(v[SSCORE]).wrapping_add(s(6));
+                    sv.push(Scores { v, col6: predict_col6(v[SCORE]).wrapping_add(s(7)), negzero: c[C_NEGZERO][gi] as u8 });
                 }
                 g.genes.push(gene);
                 prev_end = end as i64;
@@ -1279,7 +1435,7 @@ pub enum AnyBlob {
 impl AnyBlob {
     pub fn parse(bytes: &[u8]) -> Result<AnyBlob> {
         match bytes.get(4) {
-            Some(&GENE_VERSION | &GENE_VERSION_VARIANTS) => Ok(AnyBlob::Prodigal(Blob::parse(bytes)?)),
+            Some(&GENE_VERSION | &GENE_VERSION_VARIANTS | &GENE_VERSION_CR) => Ok(AnyBlob::Prodigal(Blob::parse(bytes)?)),
             Some(&crate::gff::BLOB_VERSION | &crate::gff::BLOB_VERSION_FORMS) => Ok(AnyBlob::Gff(crate::gff::GffBlob::parse(bytes)?)),
             Some(v) if bytes.starts_with(GENE_MAGIC) => bail!("unsupported gene blob version {v}"),
             _ => bail!("not a gene blob"),
@@ -1495,6 +1651,8 @@ pub struct GeneRow {
 pub fn read_genes_table(path: &std::path::Path) -> Result<Vec<GeneRow>> {
     let text = read_text_file(&path.to_string_lossy())?;
     let text = String::from_utf8(text).with_context(|| format!("{} is not UTF-8 text", path.display()))?;
+    // a byte-order mark is not part of the first accession
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut rows = Vec::new();
     for (i, line) in text.lines().enumerate() {
         if line.is_empty() || line.starts_with('#') || (i == 0 && line.starts_with("accession")) {
@@ -1522,9 +1680,91 @@ mod tests {
         Contig { header: name.as_bytes().to_vec(), seq: seq.as_bytes().to_vec() }
     }
 
+    /// The strings of NCBI's page, as copied from it (table, AAs, Starts).
+    const NCBI_PAGE: &str = "
+        1 FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG ---M------**--*----M---------------M----------------------------
+        2 FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSS**VVVVAAAADDEEGGGG ----------**--------------------MMMM----------**---M------------
+        3 FFLLSSSSYY**CCWWTTTTPPPPHHQQRRRRIIMMTTTTNNKKSSRRVVVVAAAADDEEGGGG ----------**----------------------MM---------------M------------
+        4 FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG --MM------**-------M------------MMMM---------------M------------
+        5 FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSSSSVVVVAAAADDEEGGGG ---M------**--------------------MMMM---------------M------------
+        6 FFLLSSSSYYQQCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG --------------*--------------------M----------------------------
+        9 FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNNKSSSSVVVVAAAADDEEGGGG ----------**-----------------------M---------------M------------
+        10 FFLLSSSSYY**CCCWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG ----------**-----------------------M----------------------------
+        11 FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG ---M------**--*----M------------MMMM---------------M------------
+        12 FFLLSSSSYY**CC*WLLLSPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG ----------**--*----M---------------M----------------------------
+        13 FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSSGGVVVVAAAADDEEGGGG ---M------**----------------------MM---------------M------------
+        14 FFLLSSSSYYY*CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNNKSSSSVVVVAAAADDEEGGGG -----------*-----------------------M----------------------------
+        15 FFLLSSSSYY*QCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG ----------*---*--------------------M----------------------------
+        16 FFLLSSSSYY*LCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG ----------*---*--------------------M----------------------------
+        21 FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNNKSSSSVVVVAAAADDEEGGGG ----------**-----------------------M---------------M------------
+        22 FFLLSS*SYY*LCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG ------*---*---*--------------------M----------------------------
+        23 FF*LSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG --*-------**--*-----------------M--M---------------M------------
+        24 FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSSKVVVVAAAADDEEGGGG ---M------**-------M---------------M---------------M------------
+        25 FFLLSSSSYY**CCGWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG ---M------**-----------------------M---------------M------------
+        26 FFLLSSSSYY**CC*WLLLAPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG ----------**--*----M---------------M----------------------------
+        27 FFLLSSSSYYQQCCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG --------------*--------------------M----------------------------
+        28 FFLLSSSSYYQQCCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG ----------**--*--------------------M----------------------------
+        29 FFLLSSSSYYYYCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG --------------*--------------------M----------------------------
+        30 FFLLSSSSYYEECC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG --------------*--------------------M----------------------------
+        31 FFLLSSSSYYEECCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG ----------**-----------------------M----------------------------
+        32 FFLLSSSSYY*WCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG ---M------*---*----M------------MMMM---------------M------------
+        33 FFLLSSSSYYY*CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSSKVVVVAAAADDEEGGGG ---M-------*-------M---------------M---------------M------------
+    ";
+
+    #[test]
+    fn genetic_codes_match_ncbi() {
+        let page: Vec<(u32, &str, &str)> = NCBI_PAGE
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                let f: Vec<&str> = l.split_whitespace().collect();
+                (f[0].parse().unwrap(), f[1], f[2])
+            })
+            .collect();
+        assert_eq!(page.len(), CODES.len());
+        for ((t, aas, starts), (ct, c, cs)) in page.iter().zip(CODES) {
+            assert_eq!((*t, aas.as_bytes(), starts.as_bytes()), (ct, &c[..], &cs[..]), "table {t}");
+        }
+        // the differences from the standard code that the three tables of B35 are known for
+        assert_eq!(amino(genetic_code(10).unwrap(), b"TGA"), b'C');
+        assert_eq!(amino(genetic_code(16).unwrap(), b"TAG"), b'L');
+        assert_eq!(amino(genetic_code(24).unwrap(), b"TGA"), b'W');
+        assert_eq!(amino(genetic_code(24).unwrap(), b"AGA"), b'S');
+        assert_eq!(amino(genetic_code(24).unwrap(), b"AGG"), b'K');
+        // a codon that codes inside a gene and ends one at its 3' end
+        assert!(ends_gene(28, *b"TAA") && amino(genetic_code(28).unwrap(), b"TAA") == b'Q');
+        assert!(ends_gene(31, *b"TAG") && !ends_gene(31, *b"TGA"));
+        assert!(ends_gene(11, *b"TGA") && !ends_gene(11, *b"TGG") && !ends_gene(11, *b"TNA"));
+    }
+
+    #[test]
+    fn caller_gene_gc() {
+        let seq = b"TTAAAGCGAGCA";
+        let minus = Gene { start: 1, end: 9, minus: true, ..Default::default() };
+        // Prodigal: the stop TTA, then GCG and AGC, each two bases right of its codon
+        assert_eq!(caller_gc(seq, &minus, false), "0.556");
+        // Prodigal-gv, and the plus strand: the gene's own bases
+        assert_eq!(caller_gc(seq, &minus, true), "0.333");
+        assert_eq!(caller_gc(seq, &Gene { minus: false, ..minus }, false), "0.333");
+        // N counts as G or C; past the contig's end as A or T
+        assert_eq!(caller_gc(b"NTAAAA", &Gene { start: 1, end: 6, ..Default::default() }, false), "0.167");
+        assert_eq!(caller_gc(b"TAAGGG", &Gene { start: 1, end: 6, minus: true, ..Default::default() }, false), "0.167");
+    }
+
+    #[test]
+    fn prodigal_versions() {
+        assert!(old_prodigal("# Model Data: version=Prodigal.v2.6.2;run_type=Single;transl_table=11"));
+        assert!(old_prodigal("# Model Data: version=Prodigal.v2.60;run_type=Single"));
+        assert!(old_prodigal("# Model Data: version=Prodigal.v2.50;run_type=Single"));
+        assert!(!old_prodigal("# Model Data: version=Prodigal.v2.6.3;run_type=Single;transl_table=11"));
+        assert!(!old_prodigal("# Model Data: version=Prodigal.v2.11.0-gv;run_type=Single"));
+        assert!(!old_prodigal("# Model Data: version=pyrodigal.v3.6.3;run_type=Single"));
+        assert!(prodigal_table_bug(11).is_none() && prodigal_table_bug(24).is_some());
+    }
+
     #[test]
     fn codes() {
-        for (t, c) in CODES {
+        for (t, c, _) in CODES {
             assert!(c.iter().filter(|&&a| a == b'*').count() <= 4, "table {t}");
         }
         assert_eq!(genetic_code(1), genetic_code(11));
@@ -1632,6 +1872,27 @@ mod tests {
         // a contig of another length
         let short = vec![contig("c1", &s1[..59]), contigs[1].clone()];
         assert!(parse_prodigal(&GeneInput { gff: gff.as_bytes(), ..Default::default() }, &short, false).is_err());
+        // a genome stored with CRLF line ends: Prodigal keeps the '\r' of each header line in
+        // seqhdr, and leaves it out of the sequence name (review B48)
+        let crlf = gff.replace("seqhdr=\"c1\"", "seqhdr=\"c1 first contig\r\"").replace("seqhdr=\"c2\"", "seqhdr=\"c2\r\"");
+        let (g, hash) = parse_prodigal(&GeneInput { gff: crlf.as_bytes(), ..Default::default() }, &contigs, true).unwrap();
+        assert!(g.header_cr && g.full_headers);
+        let blob = encode_blob(&[BlobGenome::new(7, &g, hash, &contigs).unwrap()], true).unwrap();
+        assert_eq!(blob[4], GENE_VERSION_CR);
+        let back = Blob::parse(&blob).unwrap().genome(0, &contigs).unwrap();
+        assert_eq!(String::from_utf8(render(&back, &contigs, Want::ALL).unwrap().gff).unwrap(), crlf);
+        // a header line with no name: Prodigal calls the contig Prodigal_Seq_<n>
+        let unnamed = vec![contigs[0].clone(), contig("", "CCCATGAAATAGGG")];
+        let prod = gff.replace("seqhdr=\"c2\"", "seqhdr=\"\"").replace("c2\tProdigal", "Prodigal_Seq_2\tProdigal");
+        let (g, _) = parse_prodigal(&GeneInput { gff: prod.as_bytes(), ..Default::default() }, &unnamed, true).unwrap();
+        let files = render(&g, &unnamed, Want::ALL).unwrap();
+        assert_eq!(String::from_utf8(files.gff).unwrap(), prod);
+        assert!(files.faa.windows(18).any(|w| w == b">Prodigal_Seq_2_1 "));
+        // ... and Pyrodigal leaves it empty
+        let pyro = gff.replace("seqhdr=\"c2\"", "seqhdr=\"\"").replace("c2\tProdigal", "\tProdigal").replace("Prodigal_v2.6.3\t", "pyrodigal_v3.7.1\t");
+        let (g, _) = parse_prodigal(&GeneInput { gff: pyro.as_bytes(), ..Default::default() }, &unnamed, true).unwrap();
+        assert_eq!(String::from_utf8(render(&g, &unnamed, Want::ALL).unwrap().gff).unwrap(), pyro);
+        assert!(parse_prodigal(&GeneInput { gff: prod.replace("Prodigal_Seq_2\t", "\t").as_bytes(), ..Default::default() }, &unnamed, true).is_err());
     }
 
     #[test]

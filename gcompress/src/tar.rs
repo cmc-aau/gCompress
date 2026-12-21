@@ -12,13 +12,38 @@ pub const RECORD: u64 = 10_240;
 /// Largest size the 11-digit octal field holds; larger sizes use the GNU base-256 form.
 const MAX_OCTAL_SIZE: u64 = 0o77_777_777_777;
 
-/// Header for a regular file `name` of `size` bytes, mode 0644, owned by root.
-pub fn header(name: &str, size: u64, mtime: u64) -> Result<[u8; BLOCK]> {
-    if name.is_empty() || name.len() > 100 {
-        bail!("{name:?} cannot be a tar member name (1 to 100 bytes)");
+/// Header for a regular file `name` of `size` bytes, mode 0644, owned by root: one 512-byte
+/// ustar block for a name of up to 100 bytes, or one that splits at a `/` into a prefix of up to
+/// 155 bytes and a name of up to 100; any longer name is carried by a PAX extended header
+/// (`path=`) before the ustar block, as GNU tar, bsdtar and Python's tarfile read it.
+pub fn header(name: &str, size: u64, mtime: u64) -> Result<Vec<u8>> {
+    if name.is_empty() || name.contains('\0') {
+        bail!("{name:?} cannot be a tar member name");
     }
+    if name.len() <= 100 {
+        return Ok(ustar(name.as_bytes(), b"", size, mtime, b'0').to_vec());
+    }
+    let n = name.len();
+    if let Some(p) = name.bytes().enumerate().filter(|&(i, b)| b == b'/' && i <= 155 && n - i - 1 <= 100 && n - i - 1 > 0).map(|(i, _)| i).next() {
+        return Ok(ustar(&name.as_bytes()[p + 1..], &name.as_bytes()[..p], size, mtime, b'0').to_vec());
+    }
+    let record = pax_record("path", name);
+    let mut out = ustar(b"././@PaxHeader", b"", record.len() as u64, mtime, b'x').to_vec();
+    out.extend_from_slice(&record);
+    out.resize(out.len() + padding(record.len() as u64), 0);
+    // the ustar name is a stand-in that readers replace with the PAX path
+    let mut cut = 100;
+    while !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    out.extend_from_slice(&ustar(&name.as_bytes()[..cut], b"", size, mtime, b'0'));
+    Ok(out)
+}
+
+/// One ustar header block.
+fn ustar(name: &[u8], prefix: &[u8], size: u64, mtime: u64, kind: u8) -> [u8; BLOCK] {
     let mut h = [0u8; BLOCK];
-    h[..name.len()].copy_from_slice(name.as_bytes());
+    h[..name.len()].copy_from_slice(name);
     octal(&mut h[100..108], 0o644);
     octal(&mut h[108..116], 0); // uid
     octal(&mut h[116..124], 0); // gid
@@ -30,13 +55,24 @@ pub fn header(name: &str, size: u64, mtime: u64) -> Result<[u8; BLOCK]> {
     }
     octal(&mut h[136..148], mtime.min(MAX_OCTAL_SIZE));
     h[148..156].fill(b' '); // the checksum field counts as spaces while it is summed
-    h[156] = b'0'; // regular file
+    h[156] = kind;
     h[257..263].copy_from_slice(b"ustar\0");
     h[263..265].copy_from_slice(b"00");
+    h[345..345 + prefix.len()].copy_from_slice(prefix);
     let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
     h[148..154].copy_from_slice(format!("{sum:06o}").as_bytes());
     h[154] = 0;
-    Ok(h)
+    h
+}
+
+/// A PAX record, `"<length> <key>=<value>\n"`, whose length counts its own digits.
+fn pax_record(key: &str, value: &str) -> Vec<u8> {
+    let body = key.len() + value.len() + 3; // ' ', '=', '\n'
+    let mut len = body + 1;
+    while len != body + len.to_string().len() {
+        len = body + len.to_string().len();
+    }
+    format!("{len} {key}={value}\n").into_bytes()
 }
 
 /// Zero bytes that follow a member of `size` bytes.
@@ -86,8 +122,21 @@ mod tests {
         assert_eq!(u64::from_be_bytes(h[128..136].try_into().unwrap()), 1 << 40);
         assert_eq!(&header("edge", MAX_OCTAL_SIZE, 0).unwrap()[124..136], b"77777777777\0");
         assert!(header("", 1, 0).is_err());
-        assert!(header(&"x".repeat(101), 1, 0).is_err());
-        assert!(header(&"x".repeat(100), 1, 0).is_ok());
+        assert_eq!(header(&"x".repeat(100), 1, 0).unwrap().len(), BLOCK);
+        // a long name split into ustar's prefix and name
+        let long = format!("{}/{}", "d".repeat(120), "f".repeat(90));
+        let h = header(&long, 1, 0).unwrap();
+        assert_eq!(h.len(), BLOCK);
+        assert_eq!(&h[..90], "f".repeat(90).as_bytes());
+        assert_eq!(&h[345..465], "d".repeat(120).as_bytes());
+        // a name no split fits: a PAX header first
+        let h = header(&"x".repeat(300), 1, 0).unwrap();
+        assert_eq!(h.len(), 3 * BLOCK);
+        assert_eq!(h[156], b'x');
+        let rec = pax_record("path", &"x".repeat(300));
+        assert_eq!(&h[BLOCK..BLOCK + rec.len()], &rec[..]);
+        assert_eq!(rec.len().to_string(), String::from_utf8_lossy(&rec).split(' ').next().unwrap());
+        assert_eq!(pax_record("path", "abcd"), b"13 path=abcd\n");
     }
 
     #[test]

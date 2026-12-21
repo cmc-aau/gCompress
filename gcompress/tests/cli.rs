@@ -1095,3 +1095,50 @@ fn restore_past_genes_rename_output_errors_and_selection() {
     let quoted = text_of(&["list", &archive, "--taxon", "s__G9 delta", "--where", "(contigs = 2) AND species != 'a)b' AND \"genus\" != ')'"]);
     assert_eq!(quoted.lines().count(), 2, "{quoted}");
 }
+
+/// Second review, B30, B31 and B33: numbers a float would change stay text, a column of
+/// numbers with a few other values is reported (and `--null` makes it numeric), and the
+/// table rows of removed genomes are hidden until the genomes are restored.
+#[test]
+fn table_types_and_rows_of_removed_genomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    write_genomes(d, 0..6, "genomes.tsv");
+    let a = p("a.gcz");
+    ok(&["build", "-g", &p("genomes.tsv"), "-o", &a, "-q"]);
+    let mut meta = String::from("accession\tcompleteness\tbig\n");
+    for i in 0..6 {
+        let completeness = ["90", "95", "100", "unknown", "97", "99"][i];
+        let big = if i == 0 { "1234567890123456789" } else { "2.5" };
+        meta += &format!("GCF_{i:09}.1\t{completeness}\t{big}\n");
+    }
+    std::fs::write(p("meta.tsv"), &meta).unwrap();
+    let add = gcompress(&["table", "add", &a, "metadata", &p("meta.tsv")]);
+    let log = String::from_utf8_lossy(&add.stderr);
+    assert!(add.status.success(), "{log}");
+    assert!(log.contains("column completeness: 1 of 6 values are not numbers (\"unknown\" (1))") && log.contains("--null \"unknown\""), "{log}");
+    assert!(log.contains("column big: numbers such as \"1234567890123456789\""), "{log}");
+    let schema = text_of(&["table", "schema", &a, "metadata"]);
+    assert!(schema.contains("completeness\ttext") && schema.contains("big\ttext"), "{schema}");
+    assert_eq!(text_of(&["table", "export", &a, "metadata", "--columns", "big", "--no-header"]).lines().next(), Some("1234567890123456789"), "every digit kept");
+    // with "unknown" read as missing the column is a number and compares as one
+    let again = gcompress(&["table", "add", &a, "metadata", &p("meta.tsv"), "--replace", "--null", "unknown"]);
+    assert!(!String::from_utf8_lossy(&again.stderr).contains("column completeness"), "{}", String::from_utf8_lossy(&again.stderr));
+    assert!(text_of(&["table", "schema", &a, "metadata"]).contains("completeness\tinteger\t1"));
+    let mut high: Vec<String> = text_of(&["list", &a, "--where", "completeness >= 95"]).lines().map(String::from).collect();
+    high.sort();
+    assert_eq!(high, ["GCF_000000001.1", "GCF_000000002.1", "GCF_000000004.1", "GCF_000000005.1"]);
+
+    // B33: rows of removed genomes are hidden from queries and exports, and come back on restore
+    std::fs::write(p("rm.txt"), "GCF_000000002.1\n").unwrap();
+    ok(&["append", &a, "--remove", &p("rm.txt"), "-q"]);
+    let ids = text_of(&["list", &a, "--sql", "SELECT accession FROM metadata"]);
+    assert_eq!(ids.lines().count(), 5, "{ids}");
+    assert!(!ids.contains("GCF_000000002.1"));
+    assert_eq!(text_of(&["table", "export", &a, "metadata", "--no-header"]).lines().count(), 5);
+    assert_eq!(text_of(&["sql", &a, "--no-header", "SELECT count(*) FROM metadata"]), "5\n");
+    ok(&["append", &a, "-g", &p("genomes.tsv"), "-q"]);
+    assert_eq!(text_of(&["table", "export", &a, "metadata", "--no-header"]).lines().count(), 6);
+    assert_eq!(text_of(&["list", &a, "--where", "completeness = 100"]), "GCF_000000002.1\n");
+}

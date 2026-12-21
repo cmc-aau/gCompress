@@ -672,7 +672,19 @@ this table.
 
 **Pyrodigal and Prodigal-gv** go in the Prodigal profile, with the variants of §5.5 as per-genome flags. A gene blob
 that has a genome using one is version 3, which older builds refuse; blobs without them stay version 1, so R232's
-are unchanged. Neither caller states a table that the genes table must supply: Prodigal-gv's per-contig
+are unchanged. One more flag (bit 4) marks a genome stored with CRLF line ends: Prodigal keeps the `\r` of each
+header line in `seqhdr` (not in the sequence name), and a blob with such a genome is version 5. A contig whose header
+line has no name is `Prodigal_Seq_<n>` to Prodigal and Prodigal-gv and empty to Pyrodigal; the source tells them
+apart, so it needs no flag.
+
+**Genetic codes and gene GC (2026-12-22).** gCompress translates with all 27 of NCBI's tables, with their start and
+stop codons, pinned by a test against NCBI's page. Prodigal 2.6.3 differs from NCBI in three: table 10 (TGA is W, NCBI
+C), 16 (TAG a stop, NCBI L) and 24 (AGA and AGG R, NCBI S and K; TGA ends a gene, NCBI W); gCompress follows NCBI and
+says so when Prodigal's files for these tables are added. Each gene's `gc_cont` is checked against the stored genome
+as its caller computes it: Prodigal 2.6.3 and Pyrodigal count a minus-strand gene's GC from its stop codon and each
+later codon's bases two positions on (past the contig's end as A or T), and N or IUPAC letters as G or C; Prodigal-gv
+counts the gene's own bases. This matched every one of 991,137 genes of 300 R232 genomes. The files gCompress writes
+still give each gene its own GC, as before, so stored checksums are unchanged. Neither caller states a table that the genes table must supply: Prodigal-gv's per-contig
 `transl_table` and `genetic_code` are both checked.
 
 **`--profile gff`** (gene blob version 4, profile 3) keeps any other caller's files. The GFF is stored as in §12, and

@@ -274,7 +274,7 @@ fn end_candidates(seq: &[u8], start: u64, minus: bool, code: &[u8; 64], table: u
 
 /// How the end of feature `f` is stored (see [`GffGenome::ends`]).
 fn end_code(seq: &[u8], f: &Feature, table: u32) -> u32 {
-    let Some(code) = genes::genetic_code(table) else { return 0 };
+    let Some(code) = genes::stop_code(table) else { return 0 };
     if !predictable(f) || f.start > f.end || f.end > seq.len() as u64 {
         return 0;
     }
@@ -283,7 +283,7 @@ fn end_code(seq: &[u8], f: &Feature, table: u32) -> u32 {
 }
 
 fn end_from_code(seq: &[u8], start: u64, minus: bool, k: u32, table: u32) -> Result<u64> {
-    let code = genes::genetic_code(table).context("corrupt gene blob: prediction table")?;
+    let code = genes::stop_code(table).context("corrupt gene blob: prediction table")?;
     if start == 0 || start > seq.len() as u64 {
         bail!("corrupt gene blob: feature outside its contig");
     }
@@ -398,8 +398,10 @@ fn start_codons(table: u32) -> &'static [&'static [u8; 3]] {
         12 => &[b"ATG", b"CTG"],
         13 => &[b"ATA", b"ATG", b"GTG", b"TTG"],
         23 => &[b"ATG", b"ATT", b"GTG"],
-        24 => &[b"ATG", b"CTG", b"GTG", b"TTG"],
+        24 | 33 => &[b"ATG", b"CTG", b"GTG", b"TTG"],
         25 => &[b"ATG", b"GTG", b"TTG"],
+        26 => &[b"ATG", b"CTG"],
+        32 => &[b"ATA", b"ATC", b"ATG", b"ATT", b"CTG", b"GTG", b"TTG"],
         _ => &[b"ATG"],
     }
 }
@@ -591,6 +593,17 @@ fn rec_table(feats: &[&Feature], r: &CdsRecord, default: u32) -> Result<u32> {
     }
 }
 
+/// Mark the last codon of a record with a complete 3' end as its stop where it ends a gene but
+/// codes inside one (tables 27, 28 and 31); in every other table it is `*` already.
+fn final_stop(r: &CdsRecord, nt: &[u8], table: u32, p: &mut [u8]) {
+    let n = nt.len();
+    if !r.three_partial() && n >= 3 && n.is_multiple_of(3) && genes::ends_gene(table, [nt[n - 3], nt[n - 2], nt[n - 1]]) {
+        if let Some(last) = p.last_mut() {
+            *last = b'*';
+        }
+    }
+}
+
 /// The protein of a record as NCBI writes it.
 fn rec_protein(feats: &[&Feature], r: &CdsRecord, bases: &[u8], table: u32) -> Result<Vec<u8>> {
     let code = genes::genetic_code(table).context("unknown translation table")?;
@@ -605,6 +618,7 @@ fn rec_protein(feats: &[&Feature], r: &CdsRecord, bases: &[u8], table: u32) -> R
     if !r.five_partial() && nt.len() >= 3 && !p.is_empty() {
         p[0] = if !r.pseudo || start_codons(table).iter().any(|c| c[..] == nt[..3]) { b'M' } else { b'-' };
     }
+    final_stop(r, nt, table, &mut p);
     if let Some(te) = rec_attr(feats, r, "transl_except") {
         for (lo, hi, aa) in transl_excepts(&te) {
             if let Some(off) = r.offset_of(lo, hi) {
@@ -765,6 +779,7 @@ fn caller_protein(feats: &[&Feature], r: &CdsRecord, bases: &[u8], table: u32, k
     if nt.len() >= 3 && matches!(&nt[..3], b"ATG" | b"GTG" | b"TTG") {
         p[0] = b'M';
     }
+    final_stop(r, nt, table, &mut p);
     if let Some(te) = rec_attr(feats, r, "transl_except") {
         for (lo, hi, aa) in transl_excepts(&te) {
             if let Some(off) = r.offset_of(lo, hi) {
@@ -1297,7 +1312,7 @@ fn check_cds(g: &GffGenome, input: &genes::GeneInput, contigs: &[RawContig], fra
         let at_edge = if r.minus { r.iv.first().is_some_and(|&(s, _)| s <= 6) } else { r.iv.last().is_some_and(|&(_, e)| e + 6 > len && e <= len) };
         if !r.pseudo && !r.three_partial() && !at_edge {
             let nt = &bases[(r.phase5 as usize).min(bases.len())..];
-            let code = genes::genetic_code(table).context("unknown translation table")?;
+            let code = genes::stop_code(table).context("unknown translation table")?;
             if nt.len() % 3 != 0 || nt.len() < 3 || amino(code, [nt[nt.len() - 3], nt[nt.len() - 2], nt[nt.len() - 1]]) != b'*' {
                 let past = r.iv.last().map_or(0, |&(_, e)| e.saturating_sub(len));
                 if (1..3).contains(&past) {
@@ -1680,7 +1695,8 @@ impl GffBlob {
             if *raw_len > 1 << 34 || *len > r.remaining() as u64 {
                 bail!("corrupt gene blob: column length");
             }
-            let mut out = Vec::with_capacity(*raw_len as usize);
+            // grown as the frame expands, not reserved from a length the blob states
+            let mut out = Vec::new();
             zstd::stream::read::Decoder::new(r.fixed(*len as usize)?)?.take(raw_len + 1).read_to_end(&mut out)?;
             if out.len() as u64 != *raw_len {
                 bail!("corrupt gene blob: column length");
@@ -2075,6 +2091,23 @@ mod tests {
         let gff = format!("##gff-version 3\nc1\t.\tregion\t1\t52\t.\t+\t.\t{}\n", attrs.join(";"));
         let (g, _) = parse_ncbi(&genes::GeneInput { gff: gff.as_bytes(), ..Default::default() }, &c).unwrap();
         check_stored(&g, &c).unwrap();
+    }
+
+    #[test]
+    fn start_codons_match_ncbi() {
+        for t in (1..=33).filter(|&t| genes::genetic_code(t).is_some()) {
+            let starts = genes::starts_line(t).unwrap();
+            let mut want: Vec<[u8; 3]> = Vec::new();
+            for (i, &m) in starts.iter().enumerate() {
+                if m == b'M' {
+                    want.push([b"TCAG"[i / 16], b"TCAG"[i / 4 % 4], b"TCAG"[i % 4]]);
+                }
+            }
+            want.sort_unstable();
+            let mut got: Vec<[u8; 3]> = start_codons(t).iter().map(|c| **c).collect();
+            got.sort_unstable();
+            assert_eq!(got, want, "table {t}");
+        }
     }
 
     #[test]

@@ -441,6 +441,9 @@ fn decode_symbols(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize, 
     let mut cache = RepCache::default();
     cache.reset(scope);
     let mut lctx = 0usize;
+    // the encoder never jumps twice at one position, so every other token moves on: a stream
+    // that does is corrupt, and the tokens of a block number at most twice its symbols
+    let mut jumped_at = usize::MAX;
     while pos < stop {
         let lits = m.lits[lctx].code(&mut c, 0);
         if lits > (n - pos) as u64 {
@@ -459,6 +462,10 @@ fn decode_symbols(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize, 
         let (mt, kind) = code_match(&mut c, &mut m, &cache, pos as u64, lits == 0, lctx, mins, None)?;
         let len = mt.len as usize;
         if len == 0 {
+            if jumped_at == pos {
+                bail!("corrupt gseq stream: two jumps at one position");
+            }
+            jumped_at = pos;
             cache.push(Diag::of(&mt, pos as u64));
             m.lit.after_jump();
             lctx = 2;
@@ -1144,6 +1151,48 @@ mod tests {
         // streams without a reference keep the GSQ5 format
         assert_eq!(&plain[..4], b"GSQ5");
         assert_eq!(&with_ref[..4], b"GSQ6");
+    }
+
+    /// A stream of zero-length matches (jumps) that never moves on is refused at once, rather
+    /// than decoded at minutes of CPU per MB (review B46).
+    #[test]
+    fn hostile_zero_length_tokens() {
+        let mut seed = 1u64;
+        let s: Vec<u8> = (0..400).map(|_| (rng(&mut seed) % 4) as u8).collect();
+        let p = MatchParams::default();
+        let blocks = Blocks::single();
+        let mut tokens = vec![
+            Token { lits: 100, m: Some((Match { rc: false, ref_start: 50, len: 0 }, Kind::Far)) },
+            Token { lits: 0, m: Some((Match { rc: false, ref_start: 40, len: 0 }, Kind::Near(10))) },
+        ];
+        for i in 0..100_000 {
+            // back to the diagonal that is second in the cache
+            tokens.push(Token { lits: 0, m: Some((Match { rc: false, ref_start: if i % 2 == 0 { 50 } else { 40 }, len: 0 }, Kind::Rep(1))) });
+        }
+        tokens.push(Token { lits: 300, m: None });
+        let (coded, _) = encode_symbols(&s, &tokens, &p, &blocks);
+        let mut exc = Writer::new();
+        exc.uvar(0);
+        exc.uvar(0);
+        let exc_z = zstd::bulk::compress(&exc.buf, 19).unwrap();
+        let mut w = Writer::new();
+        w.fixed(MAGIC);
+        w.uvar(400);
+        w.uvar(400);
+        w.uvar(p.min_match as u64);
+        w.uvar(p.min_rep as u64);
+        w.uvar(p.min_near as u64);
+        w.uvar(0);
+        w.uvar(1);
+        w.uvar(400);
+        w.uvar(coded[0].len() as u64);
+        w.uvar(exc_z.len() as u64);
+        w.fixed(&exc_z);
+        w.fixed(&coded[0]);
+        let t = std::time::Instant::now();
+        let e = decode(&w.buf, 400).expect_err("refused");
+        assert!(format!("{e}").contains("two jumps at one position"), "{e}");
+        assert!(t.elapsed().as_secs_f64() < 1.0);
     }
 
     #[test]

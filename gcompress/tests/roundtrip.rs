@@ -282,7 +282,7 @@ fn anchors_with_genomes_lacking_acgt() {
 /// restore it exactly, and a later append must work over the stale tail.
 #[test]
 fn interrupted_append_is_recoverable() {
-    use gcompress::archive::{append_archive, repair_archive, AppendOptions};
+    use gcompress::archive::{append_archive, repair_archive, AppendOptions, Repair};
     let dir = tempfile::tempdir().unwrap();
     let mut seed = 7u64;
     let base = random_seq(20_000, &mut seed);
@@ -310,9 +310,20 @@ fn interrupted_append_is_recoverable() {
     drop(ar);
     verify_all(&out, &files[..2]);
 
-    assert_eq!(repair_archive(&out).unwrap(), (damaged.len() - clean.len()) as u64);
+    assert_eq!(repair_archive(&out).unwrap(), Repair::Truncated((damaged.len() - clean.len()) as u64));
     assert_eq!(std::fs::read(&out).unwrap(), clean);
-    assert_eq!(repair_archive(&out).unwrap(), 0);
+    assert_eq!(repair_archive(&out).unwrap(), Repair::Clean);
+
+    // a final footer with damaged magic is not an interrupted append: opening it fails, so no
+    // append cuts it off, and repair mends it
+    let mut magic = clean.clone();
+    let at = magic.len() - 40;
+    magic[at] ^= 0x20;
+    std::fs::write(&out, &magic).unwrap();
+    let e = Archive::open_quiet(&out).err().unwrap().to_string();
+    assert!(e.contains("last footer are damaged"), "{e}");
+    assert_eq!(repair_archive(&out).unwrap(), Repair::FooterMended);
+    assert_eq!(std::fs::read(&out).unwrap(), clean);
 
     // append straight over a stale tail
     std::fs::write(&out, &damaged).unwrap();
@@ -367,6 +378,23 @@ fn failed_build_keeps_existing_archive() {
     assert!(build_archive(&genomes, &packs, &out, &test_opts(0)).is_err());
     assert_eq!(std::fs::read(&out).unwrap(), clean);
     assert!(!dir.path().join("t.gcz.tmp").exists());
+
+    // a temporary file left by a stopped build is replaced only with force; one being written
+    // (locked) never
+    let genomes = write_inputs(dir.path(), &files);
+    let tmp = dir.path().join("t.gcz.tmp");
+    std::fs::write(&tmp, b"left over").unwrap();
+    let e = build_archive(&genomes, &packs, &out, &test_opts(0)).err().unwrap().to_string();
+    assert!(e.contains("left by a write") && e.contains("--force"), "{e}");
+    assert_eq!(std::fs::read(&tmp).unwrap(), b"left over");
+    let held = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
+    held.lock().unwrap();
+    let e = build_archive(&genomes, &packs, &out, &BuildOptions { force: true, ..test_opts(0) }).err().unwrap().to_string();
+    assert!(e.contains("being written by another"), "{e}");
+    drop(held);
+    build_archive(&genomes, &packs, &out, &BuildOptions { force: true, ..test_opts(0) }).unwrap();
+    assert!(!tmp.exists());
+    assert_eq!(std::fs::read(&out).unwrap().len(), clean.len());
 }
 
 /// Accessions become file names, so the genome table must not smuggle in a path.
@@ -455,4 +483,76 @@ fn stream_genome_and_budget() {
     })
     .unwrap();
     assert_eq!(done.load(Ordering::SeqCst), 200);
+}
+
+/// Public library functions return an error for an argument out of range, rather than
+/// panicking (review B47).
+#[test]
+fn library_rejects_bad_arguments() {
+    use gcompress::archive::GeneReader;
+    use gcompress::order::{order_cluster, sketch_fasta, OrderParams};
+    use gcompress::table::{encode_raw, LoadedTable, RawTable};
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = 5u64;
+    let files: Vec<(&str, Vec<u8>)> = ["GCF_000000001.1", "GCF_000000002.1"].iter().map(|a| (*a, fasta(&[("c1", &random_seq(5_000, &mut seed))], 80))).collect();
+    let genomes = write_inputs(dir.path(), &files);
+    let t = dir.path().join("t.tsv");
+    std::fs::write(&t, "accession\tx\nGCF_000000001.1\t5\n").unwrap();
+    let mut raw = RawTable::read(&[t]).unwrap();
+    raw.set_key(None).unwrap();
+    let held = |a: &str| genomes.iter().any(|g| g.accession == a);
+    let (table, _) = encode_raw("t", &raw, &[], &held, "t.tsv").unwrap();
+    let out = dir.path().join("a.gcz");
+    let packs = plan_packs(&genomes, None, &PlanOptions::default());
+    build_archive(&genomes, &packs, &out, &BuildOptions { tables: vec![table], ..test_opts(0) }).unwrap();
+    let ar = Archive::open(&out).unwrap();
+    let n = ar.catalog.genomes.len() as u32;
+    let np = ar.catalog.packs.len() as u32;
+    assert!(ar.read_pack_bytes(np).is_err());
+    assert!(ar.read_pack_index(np).is_err());
+    assert!(ar.read_pack_header(np).is_err());
+    assert!(ar.decode_pack(np).is_err());
+    assert!(ar.pack_symbols(u32::MAX).is_err());
+    assert!(ar.par_for_each(&[0, n], false, |_, _| Ok(())).is_err());
+    assert!(ar.genome_entry(n).is_err() && ar.genome_entry(0).is_ok());
+    assert!(GeneReader::new(&ar, 99, &[0]).is_err());
+    let lt = LoadedTable::load(&ar, &ar.catalog.tables[0]).unwrap();
+    assert!(lt.column(1).is_ok() && lt.column(99).is_err());
+    let fa = b">a\nACGTACGTACGTACGTACGTACGTACGTACGT\n";
+    for (k, sketch, leaf_max) in [(0, 10, 10), (32, 10, 10), (21, 0, 10), (21, 10, 0)] {
+        assert!(sketch_fasta(fa, &OrderParams { k, sketch, leaf_max }).is_err(), "k={k} sketch={sketch} leaf_max={leaf_max}");
+    }
+    let p = OrderParams { k: 21, sketch: 3, leaf_max: 2 };
+    let sk = vec![sketch_fasta(fa, &p).unwrap(); 2];
+    assert!(order_cluster(&[0, 1, 2], &sk, &p).is_err());
+    assert!(order_cluster(&[0, 1], &sk, &OrderParams { leaf_max: 0, ..p.clone() }).is_err());
+    // a pack plan naming a genome that is not there, or one twice
+    let bad = dir.path().join("bad.gcz");
+    assert!(build_archive(&genomes, &[vec![7]], &bad, &test_opts(0)).is_err());
+    assert!(build_archive(&genomes, &[vec![0, 1, 0]], &bad, &test_opts(0)).is_err());
+}
+
+/// Genome and metadata tables: a byte-order mark, duplicates named by line, and tables that
+/// select nothing (review B48).
+#[test]
+fn table_input_edge_cases() {
+    use gcompress::table::{encode_raw, RawTable};
+    let dir = tempfile::tempdir().unwrap();
+    let t = dir.path().join("g.tsv");
+    std::fs::write(&t, "\u{feff}GCF_000000001.1\t/dev/null\ts__X\n# note\n\nGCF_000000002.1\t/dev/null\ts__X\n").unwrap();
+    let g = read_genomes_tsv(&t).unwrap();
+    assert_eq!(g[0].accession, "GCF_000000001.1");
+    std::fs::write(&t, "GCF_000000001.1\t/dev/null\ts__X\n# note\nGCF_000000001.1\t/dev/null\ts__X\n").unwrap();
+    let e = format!("{:#}", read_genomes_tsv(&t).unwrap_err());
+    assert!(e.contains("lines 1 and 3"), "{e}");
+    std::fs::write(&t, "# nothing\n").unwrap();
+    assert!(format!("{:#}", read_genomes_tsv(&t).unwrap_err()).contains("lists no genomes"));
+    let m = dir.path().join("m.csv");
+    std::fs::write(&m, "\u{feff}accession,x\nGCF_9.1,1\n").unwrap();
+    let mut raw = RawTable::read(&[m]).unwrap();
+    raw.set_key(None).unwrap();
+    assert_eq!(raw.names[0], "accession");
+    let e = encode_raw("m", &raw, &[], &|a| a == "GCF_1.1", "m.csv").err().expect("no row matches");
+    assert!(format!("{e:#}").contains("none of the 1 accessions"), "{e:#}");
+    assert!(encode_raw("m", &raw, &[], &|a| a == "GCF_9.1", "m.csv").is_ok());
 }

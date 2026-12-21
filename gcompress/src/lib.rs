@@ -66,6 +66,7 @@
 
 pub mod archive;
 pub mod catalog;
+pub mod cleanup;
 pub mod fasta;
 pub mod genes;
 pub mod gff;

@@ -13,7 +13,9 @@
 //! faa = ar.gene_file("GCF_000005845.2", "proteins")     # from stored genes: gff, genes, proteins
 //! ```
 //!
-//! Decoding runs on gCompress's thread pool with the interpreter lock released.
+//! Decoding runs on the module's own thread pool with the interpreter lock released. The pool is
+//! made again in a child process after `fork` (whose threads do not survive it), and when
+//! `set_threads` changes its size.
 
 use gcompress_core::archive::{Archive as Core, GenomeStream, Region};
 use gcompress_core::table::{format_date, Cell, GenomeView, LoadedTable};
@@ -25,6 +27,51 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 fn runtime(e: anyhow::Error) -> PyErr {
     PyRuntimeError::new_err(format!("{e:#}"))
+}
+
+/// The thread pool: the process it was made in, and the pool (`None` until first used).
+struct Pool {
+    pid: u32,
+    threads: usize,
+    pool: Option<Arc<rayon::ThreadPool>>,
+}
+
+static POOL: Mutex<Pool> = Mutex::new(Pool { pid: 0, threads: 0, pool: None });
+
+/// The module's thread pool, made on first use and again in a forked child.
+fn pool() -> PyResult<Arc<rayon::ThreadPool>> {
+    let mut p = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pid = std::process::id();
+    match &p.pool {
+        Some(pool) if p.pid == pid => Ok(pool.clone()),
+        _ => {
+            let pool = Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(p.threads)
+                    .thread_name(|i| format!("gcompress-{i}"))
+                    .build()
+                    .map_err(|e| PyRuntimeError::new_err(format!("starting threads: {e}")))?,
+            );
+            // a pool made before a fork has no threads in the child: leak it rather than
+            // join threads that are not there
+            if let Some(old) = p.pool.take() {
+                if p.pid != pid {
+                    std::mem::forget(old);
+                }
+            }
+            *p = Pool { pid, threads: p.threads, pool: Some(pool.clone()) };
+            Ok(pool)
+        }
+    }
+}
+
+/// Run `f` on the module's thread pool without the interpreter lock (on rayon's global pool if
+/// no thread can be started).
+fn work<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
+    match pool() {
+        Ok(pool) => py.detach(|| pool.install(f)),
+        Err(_) => py.detach(f),
+    }
 }
 
 /// A gCompress archive, opened for reading.
@@ -45,14 +92,14 @@ impl Archive {
         if let Some(v) = self.view.get() {
             return Ok(v.clone());
         }
-        let v = py.detach(|| GenomeView::new(self.inner.clone())).map_err(runtime)?;
+        let v = work(py, || GenomeView::new(self.inner.clone())).map_err(runtime)?;
         Ok(self.view.get_or_init(|| Arc::new(v)).clone())
     }
 
     /// The genomes of `ids` (all when `None`) for which the SQL expression `expr` is true.
     fn ids_where(&self, py: Python<'_>, ids: Option<Vec<u32>>, expr: &str) -> PyResult<Vec<u32>> {
         let view = self.view(py)?;
-        let mut found = py.detach(|| gcompress_core::sql::Sql::open(view, ids).and_then(|s| s.ids_where(expr))).map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+        let mut found = work(py, || gcompress_core::sql::Sql::open(view, ids).and_then(|s| s.ids_where(expr))).map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         found.sort_unstable();
         Ok(found)
     }
@@ -103,8 +150,8 @@ impl Table {
     fn column_list(&self, py: Python<'_>, i: usize) -> PyResult<Vec<Py<PyAny>>> {
         match &self.data {
             TableData::Stored(t) => {
-                let c = py.detach(|| t.column(i)).map_err(runtime)?;
-                (0..self.rows).map(|r| cell_to_py(py, c.cell(r))).collect()
+                let c = work(py, || t.column(i)).map_err(runtime)?;
+                t.live_rows().iter().map(|&r| cell_to_py(py, c.cell(r as usize))).collect()
             }
             TableData::Result(cols) => cols[i]
                 .iter()
@@ -127,7 +174,7 @@ impl Table {
             None => (0..self.names.len()).collect(),
         };
         if let TableData::Stored(t) = &self.data {
-            py.detach(|| t.preload(&idx)).map_err(runtime)?;
+            work(py, || t.preload(&idx)).map_err(runtime)?;
         }
         let d = PyDict::new(py);
         for i in idx {
@@ -186,14 +233,15 @@ impl Table {
 
 #[pymethods]
 impl Archive {
-    /// Open `path`. `max_memory` (bytes) limits how many packs are decoded at once by their
+    /// Open `path` (a str or a path-like object). `max_memory` (bytes) limits how many packs are decoded at once by their
     /// estimated memory; by default a pack is decoded on every thread.
     #[new]
     #[pyo3(signature = (path, max_memory=None))]
-    fn new(path: &str, max_memory: Option<u64>) -> PyResult<Self> {
-        let mut ar = Core::open(path.as_ref()).map_err(|e| PyIOError::new_err(format!("{e:#}")))?;
+    fn new(py: Python<'_>, path: std::path::PathBuf, max_memory: Option<u64>) -> PyResult<Self> {
+        // reading the catalogue runs on the thread pool too
+        let mut ar = work(py, || Core::open(&path)).map_err(|e| PyIOError::new_err(format!("{e:#}")))?;
         ar.max_memory = max_memory.filter(|&m| m > 0);
-        Ok(Archive { inner: Arc::new(ar), path: path.to_string(), view: OnceLock::new() })
+        Ok(Archive { inner: Arc::new(ar), path: path.display().to_string(), view: OnceLock::new() })
     }
 
     fn __len__(&self) -> usize {
@@ -241,16 +289,15 @@ impl Archive {
         let Some(e) = self.inner.catalog.tables.iter().find(|t| t.name == name) else {
             return Err(PyKeyError::new_err(format!("no table {name:?} (tables: {})", self.tables().join(", "))));
         };
-        let t = py.detach(|| LoadedTable::load(&self.inner, e)).map_err(runtime)?;
-        Ok(Table { names: t.names(), rows: t.rows(), label: format!("table {name}"), data: TableData::Stored(Arc::new(t)) })
+        let t = work(py, || LoadedTable::load(&self.inner, e)).map_err(runtime)?;
+        Ok(Table { names: t.names(), rows: t.live_rows().len(), label: format!("table {name}"), data: TableData::Stored(Arc::new(t)) })
     }
 
     /// Run an SQL query: `genomes` has a row per genome with the catalogue's columns and every
     /// table's, and each table is there by its own name. Returns a Table of the result.
     fn sql(&self, py: Python<'_>, query: &str) -> PyResult<Table> {
         let view = self.view(py)?;
-        let (names, cols) = py
-            .detach(|| -> anyhow::Result<(Vec<String>, Vec<Vec<SqlValue>>)> {
+        let (names, cols) = work(py, || -> anyhow::Result<(Vec<String>, Vec<Vec<SqlValue>>)> {
                 let sql = gcompress_core::sql::Sql::open(view, None)?;
                 let mut names = Vec::new();
                 let mut cols: Vec<Vec<SqlValue>> = Vec::new();
@@ -321,7 +368,7 @@ impl Archive {
             _ => return Err(PyValueError::new_err(format!("kind must be gff, genes or proteins, not {kind:?}"))),
         };
         self.id(accession)?;
-        let f = py.detach(|| self.inner.gene_files(accession, set, want)).map_err(runtime)?;
+        let f = work(py, || self.inner.gene_files(accession, set, want)).map_err(runtime)?;
         let text = match kind {
             "gff" => f.gff,
             "genes" => f.fna,
@@ -339,7 +386,7 @@ impl Archive {
     /// The FASTA file of one genome as bytes, exactly as it was added.
     fn get<'py>(&self, py: Python<'py>, accession: &str) -> PyResult<Bound<'py, PyBytes>> {
         self.id(accession)?;
-        let data = py.detach(|| self.inner.genome(accession)).map_err(runtime)?;
+        let data = work(py, || self.inner.genome(accession)).map_err(runtime)?;
         Ok(PyBytes::new(py, &data))
     }
 
@@ -369,13 +416,15 @@ impl Archive {
         if let Some(w) = r#where {
             ids = self.ids_where(py, Some(ids), w)?;
         }
-        Ok(GenomeIter { stream: Mutex::new(self.inner.stream(ids, verify)) })
+        let inner = self.inner.clone();
+        let stream = work(py, move || inner.stream(ids, verify));
+        Ok(GenomeIter { stream: Mutex::new(stream) })
     }
 
     /// The contigs of a genome as (name, length, description), without decoding sequence.
     fn contigs(&self, py: Python<'_>, accession: &str) -> PyResult<Vec<(String, u64, String)>> {
         let g = &self.inner.catalog.genomes[self.id(accession)? as usize];
-        let index = py.detach(|| self.inner.read_pack_index(g.pack)).map_err(runtime)?;
+        let index = work(py, || self.inner.read_pack_index(g.pack)).map_err(runtime)?;
         let Some(contigs) = index.contigs(g.index as usize).map_err(runtime)? else {
             return Err(PyValueError::new_err(format!("{accession} is stored verbatim (its file is not FASTA) and has no contigs")));
         };
@@ -394,7 +443,7 @@ impl Archive {
             _ => return Err(PyValueError::new_err("give both start and end, or neither")),
         };
         let region = Region { accession: accession.to_string(), contig: contig.to_string(), range };
-        let seq = py.detach(|| self.inner.fetch_regions(&[region]).remove(0)).map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+        let seq = work(py, || self.inner.fetch_regions(&[region]).remove(0)).map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         String::from_utf8(seq.seq).map_err(|_| PyValueError::new_err("the sequence is not text"))
     }
 }
@@ -413,7 +462,7 @@ impl GenomeIter {
 
     fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<(String, String, Bound<'py, PyBytes>)>> {
         // waiting for the next genome must not hold the interpreter lock
-        let item = py.detach(|| self.stream.lock().unwrap_or_else(|e| e.into_inner()).next());
+        let item = work(py, || self.stream.lock().unwrap_or_else(|e| e.into_inner()).next());
         match item {
             None => Ok(None),
             Some(Err(e)) => Err(runtime(e)),
@@ -422,11 +471,16 @@ impl GenomeIter {
     }
 }
 
-/// Number of decoding threads (default: all cores). Call it before the first read; it has
-/// no effect once the thread pool exists.
+/// Number of decoding threads (0, the default: all cores). It applies from the next call; an
+/// iterator from `genomes()` keeps the threads it started with. Returns True.
 #[pyfunction]
 fn set_threads(n: usize) -> bool {
-    rayon::ThreadPoolBuilder::new().num_threads(n).build_global().is_ok()
+    let mut p = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if p.threads != n {
+        p.threads = n;
+        p.pool = None;
+    }
+    true
 }
 
 #[pymodule]

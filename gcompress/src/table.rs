@@ -32,7 +32,7 @@ use crate::catalog::normalize_accession;
 use crate::varint::{Reader, Writer};
 use anyhow::{anyhow, bail, Context, Result};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -48,6 +48,15 @@ const COLUMN_LEVEL: i32 = 19;
 const ENCODE_THREADS: usize = 16;
 /// Upper bound on a decompressed column frame.
 const MAX_COLUMN_BYTES: u64 = 1 << 31;
+
+/// Upper bound on the decompressed frame of a column of `rows` rows (see [`MAX_COLUMN_BYTES`]):
+/// 32 bytes a row for numbers, dates and flags, which take at most 10, and 16 KiB a row for
+/// text. A column over it is refused when stored, so a damaged or crafted frame cannot expand
+/// past it when read.
+fn column_bound(ty: ColType, rows: usize) -> u64 {
+    let per_row: u64 = if ty == ColType::Text { 16 << 10 } else { 32 };
+    (1u64 << 20).saturating_add((rows as u64).saturating_mul(per_row)).min(MAX_COLUMN_BYTES)
+}
 /// Cells read as a missing value (NULL).
 pub const NULL_SPELLINGS: [&str; 4] = ["", "none", "NA", "N/A"];
 /// The spellings of true and false a boolean column may use; the column keeps its own.
@@ -275,6 +284,7 @@ impl Column {
         self.missing.iter().filter(|&&m| m).count() as u64
     }
 
+    /// The value of row `row`. Panics if there is no such row, as indexing a slice does.
     pub fn cell(&self, row: usize) -> Cell<'_> {
         if self.is_null(row) {
             return Cell::Null;
@@ -358,7 +368,8 @@ pub fn parse_date(s: &str) -> Option<i64> {
 }
 
 pub fn format_date(days: i64) -> String {
-    let z = days + 719_468;
+    // a stored date may be any number: far-off ones print as some far-off date
+    let z = days.wrapping_add(719_468);
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -395,47 +406,131 @@ fn parse_real(s: &str) -> Option<f64> {
     s.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// A number as (negative, significant digits, exponent) with value 0.DIGITS x 10^exponent:
+/// the same for every spelling of one decimal value ("1.50", "15e-1", "1.5"). Zero is
+/// (false, "", 0).
+fn decimal_key(s: &str) -> Option<(bool, Vec<u8>, i64)> {
+    let (neg, rest) = match s.as_bytes().first()? {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let (mantissa, exp) = match rest.find(['e', 'E']) {
+        Some(at) => (&rest[..at], rest[at + 1..].parse::<i64>().ok()?),
+        None => (rest, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits: Vec<u8> = int.bytes().chain(frac.bytes()).collect();
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut point = int.len() as i64 + exp;
+    let lead = digits.iter().take_while(|&&d| d == b'0').count();
+    digits.drain(..lead);
+    point -= lead as i64;
+    while digits.last() == Some(&b'0') {
+        digits.pop();
+    }
+    if digits.is_empty() {
+        return Some((false, digits, 0));
+    }
+    Some((neg, digits, point))
+}
+
+/// Whether a number survives being stored as a 64-bit float: reading it back gives the same
+/// decimal value. Up to 15 significant digits always do; longer ones are compared.
+fn exact_as_real(s: &str) -> bool {
+    let Some((_, digits, point)) = decimal_key(s) else { return false };
+    if digits.len() <= 15 && (-290..=290).contains(&point) {
+        return true;
+    }
+    s.parse::<f64>().is_ok_and(|v| v.is_finite() && decimal_key(&format!("{v:e}")) == decimal_key(s))
+}
+
 fn bool_spelling(s: &str) -> Option<(u8, bool)> {
     BOOL_SPELLINGS.iter().enumerate().find_map(|(k, (t, f))| (s == *t).then_some((k as u8, true)).or((s == *f).then_some((k as u8, false))))
 }
 
 /// The type of a column from all its values: integer, else real, else boolean, else date,
 /// else text. A column with no values is text.
+#[cfg(test)]
 fn infer(cells: &[&str]) -> ColType {
+    infer_noted(cells, &is_null).0
+}
+
+/// [`infer`], with the cells `null` accepts read as missing, and a note when the type may
+/// surprise: numbers kept as text because a float would change them, or a column of numbers
+/// that is text because of a few other values (it then compares as text: "100" < "95").
+fn infer_noted(cells: &[&str], null: &dyn Fn(&str) -> bool) -> (ColType, Option<String>) {
     let (mut int, mut real, mut date) = (true, true, true);
     let mut boolean: Option<u8> = None;
     let mut bool_ok = true;
     let mut any = false;
-    for s in cells.iter().filter(|s| !is_null(s)) {
-        any = true;
-        int = int && parse_int(s).is_some();
-        real = real && (int || parse_real(s).is_some());
-        date = date && parse_date(s).is_some();
-        if bool_ok {
-            match (bool_spelling(s), boolean) {
-                (Some((k, _)), None) => boolean = Some(k),
-                (Some((k, _)), Some(b)) if k == b => {}
-                _ => bool_ok = false,
+    let mut inexact: Option<&str> = None;
+    let ty = 'ty: {
+        for s in cells.iter().filter(|s| !null(s)) {
+            any = true;
+            int = int && parse_int(s).is_some();
+            real = real && (int || parse_real(s).is_some());
+            if real && inexact.is_none() && !exact_as_real(s) {
+                inexact = Some(s);
+            }
+            date = date && parse_date(s).is_some();
+            if bool_ok {
+                match (bool_spelling(s), boolean) {
+                    (Some((k, _)), None) => boolean = Some(k),
+                    (Some((k, _)), Some(b)) if k == b => {}
+                    _ => bool_ok = false,
+                }
+            }
+            if !int && !real && !date && !bool_ok {
+                break 'ty ColType::Text;
             }
         }
-        if !int && !real && !date && !bool_ok {
-            return ColType::Text;
+        match () {
+            _ if !any => ColType::Text,
+            _ if int => ColType::Integer,
+            _ if real && inexact.is_none() => ColType::Real,
+            _ if real => {
+                let note = format!("numbers such as {:?} have more digits than a number column keeps, so the column is text (and compares as text); --types COLUMN=real stores them rounded", inexact.unwrap_or_default());
+                return (ColType::Text, Some(note));
+            }
+            _ if bool_ok => ColType::Boolean(boolean.unwrap_or(0)),
+            _ if date => ColType::Date,
+            _ => ColType::Text,
         }
+    };
+    if ty != ColType::Text {
+        return (ty, None);
     }
-    match () {
-        _ if !any => ColType::Text,
-        _ if int => ColType::Integer,
-        _ if real => ColType::Real,
-        _ if bool_ok => ColType::Boolean(boolean.unwrap_or(0)),
-        _ if date => ColType::Date,
-        _ => ColType::Text,
+    // mostly numbers (four in five or more): say which values make it text
+    let present: Vec<&str> = cells.iter().copied().filter(|s| !null(s)).collect();
+    let numbers = present.iter().filter(|s| parse_int(s).is_some() || parse_real(s).is_some()).count();
+    if present.len() < 3 || numbers * 5 < present.len() * 4 {
+        return (ty, None);
     }
+    let mut others: BTreeMap<&str, usize> = BTreeMap::new();
+    for s in present.iter().filter(|s| parse_int(s).is_none() && parse_real(s).is_none()) {
+        *others.entry(s).or_default() += 1;
+    }
+    let mut top: Vec<(&str, usize)> = others.into_iter().collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let shown: Vec<String> = top.iter().take(3).map(|(v, n)| format!("{v:?} ({n})")).collect();
+    let first = top.first().map_or("", |t| t.0);
+    let note = format!(
+        "{} of {} values are not numbers ({}{}), so the column is text and compares as text (\"100\" < \"95\"). If they mean a missing value, add the table again with `table add --replace --null {first:?}`",
+        present.len() - numbers,
+        present.len(),
+        shown.join(", "),
+        if top.len() > 3 { ", ..." } else { "" }
+    );
+    (ty, Some(note))
 }
 
 /// Parse the cells of a column as `ty`. `rows` gives the input row of each cell, for errors.
-fn parse_column(name: &str, ty: ColType, cells: &[&str], rows: &dyn Fn(usize) -> String) -> Result<Column> {
+fn parse_column(name: &str, ty: ColType, cells: &[&str], rows: &dyn Fn(usize) -> String, null: &dyn Fn(&str) -> bool) -> Result<Column> {
     let n = cells.len();
-    let missing: Vec<bool> = cells.iter().map(|s| is_null(s)).collect();
+    let missing: Vec<bool> = cells.iter().map(|s| null(s)).collect();
     let missing = if missing.iter().any(|&m| m) { missing } else { Vec::new() };
     let bad = |i: usize| {
         anyhow!(
@@ -614,7 +709,12 @@ fn encode_column(c: &Column) -> Vec<u8> {
 
 /// A column, encoded and compressed, with its directory entry.
 fn frame(name: &str, c: &Column) -> Result<(ColumnInfo, Vec<u8>)> {
-    let z = zstd::bulk::compress(&encode_column(c), COLUMN_LEVEL)?;
+    let raw = encode_column(c);
+    let bound = column_bound(c.ty, c.len());
+    if raw.len() as u64 > bound {
+        bail!("column {name}: {} bytes, more than the {bound} a column of {} rows may hold", raw.len(), c.len());
+    }
+    let z = zstd::bulk::compress(&raw, COLUMN_LEVEL)?;
     Ok((ColumnInfo { name: name.to_string(), ty: c.ty, nulls: c.null_count() }, z))
 }
 
@@ -814,9 +914,10 @@ impl StoredTable {
         if xxh3_64(z) != c.xxh3 {
             bail!("checksum mismatch");
         }
+        let bound = column_bound(c.ty, self.rows);
         let mut raw = Vec::new();
-        zstd::stream::read::Decoder::new(z)?.take(MAX_COLUMN_BYTES + 1).read_to_end(&mut raw)?;
-        if raw.len() as u64 > MAX_COLUMN_BYTES {
+        zstd::stream::read::Decoder::new(z)?.take(bound + 1).read_to_end(&mut raw)?;
+        if raw.len() as u64 > bound {
             bail!("column is too large");
         }
         let n = self.rows;
@@ -1011,50 +1112,65 @@ fn read_record(r: &mut dyn BufRead, csv: bool, line: &mut u64, buf: &mut Vec<u8>
         return Ok(false);
     }
     *line += 1;
-    let trim = |b: &mut Vec<u8>| {
-        if b.last() == Some(&b'\n') {
-            b.pop();
-        }
-        if b.last() == Some(&b'\r') {
-            b.pop();
-        }
-    };
     if !csv {
-        trim(buf);
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+        }
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
         let s = std::str::from_utf8(buf).map_err(|_| anyhow!("line {line} is not UTF-8"))?;
         fields.extend(s.split('\t').map(str::to_string));
         return Ok(true);
     }
-    // CSV (RFC 4180): fields in double quotes may hold commas, quotes (doubled) and line breaks
+    // CSV (RFC 4180): fields in double quotes may hold commas, quotes (doubled) and line
+    // breaks. A quote opens a quoted field only at the start of a field: elsewhere, as in
+    // `5" long`, it is part of the value.
     loop {
-        let quotes = buf.iter().filter(|&&b| b == b'"').count();
-        if quotes % 2 == 0 {
-            break;
+        let text = std::str::from_utf8(buf).map_err(|_| anyhow!("line {line} is not UTF-8"))?;
+        let text = text.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t)).unwrap_or(text);
+        if split_csv(text, fields) {
+            return Ok(true);
         }
         if r.read_until(b'\n', buf)? == 0 {
             bail!("line {line}: a quoted field is not closed");
         }
         *line += 1;
     }
-    trim(buf);
-    let s = std::str::from_utf8(buf).map_err(|_| anyhow!("line {line} is not UTF-8"))?;
+}
+
+/// Split one CSV record into `fields`; false if it ends inside a quoted field (the record goes
+/// on in the next line).
+fn split_csv(s: &str, fields: &mut Vec<String>) -> bool {
+    fields.clear();
     let mut cur = String::new();
-    let mut quoted = false;
+    let (mut quoted, mut start) = (false, true);
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        match (c, quoted) {
-            ('"', true) if chars.peek() == Some(&'"') => {
-                chars.next();
-                cur.push('"');
+        if quoted {
+            match c {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    cur.push('"');
+                }
+                '"' => quoted = false,
+                c => cur.push(c),
             }
-            ('"', true) => quoted = false,
-            ('"', false) => quoted = true,
-            (',', false) => fields.push(std::mem::take(&mut cur)),
-            (c, _) => cur.push(c),
+            continue;
         }
+        match c {
+            ',' => {
+                fields.push(std::mem::take(&mut cur));
+                start = true;
+                continue;
+            }
+            '"' if start => quoted = true,
+            c => cur.push(c),
+        }
+        start = false;
     }
     fields.push(cur);
-    Ok(true)
+    !quoted
 }
 
 impl RawTable {
@@ -1243,12 +1359,21 @@ pub struct ImportReport {
     pub not_in_archive: usize,
     /// Rows with no accession (dropped).
     pub no_key: usize,
+    /// Columns whose inferred type may surprise, as (column, why).
+    pub notes: Vec<(String, String)>,
 }
 
 /// Turn `raw` (its key set with [`RawTable::set_key`]) into a table: the rows whose accession
 /// `in_archive` accepts, every column typed (by `types`, else inferred), and encoded.
 pub fn encode_raw(name: &str, raw: &RawTable, types: &[(String, ColType)], in_archive: &(dyn Fn(&str) -> bool + Sync), source: &str) -> Result<(NewTable, ImportReport)> {
+    encode_raw_with(name, raw, types, &[], in_archive, source)
+}
+
+/// [`encode_raw`], with `nulls` read as missing values besides [`NULL_SPELLINGS`].
+pub fn encode_raw_with(name: &str, raw: &RawTable, types: &[(String, ColType)], nulls: &[String], in_archive: &(dyn Fn(&str) -> bool + Sync), source: &str) -> Result<(NewTable, ImportReport)> {
     check_table_name(name)?;
+    check_column_names(&raw.names)?;
+    let null = |s: &str| is_null(s) || nulls.iter().any(|n| n == s);
     for (c, _) in types {
         if !raw.names.iter().any(|n| n == c) || c == KEY {
             bail!("--types: no column {c:?} to set the type of");
@@ -1274,21 +1399,36 @@ pub fn encode_raw(name: &str, raw: &RawTable, types: &[(String, ColType)], in_ar
         }
     }
     rep.rows_kept = keep.len();
+    if keep.is_empty() {
+        let first = (0..raw.rows).map(|r| raw.cols[0].get(r)).find(|a| !a.is_empty());
+        match first {
+            None => bail!("table {name} has no rows with an accession"),
+            Some(a) => bail!("none of the {} accessions of table {name} is a genome of the archive (the first is {a})", raw.rows - rep.no_key),
+        }
+    }
     drop(seen);
     // each column is typed, encoded and compressed in one go, so only a few are held at once
-    let parts: Vec<(ColumnInfo, Vec<u8>)> = encode_pool(|| {
+    // each column framed, with a note on its inferred type when that may surprise
+    type Framed = ((ColumnInfo, Vec<u8>), Option<String>);
+    let parts: Vec<Framed> = encode_pool(|| {
         (0..raw.names.len())
             .into_par_iter()
             .with_max_len(1)
             .map(|c| {
                 let cells: Vec<&str> = keep.iter().map(|&r| raw.cols[c].get(r)).collect();
-                let ty = if c == 0 { ColType::Text } else { types.iter().find(|(n, _)| *n == raw.names[c]).map_or_else(|| infer(&cells), |t| t.1) };
-                let col = parse_column(&raw.names[c], ty, &cells, &|i| raw.origin(keep[i]))?;
+                let (ty, note) = match types.iter().find(|(n, _)| *n == raw.names[c]) {
+                    _ if c == 0 => (ColType::Text, None),
+                    Some(t) => (t.1, None),
+                    None => infer_noted(&cells, &null),
+                };
+                let col = parse_column(&raw.names[c], ty, &cells, &|i| raw.origin(keep[i]), &null)?;
                 drop(cells);
-                frame(&raw.names[c], &col)
+                Ok((frame(&raw.names[c], &col)?, note))
             })
             .collect::<Result<_>>()
     })??;
+    let (parts, notes): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+    rep.notes = raw.names.iter().zip(notes).filter_map(|(n, note)| Some((n.clone(), note?))).collect();
     Ok((assemble(name, keep.len(), parts, source)?, rep))
 }
 
@@ -1303,6 +1443,9 @@ pub struct LoadedTable {
     cols: Vec<OnceLock<std::result::Result<Column, String>>>,
     /// The row of each genome of the catalogue, `u32::MAX` where it has none.
     pub genome_row: Vec<u32>,
+    /// The rows of genomes in the catalogue, in order: a genome that an append removed keeps
+    /// its row in the stored table, hidden until it is restored.
+    live: Vec<u32>,
 }
 
 impl LoadedTable {
@@ -1324,16 +1467,24 @@ impl LoadedTable {
         };
         let genome_row: Vec<u32> = ar.catalog.genomes.par_iter().with_min_len(1 << 14).map(|g| row_of.get(g.accession.as_str()).copied().unwrap_or(u32::MAX)).collect();
         drop(row_of);
+        let mut live: Vec<u32> = genome_row.iter().copied().filter(|&r| r != u32::MAX).collect();
+        live.par_sort_unstable();
         let cols = (0..stored.n_columns()).map(|i| if i == 0 { OnceLock::from(Ok(keys.clone())) } else { OnceLock::new() }).collect();
-        Ok(LoadedTable { entry: entry.clone(), stored, cols, genome_row })
+        Ok(LoadedTable { entry: entry.clone(), stored, cols, genome_row, live })
     }
 
+    /// Rows stored, those of removed genomes included.
     pub fn rows(&self) -> usize {
         self.stored.rows
+    }
+    /// The rows of the genomes in the catalogue, in order: what queries and exports see.
+    pub fn live_rows(&self) -> &[u32] {
+        &self.live
     }
     pub fn n_columns(&self) -> usize {
         self.stored.n_columns()
     }
+    /// The name of column `i`. Panics if there is no such column (see [`Self::n_columns`]).
     pub fn column_name(&self, i: usize) -> &str {
         self.stored.name(i)
     }
@@ -1349,7 +1500,8 @@ impl LoadedTable {
 
     /// Column `i`, decoded on first use.
     pub fn column(&self, i: usize) -> Result<&Column> {
-        self.cols[i].get_or_init(|| self.stored.decode(i).map_err(|e| format!("table {}: {e:#}", self.entry.name))).as_ref().map_err(|e| anyhow!("{e}"))
+        let cell = self.cols.get(i).with_context(|| format!("table {} has no column {i}: it has {}", self.entry.name, self.cols.len()))?;
+        cell.get_or_init(|| self.stored.decode(i).map_err(|e| format!("table {}: {e:#}", self.entry.name))).as_ref().map_err(|e| anyhow!("{e}"))
     }
 
     /// Decode the columns `idx` in parallel (they are otherwise decoded one at a time, as
@@ -1417,9 +1569,42 @@ pub struct GenomeView {
     gene_counts: Vec<std::sync::OnceLock<HashMap<(u32, u32), u32>>>,
 }
 
+/// The most columns SQLite holds in a table (`SQLITE_MAX_COLUMN`): a stored table and the
+/// `genomes` view must keep within it.
+pub const MAX_SQL_COLUMNS: usize = 2000;
+
+/// Check that SQL can hold a table's columns and tell their names apart, which it does without
+/// regard to case.
+pub fn check_column_names(names: &[String]) -> Result<()> {
+    if names.len() > MAX_SQL_COLUMNS {
+        bail!("{} columns, more than the {MAX_SQL_COLUMNS} SQL holds in a table", names.len());
+    }
+    let mut seen: HashMap<String, &str> = HashMap::with_capacity(names.len());
+    for n in names {
+        if n.contains('\0') {
+            bail!("column name {n:?} holds a NUL character");
+        }
+        if let Some(prev) = seen.insert(n.to_lowercase(), n) {
+            bail!("columns {prev:?} and {n:?} differ only in case, which SQL does not tell apart; rename one");
+        }
+    }
+    Ok(())
+}
+
+/// Check that the `genomes` view over `tables` and `gene_sets` stays within the columns SQLite
+/// holds.
+pub fn check_view_width(tables: &[TableEntry], gene_sets: &[crate::genes::GeneSet]) -> Result<()> {
+    let n = view_columns(tables, gene_sets).len();
+    if n > MAX_SQL_COLUMNS {
+        bail!("the genomes view of SQL would have {n} columns, more than the {MAX_SQL_COLUMNS} SQLite holds; leave out columns, or drop a table");
+    }
+    Ok(())
+}
+
 /// The columns of the genome view over `tables`, by name: the catalogue's, the gene counts of
 /// the gene sets (`genes`, or `genes_SET` when there are several), then every table's but its
-/// key, as `TABLE_COLUMN` where a name is taken.
+/// key, as `TABLE_COLUMN` where a name is taken, with `_2`, `_3`, ... after a name that is still
+/// taken. No two names are equal ignoring case.
 pub fn view_columns(tables: &[TableEntry], gene_sets: &[crate::genes::GeneSet]) -> Vec<(String, ViewColumn)> {
     let mut columns: Vec<(String, ViewColumn)> = CATALOG_COLUMNS.iter().map(|(n, c)| (n.to_string(), ViewColumn::Catalog(*c))).collect();
     for (i, s) in gene_sets.iter().enumerate() {
@@ -1433,12 +1618,18 @@ pub fn view_columns(tables: &[TableEntry], gene_sets: &[crate::genes::GeneSet]) 
             *count.entry(c.name.to_lowercase()).or_default() += 1;
         }
     }
+    let mut taken: std::collections::HashSet<String> = columns.iter().map(|c| c.0.to_lowercase()).collect();
     for (ti, t) in tables.iter().enumerate() {
         for (i, c) in t.columns.iter().enumerate().skip(1) {
             let n = &c.name;
             // SQL names are not case-sensitive
             let clash = count[&n.to_lowercase()] > 1 || columns[..n_catalog].iter().any(|c| c.0.eq_ignore_ascii_case(n));
-            let name = if clash { format!("{}_{n}", t.name) } else { n.clone() };
+            let mut name = if clash { format!("{}_{n}", t.name) } else { n.clone() };
+            if taken.contains(&name.to_lowercase()) {
+                let k = (2..).find(|k| !taken.contains(&format!("{name}_{k}").to_lowercase())).unwrap_or(2);
+                name = format!("{name}_{k}");
+            }
+            taken.insert(name.to_lowercase());
             columns.push((name, ViewColumn::Table(ti, i)));
         }
     }
@@ -1666,7 +1857,17 @@ mod tests {
         assert_eq!(infer(&["1e5", "NA"]), ColType::Real);
         assert_eq!(infer(&["007", "1"]), ColType::Text, "leading zeros are not numbers");
         assert_eq!(infer(&["inf"]), ColType::Text);
-        assert_eq!(infer(&["99999999999999999999"]), ColType::Real);
+        assert_eq!(infer(&["99999999999999999999"]), ColType::Text, "a float would change it");
+        assert_eq!(infer(&["1234567890123456789", "2.5"]), ColType::Text, "with a real, the integer would lose digits");
+        assert_eq!(infer(&["123456789012345678", "2"]), ColType::Integer, "integers keep every digit");
+        assert_eq!(infer(&["0.1", "1e-300", "12345.678901234", "-0.0"]), ColType::Real);
+        assert_eq!(infer(&["0.30000000000000004"]), ColType::Real, "17 digits that a float keeps");
+        let (ty, note) = infer_noted(&["90", "95", "100", "unknown", "97", "98", "99", "91", "92", "93"], &is_null);
+        assert_eq!(ty, ColType::Text);
+        assert!(note.unwrap().contains("1 of 10 values are not numbers (\"unknown\" (1))"));
+        let null = |s: &str| is_null(s) || s == "unknown";
+        assert_eq!(infer_noted(&["90", "100", "unknown"], &null), (ColType::Integer, None));
+        assert_eq!(infer_noted(&["strain 1", "2", "3"], &is_null), (ColType::Text, None), "mostly text: no note");
         assert_eq!(infer(&["t", "f", "t"]), ColType::Boolean(0));
         assert_eq!(infer(&["True", "False"]), ColType::Boolean(2));
         assert_eq!(infer(&["t", "false"]), ColType::Text, "mixed spellings");
@@ -1689,6 +1890,12 @@ mod tests {
         assert_eq!(t.cols[2].get(1), "");
         let t = raw("x\ty\n1\t\"q\"\n", false);
         assert_eq!(t.cols[1].get(0), "\"q\"", "TSV has no quoting");
+        // a quote that does not open a field is part of the value (review B48)
+        let t = raw("accession,size,note\nGCF_1.1,5\" long,\"x\"\"y\"\nGCF_2.1,a\"b\"c,\n", true);
+        assert_eq!(t.rows, 2);
+        assert_eq!(t.cols[1].get(0), "5\" long");
+        assert_eq!(t.cols[2].get(0), "x\"y");
+        assert_eq!(t.cols[1].get(1), "a\"b\"c");
     }
 
     #[test]

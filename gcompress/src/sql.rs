@@ -153,7 +153,7 @@ unsafe impl VTab for Tab {
 
     fn best_index(&self, info: &mut IndexInfo) -> rusqlite::Result<bool> {
         let rows = match self.table {
-            Some(t) => self.src.view.tables[t].rows(),
+            Some(t) => self.src.view.tables[t].live_rows().len(),
             None => self.src.ids.as_ref().map_or(self.src.view.archive.catalog.genomes.len(), |v| v.len()),
         };
         info.set_estimated_cost(rows as f64);
@@ -181,15 +181,17 @@ struct Cursor {
 impl Cursor {
     fn len(&self) -> usize {
         match self.table {
-            Some(t) => self.src.view.tables[t].rows(),
+            Some(t) => self.src.view.tables[t].live_rows().len(),
             None => self.src.ids.as_ref().map_or(self.src.view.archive.catalog.genomes.len(), |v| v.len()),
         }
     }
-    /// The genome id (or the table row) at the cursor.
+    /// The genome id (or the table row) at the cursor. A stored table shows only the rows of
+    /// genomes in the catalogue.
     fn id(&self) -> u32 {
         match (&self.src.ids, self.table) {
+            (_, Some(t)) => self.src.view.tables[t].live_rows()[self.pos],
             (Some(ids), None) => ids[self.pos],
-            _ => self.pos as u32,
+            (None, None) => self.pos as u32,
         }
     }
 }
@@ -210,7 +212,7 @@ unsafe impl VTabCursor for Cursor {
         let view = &self.src.view;
         let cell = match self.table {
             None => view.cell(self.id(), view.columns[i as usize].1),
-            Some(t) => view.tables[t].column(i as usize).map(|c| c.cell(self.pos)),
+            Some(t) => view.tables[t].column(i as usize).map(|c| c.cell(self.id() as usize)),
         };
         set(ctx, cell.map_err(module_error)?)
     }

@@ -6,7 +6,7 @@
 //! genomes are then close relatives, which helps the pack's reference matcher, and when the
 //! planner cuts a big species into packs it cuts along clusters.
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use rayon::prelude::*;
 use std::collections::{BinaryHeap, HashSet};
 
@@ -18,6 +18,23 @@ pub struct OrderParams {
     pub sketch: usize,
     /// Clusters up to this size get an exact UPGMA tree; larger ones are bisected first.
     pub leaf_max: usize,
+}
+
+impl OrderParams {
+    /// Check the parameters: k from 1 to 31, a sketch of at least one hash, and clusters of at
+    /// least one genome before bisection.
+    pub fn check(&self) -> Result<()> {
+        if !(1..=31).contains(&self.k) {
+            bail!("k-mer length {} is not from 1 to 31", self.k);
+        }
+        if self.sketch == 0 {
+            bail!("the sketch size must be at least 1");
+        }
+        if self.leaf_max == 0 {
+            bail!("leaf_max must be at least 1");
+        }
+        Ok(())
+    }
 }
 
 impl Default for OrderParams {
@@ -49,10 +66,15 @@ const CODE: [u8; 256] = {
 };
 
 /// Bottom-`s` MinHash sketch (sorted ascending) of the canonical k-mers of a FASTA file's
-/// sequences. Header lines are skipped; k-mers do not span records or non-ACGT bases.
-pub fn sketch_fasta(fasta: &[u8], p: &OrderParams) -> Vec<u64> {
+/// sequences. Header lines are skipped; k-mers do not span records or non-ACGT bases. Fails if
+/// the parameters do not pass [`OrderParams::check`].
+pub fn sketch_fasta(fasta: &[u8], p: &OrderParams) -> Result<Vec<u64>> {
+    p.check()?;
+    Ok(sketch(fasta, p))
+}
+
+fn sketch(fasta: &[u8], p: &OrderParams) -> Vec<u64> {
     let k = p.k as usize;
-    assert!((1..=31).contains(&k));
     let mask = (1u64 << (2 * k)) - 1;
     let shift = 2 * (k as u32 - 1);
     let mut heap: BinaryHeap<u64> = BinaryHeap::with_capacity(p.sketch + 1);
@@ -223,8 +245,17 @@ fn upgma_order(ids: &[usize], sk: &[Vec<u64>], s: usize) -> Vec<usize> {
     out
 }
 
-/// Order `ids` so that close relatives are adjacent.
-pub fn order_cluster(ids: &[usize], sk: &[Vec<u64>], p: &OrderParams) -> Vec<usize> {
+/// Order `ids` (indices into `sk`) so that close relatives are adjacent. Fails if an id is not
+/// one of `sk`, or the parameters do not pass [`OrderParams::check`].
+pub fn order_cluster(ids: &[usize], sk: &[Vec<u64>], p: &OrderParams) -> Result<Vec<usize>> {
+    p.check()?;
+    if let Some(&i) = ids.iter().find(|&&i| i >= sk.len()) {
+        bail!("genome {i} has no sketch ({} sketches)", sk.len());
+    }
+    Ok(cluster(ids, sk, p))
+}
+
+fn cluster(ids: &[usize], sk: &[Vec<u64>], p: &OrderParams) -> Vec<usize> {
     let s = p.sketch;
     if ids.len() <= p.leaf_max {
         return upgma_order(ids, sk, s);
@@ -249,7 +280,7 @@ pub fn order_cluster(ids: &[usize], sk: &[Vec<u64>], p: &OrderParams) -> Vec<usi
         right = all.split_off(all.len() / 2);
         left = all;
     }
-    let (mut l, r) = rayon::join(|| order_cluster(&left, sk, p), || order_cluster(&right, sk, p));
+    let (mut l, r) = rayon::join(|| cluster(&left, sk, p), || cluster(&right, sk, p));
     l.extend(r);
     l
 }
@@ -306,7 +337,7 @@ pub fn newick_leaves(nwk: &[u8]) -> Vec<String> {
 /// Order the genomes of each group (e.g. species). `groups` lists indices into `sk`; returns
 /// the ordered indices of each group.
 pub fn order_groups(groups: &[Vec<usize>], sk: &[Vec<u64>], p: &OrderParams) -> Result<Vec<Vec<usize>>> {
-    Ok(groups.par_iter().map(|g| if g.len() < 3 { g.clone() } else { order_cluster(g, sk, p) }).collect())
+    groups.par_iter().map(|g| if g.len() < 3 { Ok(g.clone()) } else { order_cluster(g, sk, p) }).collect()
 }
 
 #[cfg(test)]
@@ -341,7 +372,7 @@ mod tests {
         }
         let rc: Vec<u8> = a.iter().rev().map(|&x| match x { b'A' => b'T', b'C' => b'G', b'G' => b'C', _ => b'A' }).collect();
         let c: Vec<u8> = (0..200_000).map(|_| b"ACGT"[(rng(&mut seed) % 4) as usize]).collect();
-        let (sa, sb, src, sc) = (sketch_fasta(&fasta_of(&a), &p), sketch_fasta(&fasta_of(&b), &p), sketch_fasta(&fasta_of(&rc), &p), sketch_fasta(&fasta_of(&c), &p));
+        let (sa, sb, src, sc) = (sketch(&fasta_of(&a), &p), sketch(&fasta_of(&b), &p), sketch(&fasta_of(&rc), &p), sketch(&fasta_of(&c), &p));
         assert_eq!(sa.len(), 500);
         assert_eq!(distance(&sa, &src, 500), 0.0, "canonical k-mers: reverse complement is identical");
         let dab = distance(&sa, &sb, 500);
@@ -368,11 +399,11 @@ mod tests {
                 let j = (rng(&mut seed) % g.len() as u64) as usize;
                 g[j] = b"ACGT"[(rng(&mut seed) % 4) as usize];
             }
-            sk.push(sketch_fasta(&fasta_of(&g), &p));
+            sk.push(sketch_fasta(&fasta_of(&g), &p).unwrap());
         }
         let ids: Vec<usize> = (0..12).collect();
         for leaf_max in [5, 100] {
-            let o = order_cluster(&ids, &sk, &OrderParams { leaf_max, ..p.clone() });
+            let o = order_cluster(&ids, &sk, &OrderParams { leaf_max, ..p.clone() }).unwrap();
             let mut sorted = o.clone();
             sorted.sort();
             assert_eq!(sorted, ids);

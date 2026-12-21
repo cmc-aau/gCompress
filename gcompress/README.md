@@ -170,7 +170,7 @@ metadata, a table of one's own, or several, added over time. Nothing in gCompres
 column; [`docs/METADATA.md`](../docs/METADATA.md) has the design and the measurements.
 
 ```bash
-gcompress table add    gtdb.gcz NAME FILE...  [--key COLUMN] [--types col=TYPE,...] [--replace | --merge]
+gcompress table add    gtdb.gcz NAME FILE...  [--key COLUMN] [--types col=TYPE,...] [--null VALUE] [--replace | --merge]
 gcompress table drop   gtdb.gcz NAME
 gcompress table export gtdb.gcz NAME [-o FILE] [--columns a,b,...] [--no-header]   # TSV
 gcompress table schema gtdb.gcz [NAME | genomes] [--summary]
@@ -182,13 +182,19 @@ gcompress table schema gtdb.gcz [NAME | genomes] [--summary]
   else the first column); `RS_`/`GB_` prefixes are dropped. Rows for genomes not in the archive
   are left out with a warning; duplicate keys are an error.
 - Types are inferred: integer, real, boolean (`t`/`f`, `true`/`false`, `yes`/`no`, ...), date
-  (`YYYY-MM-DD`), else text. Empty cells, `none`, `NA` and `N/A` are missing values.
-  `--types col=TYPE` sets a column's type.
+  (`YYYY-MM-DD`), else text. Empty cells, `none`, `NA` and `N/A` are missing values, and
+  `--null VALUE` adds another spelling (e.g. `--null unknown`). `--types col=TYPE` sets a
+  column's type. Inference never changes a value: numbers that a 64-bit float would round
+  (more than about 15 significant digits) keep the column as text. A warning names a column
+  that is text for either reason, or because a few of its values are not numbers: a text
+  column compares as text (`"100" < "95"`).
 - `table add` refuses a name already in the archive unless `--replace` (swap it) or `--merge`
   (new rows replace old ones for the same genome; other rows and all columns are kept) is
   given. `build --table NAME=FILE[,FILE...]` and `append --table` add or replace one. Like an
   `append`, a table write goes after the last footer, so an interrupted one changes nothing.
-- `append` leaves tables alone: bringing them up to a new release is the user's job. A replaced
+- `append` leaves tables alone: bringing them up to a new release is the user's job. The row of
+  a genome that an append removes is hidden from queries and `table export`, and is back if
+  the genome is restored. A replaced
   or dropped table is unused space that `info` reports and `compact` reclaims. `subset` and
   `compact` keep the rows of the genomes they keep; `verify` decodes every table (`--quick`
   checks their checksums).
@@ -243,9 +249,20 @@ gcompress extract    gtdb.gcz ... --files genome,gff,genes,proteins [--set SET] 
   (`prodigal`); not every genome needs genes, and an archive may hold several sets.
 - Genes must have been called on the genome as stored: every contig's name and length, every
   gene's ends, start and stop must fit, and the translation table must be stated, by the GFF's
-  Model Data lines or by the table's third column. If any genome's genes do not fit, every
+  Model Data lines or by the table's third column. Each gene's `gc_cont` must be the GC of its
+  bases in the stored genome, as the caller computes it, which catches most genes called on a
+  slightly different sequence even from a GFF alone. If any genome's genes do not fit, every
   genome is still checked, the first ten are reported (`--refused` writes them all), and nothing
   is written.
+- Proteins are translated with NCBI's genetic codes, all 27 of them (tables 1–6, 9–16 and
+  21–33), with each table's start and stop codons. Prodigal 2.6.3 has three tables wrong: TGA
+  is W in its table 10 (NCBI: C), TAG a stop in its table 16 (NCBI: L), and in its table 24 AGA
+  and AGG are R (NCBI: S and K) and TGA ends a gene (NCBI: W). For tables 10 and 16 a GFF alone
+  is stored with a warning, and Prodigal's protein file is refused with a note that says why;
+  Prodigal's table-24 genes are refused. A GFF from a Prodigal older than 2.6.3 is stored with a
+  warning that its proteins may differ at a few 5′-partial genes.
+- Genomes stored with CRLF line ends, and contigs whose header line has no name (Prodigal calls
+  them `Prodigal_Seq_<n>`), are handled as Prodigal and Pyrodigal write them.
 - `extract --files` writes, beside or instead of `<acc>.fna`, Prodigal's GFF, gene FASTA and
   protein FASTA as `<acc>_protein.gff`, `.fna` and `.faa`. They are Prodigal's files byte for
   byte with two differences: a gene's `gc_cont` is the GC of the gene itself (Prodigal reports
@@ -434,18 +451,27 @@ is kept in the catalogue. Packs and the catalogue carry xxh3 checksums.
 Safety of the files themselves:
 
 * `build` writes to `<output>.tmp` and renames it when complete, refuses to replace an existing
-  archive without `--force`, and checks that every input file exists before it starts. A failed
-  build leaves no partial archive and never damages an earlier one.
+  archive without `--force`, and checks that the output can be written and that every input
+  file can be read before it starts. A failed build leaves no partial archive and never damages
+  an earlier one. The `.tmp` is locked while it is written, so a second build to the same
+  output fails at once; one left by a build that was stopped is replaced only with `--force`.
+  `subset` and `compact` work the same way.
+* Ctrl-C, SIGTERM and SIGHUP remove the temporary files of the command running (a build's
+  `.tmp`, the hidden files of `extract -O`) and exit with 128 + the signal number.
 * `build --verify` and `append --verify` decode every pack right after encoding it and compare
   each genome's size and MD5 with its input.
 * `append` locks the archive, so a second concurrent append fails instead of interleaving. A
   catalogue always ends where its footer begins, and the old footer stays in the file, so an append
   that is killed leaves an archive that still opens (with a warning) as it was before; the next
-  `append` or `gcompress repair` removes the unfinished tail.
+  `append` or `gcompress repair` removes the unfinished tail. The appended data is synced
+  before the new footer is written, and renames are synced to their directory, so a power
+  loss cannot leave a footer in front of data that is not on disk. If only the first bytes of
+  the last footer are damaged and its catalogue is intact, the archive is refused rather than
+  read as an interrupted append, and `repair` writes those bytes again instead of truncating.
 * `extract -O` writes each file as `.<name>.<pid>.tmp` and renames it when complete, so a file
-  with its final name is never partial, even if the run is killed. A killed run can leave the
-  hidden temporary files that were being written (at most one per thread); a failed write
-  removes its own.
+  with its final name is never partial, even if the run is killed. Only a run killed with
+  SIGKILL leaves the hidden temporary files that were being written (at most one per thread).
+* Tar members of any name length are written, with a ustar prefix or a PAX header.
 * Accessions are used as output file names and must not contain `/`, `\`, whitespace or control
   characters; `build` and `extract -O` reject any that do.
 * A pack holds fewer than 2^32 bases (its sequence is one stream with 32-bit positions), so
@@ -506,4 +532,7 @@ ar.gene_file("GCF_000005845.2", "proteins")                   # str; "gff", "gen
 ar.fetch("GCF_000005845.2", "NC_000913.3", 1001, 2000)        # str
 ```
 
-Decoding releases the interpreter lock. [`python/README.md`](python/README.md) lists the rest.
+Decoding releases the interpreter lock. Each `genomes()` iterator decodes on threads of its
+own, so other calls, another iterator included, work inside its loop; one that stops early
+raises an exception instead of ending quietly. [`python/README.md`](python/README.md) lists the
+rest.

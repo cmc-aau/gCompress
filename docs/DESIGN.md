@@ -1751,7 +1751,8 @@ An archive with genes has catalogue version 5, which builds from before this cha
 when the set is created:
 
 - `prodigal`: Prodigal's files, and Pyrodigal's and Prodigal-gv's, whose few differences are per-genome flags (gene
-  blob version 3 when a genome uses one; 1.93 bytes per gene on 15 genomes).
+  blob version 3 when a genome uses one; 1.93 bytes per gene on 15 genomes). A fifth flag marks a genome stored with
+  CRLF line ends, whose `seqhdr`s keep the `\r` (gene blob version 5, only when a genome uses it).
 - `ncbi`: NCBI's and PGAP's files. Any GFF3 is stored line by line in columns and comes back exactly; the gene and
   protein FASTA are rebuilt by NCBI's rules (gene blob version 2; 13.8 bytes per gene for PGAP, 26.1 for NCBI).
 - `gff`: any other caller's (Bakta, Prokka, FragGeneScan, Balrog, converted Glimmer3, MetaGeneAnnotator and

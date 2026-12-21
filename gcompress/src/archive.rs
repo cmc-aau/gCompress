@@ -20,7 +20,7 @@ use crate::genes::{self, BlobRef, GeneRow, GeneSet, Live};
 use crate::pack::{self, CodecOptions, DecodedPack, GenomeMeta, StreamInfo};
 use crate::plan::InputGenome;
 use crate::table::{NewTable, TableEntry};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -71,6 +71,9 @@ pub struct BuildOptions {
     /// Memory budget in bytes: a pack is started only while the estimated memory of the packs
     /// being encoded stays within it. `None` starts a pack on every thread.
     pub max_memory: Option<u64>,
+    /// Replace `<out>.tmp` left by a build to the same output that was stopped (a build that
+    /// is running is never replaced).
+    pub force: bool,
     /// Tables of metadata to store (`build` only; `append` takes them in [`AppendOptions`]).
     pub tables: Vec<NewTable>,
 }
@@ -202,16 +205,40 @@ struct PackResult {
 /// Build an archive at `out`. It is written to `<out>.tmp` and renamed into place when
 /// complete, so a failed build leaves neither a partial archive nor a damaged earlier one.
 pub fn build_archive(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, opts: &BuildOptions) -> Result<BuildSummary> {
-    write_then_rename(out, |tmp| build_archive_at(genomes, packs, tmp, opts))
+    let mut placed = vec![false; genomes.len()];
+    for &g in packs.iter().flatten() {
+        match placed.get_mut(g) {
+            None => bail!("pack plan names genome {g}, but there are {} genomes", genomes.len()),
+            Some(true) => bail!("pack plan names genome {g} twice"),
+            Some(p) => *p = true,
+        }
+    }
+    crate::table::check_view_width(&opts.tables.iter().map(|t| t.entry.clone()).collect::<Vec<_>>(), &[])?;
+    write_then_rename(out, opts.force, |tmp| build_archive_at(genomes, packs, tmp, opts))
 }
 
-/// Write a new archive to `<out>.tmp` with `write`, then rename it to `out`. A failed write
-/// removes the partial file. A failed rename keeps the finished archive at `<out>.tmp`, and
-/// the error says so: it may have taken hours to write.
-fn write_then_rename<T>(out: &Path, write: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+/// Write a new archive to `<out>.tmp` with `write`, then rename it to `out`. The temporary
+/// file is locked while it is written, so a second write to the same output fails at once
+/// rather than writing into the same file. One left by a write that was stopped is replaced
+/// only with `force`. A failed write removes the partial file, and so does Ctrl-C or SIGTERM
+/// (see [`crate::cleanup`]). A failed rename keeps the finished archive at `<out>.tmp`, and the
+/// error says so: it may have taken hours to write. The rename is synced to the directory.
+fn write_then_rename<T>(out: &Path, force: bool, write: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     let mut tmp = out.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
+    let existed = tmp.symlink_metadata().is_ok();
+    // held until the rename
+    let hold = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+    match hold.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => bail!("{} is being written by another gcompress process, to {}", tmp.display(), out.display()),
+        Err(std::fs::TryLockError::Error(e)) => crate::progress::warn(format_args!("cannot lock {} ({e}); continuing without a lock", tmp.display())),
+    }
+    if existed && !force {
+        bail!("{} exists, left by a write to {} that was stopped; remove it or pass --force", tmp.display(), out.display());
+    }
+    let _registered = crate::cleanup::register(&tmp);
     let s = match write(&tmp) {
         Ok(s) => s,
         Err(e) => {
@@ -220,7 +247,33 @@ fn write_then_rename<T>(out: &Path, write: impl FnOnce(&Path) -> Result<T>) -> R
         }
     };
     std::fs::rename(&tmp, out).with_context(|| format!("renaming {} to {}; the finished archive is kept at {}", tmp.display(), out.display(), tmp.display()))?;
+    drop(hold);
+    sync_dir_of(out);
     Ok(s)
+}
+
+/// Sync the directory of `path`, so that a rename into it survives a crash. A failure is
+/// reported but not an error: the file itself is complete.
+fn sync_dir_of(path: &Path) {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
+        crate::progress::warn(format_args!("cannot sync directory {} ({e}); the rename may not survive a crash", dir.display()));
+    }
+}
+
+/// Write a catalogue and its footer after data written in place at the end of an archive:
+/// the data reaches the disk before the footer that names it, so a crash cannot leave a
+/// footer that points at data that was never written.
+fn commit_catalog(w: &mut BufWriter<File>, pos: u64, cat: &Catalog) -> Result<u64> {
+    w.flush()?;
+    w.get_ref().sync_data()?;
+    let end = write_catalog(w, pos, cat)?;
+    w.flush()?;
+    w.get_ref().sync_all()?;
+    Ok(end)
 }
 
 /// (end, start) of every pack, table blob and gene blob a catalogue names.
@@ -561,6 +614,17 @@ pub struct AppendSummary {
 }
 
 /// Every table to drop must exist.
+/// Check that SQL can hold the tables an append leaves (see [`crate::table::check_view_width`]),
+/// before anything is written.
+fn check_tables_after(cat: &Catalog, aopts: &AppendOptions) -> Result<()> {
+    if aopts.tables.is_empty() {
+        return Ok(());
+    }
+    let mut after: Vec<crate::table::TableEntry> = cat.tables.iter().filter(|t| !aopts.drop_tables.contains(&t.name) && !aopts.tables.iter().any(|n| n.entry.name == t.name)).cloned().collect();
+    after.extend(aopts.tables.iter().map(|t| t.entry.clone()));
+    crate::table::check_view_width(&after, &cat.gene_sets)
+}
+
 fn check_drop_tables(cat: &Catalog, aopts: &AppendOptions) -> Result<()> {
     for d in &aopts.drop_tables {
         if !cat.tables.iter().any(|t| &t.name == d) {
@@ -643,6 +707,7 @@ pub fn preview_append(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
     }
     check_restore(&ar.catalog, &aopts.restore)?;
     check_drop_tables(&ar.catalog, aopts)?;
+    check_tables_after(&ar.catalog, aopts)?;
     let mut cat = ar.catalog.clone();
     let mut sum = AppendSummary { old_bytes: ar.file_len, tables_written: aopts.tables.len(), tables_dropped: aopts.drop_tables.len(), ..Default::default() };
     edit_catalog(&mut cat, aopts, &mut sum, true);
@@ -763,7 +828,7 @@ pub fn plan_append(
     let mut homeless: Vec<usize> = Vec::new();
     for &i in &idx {
         match home[i] {
-            Some(p) if cat.packs[p as usize].raw_bytes + genomes[i].est_bases < LIMIT => {
+            Some(p) if cat.packs[p as usize].raw_bytes.saturating_add(genomes[i].est_bases) < LIMIT => {
                 let k = *gi.entry(p).or_insert_with(|| {
                     groups.push((p, Vec::new()));
                     groups.len() - 1
@@ -828,6 +893,7 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
     }
     check_restore(&ar.catalog, &aopts.restore)?;
     check_drop_tables(&ar.catalog, aopts)?;
+    check_tables_after(&ar.catalog, aopts)?;
     if opts.verify {
         ar.verify_restore(&aopts.restore)?;
     }
@@ -893,10 +959,7 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
         sum.tables_dropped = aopts.drop_tables.len();
         cat.tables.extend(written);
         cat.params = format!("{} | append {}: {}", cat.params, crate::timestamp::now_iso(), opts.params);
-        let end = write_catalog(&mut w, pos, &cat)?;
-        w.flush()?;
-        w.get_ref().sync_all()?;
-        Ok(end)
+        commit_catalog(&mut w, pos, &cat)
     })();
     match result {
         Ok(end) => {
@@ -939,12 +1002,33 @@ pub struct Genome {
 /// Iterator over genomes decoded in the background; see [`Archive::stream`].
 pub struct GenomeStream {
     rx: std::sync::mpsc::Receiver<Result<Genome>>,
+    /// Set by the decoding thread once every genome was sent.
+    complete: std::sync::Arc<AtomicBool>,
+    /// An error or the end was returned: nothing more comes.
+    ended: bool,
 }
 
 impl Iterator for GenomeStream {
     type Item = Result<Genome>;
     fn next(&mut self) -> Option<Self::Item> {
-        self.rx.recv().ok()
+        if self.ended {
+            return None;
+        }
+        match self.rx.recv() {
+            Ok(Ok(g)) => Some(Ok(g)),
+            Ok(Err(e)) => {
+                self.ended = true;
+                Some(Err(e))
+            }
+            // the decoding thread is gone: either it finished, or it stopped without saying why
+            Err(_) => {
+                self.ended = true;
+                match self.complete.load(Ordering::Acquire) {
+                    true => None,
+                    false => Some(Err(anyhow!("the genome stream stopped before its last genome"))),
+                }
+            }
+        }
     }
 }
 
@@ -1012,6 +1096,27 @@ fn catalog_at(file: &File, pos: u64, strict: bool) -> Result<Option<Vec<u8>>> {
     Ok(Some(cat))
 }
 
+/// Whether the last 40 bytes of the file are a footer whose magic is damaged and whose other
+/// fields and catalogue are intact. Such an archive was complete: its end must not be taken for
+/// the tail of an interrupted append and cut off.
+fn damaged_final_magic(file: &File, file_len: u64) -> Result<bool> {
+    let pos = file_len - FOOTER_LEN;
+    let mut ft = [0u8; FOOTER_LEN as usize];
+    file.read_exact_at(&mut ft, pos)?;
+    if &ft[..8] == FOOT_MAGIC {
+        return Ok(false);
+    }
+    let u64at = |o: usize| u64::from_le_bytes(ft[o..o + 8].try_into().unwrap());
+    let (off, len, hash) = (u64at(8), u64at(16), u64at(24));
+    let ver = u32::from_le_bytes(ft[32..36].try_into().unwrap());
+    if off < SUPERBLOCK_LEN || off.checked_add(len) != Some(pos) || ver == 0 || ver > FORMAT_VERSION {
+        return Ok(false);
+    }
+    let mut cat = vec![0u8; len as usize];
+    file.read_exact_at(&mut cat, off)?;
+    Ok(xxh3_64(&cat) == hash)
+}
+
 /// Search backwards from the end of the file for the last complete footer.
 fn find_last_footer(file: &File, file_len: u64) -> Result<Option<(u64, Vec<u8>)>> {
     const CHUNK: u64 = 8 << 20;
@@ -1036,17 +1141,36 @@ fn find_last_footer(file: &File, file_len: u64) -> Result<Option<(u64, Vec<u8>)>
     Ok(None)
 }
 
-/// Remove the bytes an interrupted append left after the last complete footer.
-/// Returns the number of bytes removed (0 if the archive was already clean).
-pub fn repair_archive(path: &Path) -> Result<u64> {
-    let file = std::fs::OpenOptions::new().write(true).open(path).with_context(|| format!("opening {} for writing", path.display()))?;
+/// What [`repair_archive`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repair {
+    /// Nothing to do.
+    Clean,
+    /// Removed this many bytes an interrupted append left after the last complete footer.
+    Truncated(u64),
+    /// Rewrote the magic of the final footer, whose catalogue was intact.
+    FooterMended,
+}
+
+/// Remove the bytes an interrupted append left after the last complete footer, or mend the
+/// magic of a final footer whose catalogue is intact.
+pub fn repair_archive(path: &Path) -> Result<Repair> {
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(path).with_context(|| format!("opening {} for writing", path.display()))?;
     lock_exclusive(&file, path)?;
+    let len = file.metadata()?.len();
+    if len >= SUPERBLOCK_LEN + FOOTER_LEN && damaged_final_magic(&file, len)? {
+        file.write_all_at(FOOT_MAGIC, len - FOOTER_LEN)?;
+        file.sync_all()?;
+        Archive::open_quiet(path)?;
+        return Ok(Repair::FooterMended);
+    }
     let ar = Archive::open_quiet(path)?;
     if ar.trailing_bytes > 0 {
         file.set_len(ar.file_len)?;
         file.sync_all()?;
+        return Ok(Repair::Truncated(ar.trailing_bytes));
     }
-    Ok(ar.trailing_bytes)
+    Ok(Repair::Clean)
 }
 
 impl Archive {
@@ -1078,6 +1202,9 @@ impl Archive {
         }
         let (foot, cat) = match catalog_at(&file, real_len - FOOTER_LEN, true)? {
             Some(cat) => (real_len - FOOTER_LEN, cat),
+            None if damaged_final_magic(&file, real_len)? => {
+                bail!("{}: the first bytes of the archive's last footer are damaged, though its catalogue is intact; `gcompress repair` mends them", path.display())
+            }
             None => find_last_footer(&file, real_len)?.context("archive footer missing (incomplete write?)")?,
         };
         let catalog = Catalog::from_stored(&cat)?;
@@ -1258,7 +1385,7 @@ impl Archive {
         let si = self.gene_set(set)?;
         let Some(id) = self.catalog.lookup(&[accession])[0] else { bail!("accession not in archive: {accession}") };
         let g = &self.catalog.genomes[id as usize];
-        let r = GeneReader::new(self, si, &[id]);
+        let r = GeneReader::new(self, si, &[id])?;
         if !r.has(g) {
             bail!("{accession} has no genes in gene set {}", self.catalog.gene_sets[si].name);
         }
@@ -1318,8 +1445,18 @@ impl Archive {
         Ok((self.catalog.tables.len(), self.catalog.tables.iter().map(|t| t.len).sum()))
     }
 
+    /// Pack `pack` of the catalogue, or an error naming it if there is no such pack.
+    pub fn pack_entry(&self, pack: u32) -> Result<&PackEntry> {
+        self.catalog.packs.get(pack as usize).with_context(|| format!("no pack {pack}: the archive has {}", self.catalog.packs.len()))
+    }
+
+    /// Genome `id` of the catalogue, or an error naming it if there is no such genome.
+    pub fn genome_entry(&self, id: u32) -> Result<&GenomeEntry> {
+        self.catalog.genomes.get(id as usize).with_context(|| format!("no genome {id}: the archive has {}", self.catalog.genomes.len()))
+    }
+
     pub fn read_pack_bytes(&self, pack: u32) -> Result<Vec<u8>> {
-        let p = &self.catalog.packs[pack as usize];
+        let p = self.pack_entry(pack)?;
         let mut buf = vec![0u8; p.len as usize];
         self.file.read_exact_at(&mut buf, p.offset)?;
         if xxh3_64(&buf) != p.xxh3 {
@@ -1331,7 +1468,7 @@ impl Archive {
     /// A pack's directory, headers and record lengths. Only the start of the pack is read: the
     /// sequence, which is nearly all of it, is not.
     pub fn read_pack_index(&self, pack: u32) -> Result<pack::PackIndex> {
-        let p = &self.catalog.packs[pack as usize];
+        let p = self.pack_entry(pack)?;
         let mut buf = vec![0u8; p.len.min(64 << 10) as usize];
         self.file.read_exact_at(&mut buf, p.offset)?;
         let need = pack::index_len(&pack::read_pack_header(&buf)?)?;
@@ -1417,7 +1554,7 @@ impl Archive {
     }
 
     pub fn read_pack_header(&self, pack: u32) -> Result<pack::PackHeader> {
-        let p = &self.catalog.packs[pack as usize];
+        let p = self.pack_entry(pack)?;
         let n = p.len.min(512) as usize;
         let mut buf = vec![0u8; n];
         self.file.read_exact_at(&mut buf, p.offset)?;
@@ -1430,7 +1567,7 @@ impl Archive {
 
     /// Symbols of the reference a pack needs (empty if it has none).
     fn reference_of(&self, pack: u32) -> Result<Vec<u8>> {
-        match self.catalog.packs[pack as usize].ref_pack {
+        match self.pack_entry(pack)?.ref_pack {
             Some(rp) => self.pack_symbols(rp).with_context(|| format!("decoding reference pack {rp} of pack {pack}")),
             None => Ok(Vec::new()),
         }
@@ -1470,7 +1607,7 @@ impl Archive {
     /// the build parameters (e.g. `subset 2026-12-18T09:30:00Z: 12 of 500 genomes`).
     ///
     /// The archive is written to `<out>.tmp` and renamed when complete.
-    pub fn copy_to(&self, ids: &[u32], out: &Path, note: &str) -> Result<CopySummary> {
+    pub fn copy_to(&self, ids: &[u32], out: &Path, note: &str, force: bool) -> Result<CopySummary> {
         let cat = &self.catalog;
         let mut ids = ids.to_vec();
         ids.sort_unstable();
@@ -1582,7 +1719,7 @@ impl Archive {
             w.get_ref().sync_all()?;
             Ok(CopySummary { archive_bytes: end, ..summary })
         };
-        write_then_rename(out, write)
+        write_then_rename(out, force, write)
     }
 
     /// Genome ids of the taxon `query` (see [`Catalog::genomes_in_taxon`]).
@@ -1601,27 +1738,60 @@ impl Archive {
         Ok(out.into_inner().unwrap())
     }
 
-    /// Decode the genomes `ids` on the thread pool and hand them over one at a time, in no
+    /// Decode the genomes `ids` in the background and hand them over one at a time, in no
     /// particular order. At most `2 x threads` decoded genomes wait for the caller, so memory
     /// stays bounded however slowly they are consumed. Dropping the iterator stops the work.
-    /// An error ends the stream after it is returned.
+    /// An error ends the stream after it is returned; a stream that stops early for any other
+    /// reason (a panic) ends with an error too, so it is never taken for a complete one.
+    ///
+    /// The genomes are decoded on a thread pool of the stream's own, with as many threads as
+    /// the current pool: its threads wait while the caller is busy, and other parallel work
+    /// the caller does meanwhile (another stream, a query) must not have to wait for them.
     pub fn stream(self: &std::sync::Arc<Self>, ids: Vec<u32>, verify: bool) -> GenomeStream {
-        let (tx, rx) = sync_channel::<Result<Genome>>(2 * rayon::current_num_threads().max(1));
+        let threads = rayon::current_num_threads().max(1);
+        let (tx, rx) = sync_channel::<Result<Genome>>(2 * threads);
+        let complete = std::sync::Arc::new(AtomicBool::new(false));
+        let done = std::sync::Arc::clone(&complete);
         let ar = std::sync::Arc::clone(self);
-        std::thread::spawn(move || {
+        let run = move || {
+            let pool = match rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("gcompress-stream-{i}")).build() {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(Err(anyhow!("starting the decoding threads: {e}")));
+                    return;
+                }
+            };
             let gone = AtomicBool::new(false);
-            let r = ar.par_for_each(&ids, verify, |g, buf| {
-                let item = Genome { accession: g.accession.clone(), taxonomy: ar.catalog.taxa[g.taxon as usize].clone(), fasta: std::mem::take(buf) };
-                tx.send(Ok(item)).map_err(|_| {
-                    gone.store(true, Ordering::Relaxed);
-                    anyhow::anyhow!("the genome stream was dropped")
+            let decode = || {
+                ar.par_for_each(&ids, verify, |g, buf| {
+                    let item = Genome { accession: g.accession.clone(), taxonomy: ar.catalog.taxa[g.taxon as usize].clone(), fasta: std::mem::take(buf) };
+                    tx.send(Ok(item)).map_err(|_| {
+                        gone.store(true, Ordering::Relaxed);
+                        anyhow!("the genome stream was dropped")
+                    })
                 })
-            });
-            if let (Err(e), false) = (r, gone.load(Ordering::Relaxed)) {
-                let _ = tx.send(Err(e));
+            };
+            let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.install(decode))) {
+                Ok(r) => r,
+                Err(p) => {
+                    let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "a panic".into());
+                    Err(anyhow!("decoding stopped: {why}"))
+                }
+            };
+            match r {
+                Ok(()) => done.store(true, Ordering::Release),
+                Err(e) if !gone.load(Ordering::Relaxed) => {
+                    let _ = tx.send(Err(e));
+                }
+                Err(_) => {}
             }
-        });
-        GenomeStream { rx }
+        };
+        if let Err(e) = std::thread::Builder::new().name("gcompress-stream".into()).spawn(run) {
+            let (tx, rx) = sync_channel(1);
+            let _ = tx.send(Err(anyhow!("starting the decoding thread: {e}")));
+            return GenomeStream { rx, complete, ended: false };
+        }
+        GenomeStream { rx, complete, ended: false }
     }
 
     /// Resolve accessions (RS_/GB_ prefixes allowed) to genome ids.
@@ -1648,7 +1818,7 @@ impl Archive {
     {
         let mut by_pack: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         for &id in ids {
-            by_pack.entry(self.catalog.genomes[id as usize].pack).or_default().push(id);
+            by_pack.entry(self.genome_entry(id)?.pack).or_default().push(id);
         }
         // one task per reference root: the root pack and the packs that reference it, so the
         // root is decoded once
@@ -1826,6 +1996,9 @@ pub struct GeneAddSummary {
     /// exactly, which got a stored correction.
     pub fasta_records: u64,
     pub fasta_fixed: u64,
+    /// Why the proteins written for some genomes differ from their caller's (Prodigal's tables
+    /// that do not follow NCBI, Prodigal before 2.6.3), with the number of genomes.
+    pub caller_differences: BTreeMap<String, u64>,
     pub new_set: bool,
     pub old_bytes: u64,
     pub archive_bytes: u64,
@@ -1881,6 +2054,9 @@ enum Checked {
 pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memory: Option<u64>) -> Result<GeneAddSummary> {
     use std::sync::Mutex;
     genes::check_set_name(&opts.set)?;
+    if rows.is_empty() {
+        bail!("the genes table lists no genomes: nothing to add");
+    }
     let file = std::fs::OpenOptions::new().write(true).open(path).with_context(|| format!("opening {} for writing", path.display()))?;
     lock_exclusive(&file, path)?;
     let mut ar = Archive::open(path)?;
@@ -1936,6 +2112,7 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
     let refused: Mutex<Vec<Refused>> = Mutex::new(Vec::new());
     let any_refused = AtomicBool::new(false);
     let fasta_counts: Mutex<(u64, u64)> = Mutex::new((0, 0));
+    let differences: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
     let mut out = file.try_clone()?;
     {
         use std::io::{Seek, SeekFrom};
@@ -1964,6 +2141,9 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
                     return Ok(CheckedGenes { index: g.index, hash, n_genes, records, fixed, kind: Checked::Gff { genes: gg, names: raw.into_iter().map(|c| c.name).collect() } });
                 }
                 let (gg, hash) = genes::parse_prodigal(&input, &contigs, scores)?;
+                for d in genes::caller_differences(&gg) {
+                    *differences.lock().unwrap_or_else(|e| e.into_inner()).entry(d).or_default() += 1;
+                }
                 let b = genes::BlobGenome::new(g.index, &gg, hash, &contigs)?;
                 let (start_k, start_types) = (b.start_k, b.start_types);
                 let n_genes = gg.n_genes() as u32;
@@ -2039,6 +2219,7 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
         let mut sum = GeneAddSummary { scores, profile: opts.profile, old_bytes: old_len, replaced: present.len(), ..Default::default() };
         sum.blobs = blobs.len();
         (sum.fasta_records, sum.fasta_fixed) = *fasta_counts.lock().unwrap_or_else(|e| e.into_inner());
+        sum.caller_differences = std::mem::take(&mut *differences.lock().unwrap_or_else(|e| e.into_inner()));
         sum.blob_bytes = blobs.iter().map(|b| b.len).sum();
         sum.genomes = blobs.iter().map(|b| b.live.len()).sum();
         sum.genes = blobs.iter().flat_map(|b| &b.live).map(|l| l.genes as u64).sum();
@@ -2063,9 +2244,7 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
         }
         let verb = if present.is_empty() { "add" } else { "replace" };
         cat.params = format!("{} | genes {verb} {} {}: {}", cat.params, opts.set, crate::timestamp::now_iso(), opts.source);
-        let end = write_catalog(&mut w, pos, &cat)?;
-        w.flush()?;
-        w.get_ref().sync_all()?;
+        let end = commit_catalog(&mut w, pos, &cat)?;
         sum.archive_bytes = end;
         Ok(sum)
     })();
@@ -2131,9 +2310,7 @@ pub fn drop_genes(path: &Path, set: &str, accessions: Option<&[String]>) -> Resu
         let mut f = file.try_clone()?;
         f.seek(SeekFrom::Start(old_len))?;
         let mut w = BufWriter::new(f);
-        write_catalog(&mut w, old_len, &cat)?;
-        w.flush()?;
-        w.get_ref().sync_all()?;
+        commit_catalog(&mut w, old_len, &cat)?;
         Ok(())
     })();
     if let Err(e) = result {
@@ -2154,18 +2331,20 @@ pub struct GeneReader<'a> {
 }
 
 impl<'a> GeneReader<'a> {
-    /// A reader for the genes of set `set` of the genomes `ids`.
-    pub fn new(ar: &'a Archive, set: usize, ids: &[u32]) -> GeneReader<'a> {
-        let located = ar.catalog.gene_sets[set].locate();
+    /// A reader for the genes of set `set` (an index into the catalogue's gene sets) of the
+    /// genomes `ids`.
+    pub fn new(ar: &'a Archive, set: usize, ids: &[u32]) -> Result<GeneReader<'a>> {
+        let gs = ar.catalog.gene_sets.get(set).with_context(|| format!("no gene set {set}: the archive has {}", ar.catalog.gene_sets.len()))?;
+        let located = gs.locate();
         let mut uses: HashMap<usize, usize> = HashMap::new();
         for &id in ids {
-            let g = &ar.catalog.genomes[id as usize];
+            let g = ar.genome_entry(id)?;
             if let Some(&(blob, ..)) = located.get(&(g.pack, g.index)) {
                 *uses.entry(blob).or_default() += 1;
             }
         }
         let cache = uses.into_iter().map(|(b, n)| (b, (Default::default(), n))).collect();
-        GeneReader { ar, set, located, cache: std::sync::Mutex::new(cache) }
+        Ok(GeneReader { ar, set, located, cache: std::sync::Mutex::new(cache) })
     }
 
     /// The profile of the set.
@@ -2202,5 +2381,30 @@ impl<'a> GeneReader<'a> {
             }
         }
         result.map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Second review, B27: a stream whose decoding thread stops without finishing ends with an
+    /// error, never as if it were complete.
+    #[test]
+    fn a_stream_that_stops_early_ends_with_an_error() {
+        let genome = || Genome { accession: "A".into(), taxonomy: String::new(), fasta: Vec::new() };
+        for (complete, want_error) in [(true, false), (false, true)] {
+            let (tx, rx) = sync_channel(4);
+            tx.send(Ok(genome())).unwrap();
+            drop(tx);
+            let mut s = GenomeStream { rx, complete: std::sync::Arc::new(AtomicBool::new(complete)), ended: false };
+            assert!(matches!(s.next(), Some(Ok(_))));
+            match s.next() {
+                Some(Err(e)) => assert!(want_error && e.to_string().contains("stopped before its last genome")),
+                None => assert!(!want_error),
+                Some(Ok(_)) => panic!("one genome was sent"),
+            }
+            assert!(s.next().is_none(), "nothing after the end");
+        }
     }
 }
