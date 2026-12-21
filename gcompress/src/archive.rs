@@ -202,15 +202,33 @@ struct PackResult {
 /// Build an archive at `out`. It is written to `<out>.tmp` and renamed into place when
 /// complete, so a failed build leaves neither a partial archive nor a damaged earlier one.
 pub fn build_archive(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, opts: &BuildOptions) -> Result<BuildSummary> {
+    write_then_rename(out, |tmp| build_archive_at(genomes, packs, tmp, opts))
+}
+
+/// Write a new archive to `<out>.tmp` with `write`, then rename it to `out`. A failed write
+/// removes the partial file. A failed rename keeps the finished archive at `<out>.tmp`, and
+/// the error says so: it may have taken hours to write.
+fn write_then_rename<T>(out: &Path, write: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     let mut tmp = out.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
-    let r = build_archive_at(genomes, packs, &tmp, opts)
-        .and_then(|s| std::fs::rename(&tmp, out).with_context(|| format!("renaming {} to {}", tmp.display(), out.display())).map(|_| s));
-    if r.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    r
+    let s = match write(&tmp) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    std::fs::rename(&tmp, out).with_context(|| format!("renaming {} to {}; the finished archive is kept at {}", tmp.display(), out.display(), tmp.display()))?;
+    Ok(s)
+}
+
+/// (end, start) of every pack, table blob and gene blob a catalogue names.
+fn data_ranges(cat: &Catalog) -> impl Iterator<Item = (u64, u64)> + '_ {
+    let packs = cat.packs.iter().map(|p| (p.offset, p.len));
+    let tables = cat.tables.iter().map(|t| (t.offset, t.len));
+    let genes = cat.gene_sets.iter().flat_map(|s| s.blobs.iter().map(|b| (b.offset, b.len)));
+    packs.chain(tables).chain(genes).filter(|&(_, len)| len > 0).filter_map(|(o, len)| Some((o.checked_add(len)?, o)))
 }
 
 fn build_archive_at(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, opts: &BuildOptions) -> Result<BuildSummary> {
@@ -1105,10 +1123,9 @@ impl Archive {
             return Ok(out);
         }
         let mut known: std::collections::HashSet<(u32, u32)> = cat.genomes.iter().map(|g| (g.pack, g.index)).collect();
-        // pack end -> pack start, to step back over the packs an append wrote
-        // (table blobs lie there too, between an append's packs and its catalogue)
-        let mut pack_start: HashMap<u64, u64> =
-            cat.packs.iter().map(|p| (p.offset, p.len)).chain(cat.tables.iter().map(|t| (t.offset, t.len))).filter(|&(_, len)| len > 0).map(|(o, len)| (o + len, o)).collect();
+        // end -> start of every pack and blob, to step back over what an append, `table add` or
+        // `genes add` wrote between the catalogue it started from and its own
+        let mut pack_start: HashMap<u64, u64> = data_ranges(cat).collect();
         let mut end = self.file_len - FOOTER_LEN - self.catalog_bytes;
         while (out.len() as u64) < n_removed {
             while let Some(&start) = pack_start.get(&end) {
@@ -1125,9 +1142,9 @@ impl Archive {
             let Ok(old) = Catalog::from_stored(&z) else {
                 break;
             };
-            // a table this catalogue had and a later one replaced
-            for t in old.tables.iter().filter(|t| t.len > 0 && t.offset.checked_add(t.len).is_some()) {
-                pack_start.entry(t.offset + t.len).or_insert(t.offset);
+            // tables and gene blobs this catalogue had and a later one replaced or dropped
+            for (end, start) in data_ranges(&old) {
+                pack_start.entry(end).or_insert(start);
             }
             for g in old.genomes {
                 let in_pack = cat.packs.get(g.pack as usize).is_some_and(|p| g.index < p.n_genomes);
@@ -1475,11 +1492,8 @@ impl Archive {
         for (n, &p) in kept.iter().enumerate() {
             new_id[p as usize] = n as u32;
         }
-        let mut tmp = out.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = std::path::PathBuf::from(tmp);
-        let write = || -> Result<CopySummary> {
-            let file = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        let write = |tmp: &Path| -> Result<CopySummary> {
+            let file = File::create(tmp).with_context(|| format!("creating {}", tmp.display()))?;
             let mut w = BufWriter::with_capacity(8 << 20, file);
             w.write_all(SUPER_MAGIC)?;
             w.write_all(&FORMAT_VERSION.to_le_bytes())?;
@@ -1568,11 +1582,7 @@ impl Archive {
             w.get_ref().sync_all()?;
             Ok(CopySummary { archive_bytes: end, ..summary })
         };
-        let r = write().and_then(|s| std::fs::rename(&tmp, out).with_context(|| format!("renaming {} to {}", tmp.display(), out.display())).map(|_| s));
-        if r.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        r
+        write_then_rename(out, write)
     }
 
     /// Genome ids of the taxon `query` (see [`Catalog::genomes_in_taxon`]).

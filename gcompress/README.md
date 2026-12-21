@@ -198,7 +198,7 @@ also takes:
 
 | Option | Selects |
 |---|---|
-| `--where EXPR` | the genomes for which the SQL expression is true; with `--taxon`, `--genome`, `--list` or `--sql`, only among those |
+| `--where EXPR` | the genomes for which the SQL expression is true; with `--taxon`, `--genome`, `--list` or `--sql`, only among those. One expression: its parentheses must balance, and comments and `;` are refused |
 | `--sql QUERY` | the accessions in the first column of the query's result |
 | `--list -` | accessions read from stdin, e.g. from another tool |
 

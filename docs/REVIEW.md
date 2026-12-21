@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-21 09:05, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-21 09:11, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -34,7 +34,7 @@ reviewed.
 | 4. Queries (7) | 6: Q1–Q5, Q7 | Q6 was measured and dropped |
 | 5. Streaming (5) | S3, S4 (with the format change: 1.5–1.6x on pooled packs), S5; S2 in part | none: R232 is rebuilt with the new literal model ([DESIGN.md](DESIGN.md) §22). S1 is advice on usage, not a change |
 | 6. Features (24) | all 24 | none |
-| 9. Second review (2026-12-21) | E1, E2: decoding about a quarter and encoding about a fifth faster on pooled packs, same format. E3 was measured and not adopted | 29 bugs (B20–B48), 9 speed and memory items (E4–E12), one compression idea, 14 quality-of-life items |
+| 9. Second review (2026-12-21) | E1, E2: decoding about a quarter and encoding about a fifth faster on pooled packs, same format. E3 was measured and not adopted. Bugs B20, B22, B24, B25 and B26 are fixed | 24 bugs (B21, B23, B27–B48), 9 speed and memory items (E4–E12), one compression idea, 14 quality-of-life items |
 
 How far the addressed items were taken:
 
@@ -65,6 +65,9 @@ How far the addressed items were taken:
 - **E1 and E2 from the second review** (§9.2): faster literal decoding and match finding, with
   the format unchanged. 88 tests pass, clippy is clean, and archives cross-verify both ways with
   the binary before the change; the R232 archive was not rebuilt or verified again.
+- **B20, B22, B24, B25 and B26 from the second review** (§9.1): one command-line test
+  (`restore_past_genes_rename_output_errors_and_selection`) reproduces each and passes; 89
+  tests pass and clippy is clean.
 
 ## 1. Summary
 
@@ -351,7 +354,8 @@ logging and the sectioned catalogue. Six reviewers each read one area and reprod
 reported; the top findings of each area were then run again by hand. Nothing in the repository was changed.
 The evidence labels are those of the top of this file: **confirmed** was run again by hand, **agent** was
 reproduced or measured by a reviewer only, **reading** was not run. Every row is **open** except E1 and E2,
-which are **done**, and E3, which was **measured** and not adopted.
+which are **done**, E3, which was **measured** and not adopted, and B20, B22, B24, B25 and B26, which are
+**fixed**.
 
 Prototype patches, test files and timing logs are in `bench/review/review2/`. The two codec patches
 (`decode_speed_d4.patch`, `encode_speed_e3.patch`) are now in the code, with two clippy fixes.
@@ -364,13 +368,13 @@ cases. The two largest findings are speedups that need no format change (E1, E2)
 
 | ID | Finding | Where | Evidence | Effect |
 |---|---|---|---|---|
-| B20 | A removed genome is not restored once genes were added after the removal. The walk back through earlier catalogues steps over packs and table blobs but stops at a gene blob, and `append --prune --genes` always leaves one there. The returning genome is encoded again as new, and its earlier genes stay with the unlisted copy. | `archive.rs:1110` | confirmed: `add` where the same history without `--genes` gives `restore` | undoes B12 for archives with genes; no data lost |
+| B20 | A removed genome is not restored once genes were added after the removal. The walk back through earlier catalogues steps over packs and table blobs but stops at a gene blob, and `append --prune --genes` always leaves one there. The returning genome is encoded again as new, and its earlier genes stay with the unlisted copy. | `archive.rs:1110` | confirmed: `add` where the same history without `--genes` gives `restore`. **Fixed**: the walk steps over gene blobs too, of the current catalogue and of every earlier one it reads (`data_ranges`) | undoes B12 for archives with genes; no data lost |
 | B21 | A damaged final footer is read as an interrupted append. `list` shows the state before the last append (40 of 57 genomes) with a warning, and the next `append`, `genes add` or `table add` truncates the file to it. A damaged last catalogue gives `checksum mismatch` with no way back to the previous footer. | `archive.rs:964`, `1027` | confirmed: one flipped bit at EOF−40, then `append --meta` | **data loss**, but only after corruption of 8 particular bytes |
-| B22 | `build`, `subset` and `compact` delete the finished temporary archive when the final rename fails, for example when the output path is a directory. | `archive.rs:204-214` | confirmed | a finished build is lost (3 h 20 min for R232) |
+| B22 | `build`, `subset` and `compact` delete the finished temporary archive when the final rename fails, for example when the output path is a directory. | `archive.rs:204-214` | confirmed. **Fixed**: a failed rename keeps `<out>.tmp` and the error names it; a failed write still removes it (`write_then_rename`, used by `build`, `subset` and `compact`) | a finished build is lost (3 h 20 min for R232) |
 | B23 | Two builds to the same `-o` share `<out>.tmp`. The first to finish renames the file the other is still writing. A stale `.tmp` is overwritten without `--force`. | `archive.rs:205-217` | agent | wrong archive at the output path |
-| B24 | `list`, `taxa` and `stats --packs` exit 0 when their output cannot be written (full disk, file-size limit): the writer is dropped without a checked flush. | `main.rs:1263`, `1613`, `1939` | confirmed with `/dev/full` | a truncated accession list, silently |
-| B25 | `--all` with `--taxon`, `--genome`, `--list` or `--sql` is ignored; with `--where` added, the other selector is ignored instead. | `main.rs:845-881` | confirmed: 15 genomes, then 34 | wrong selection |
-| B26 | The text of `--where` is pasted into `WHERE (…)`, so it can close the parenthesis and add `UNION` or `LIMIT`. An id outside the catalogue then panics; other ids select genomes outside the filter. | `sql.rs:274`, `280`; `main.rs:1264` | confirmed: `--where "1) UNION SELECT 999999 --"` exits 101 | panic or wrong selection from untrusted filter text |
+| B24 | `list`, `taxa` and `stats --packs` exit 0 when their output cannot be written (full disk, file-size limit): the writer is dropped without a checked flush. | `main.rs:1263`, `1613`, `1939` | confirmed with `/dev/full`. **Fixed**: the three flush their output and fail with exit 1 | a truncated accession list, silently |
+| B25 | `--all` with `--taxon`, `--genome`, `--list` or `--sql` is ignored; with `--where` added, the other selector is ignored instead. | `main.rs:845-881` | confirmed: 15 genomes, then 34. **Fixed**: `--all` with `--taxon`, `--genome`, `--list` or `--sql` is refused as a usage error; `--all --where` still selects every genome for which the expression is true | wrong selection |
+| B26 | The text of `--where` is pasted into `WHERE (…)`, so it can close the parenthesis and add `UNION` or `LIMIT`. An id outside the catalogue then panics; other ids select genomes outside the filter. | `sql.rs:274`, `280`; `main.rs:1264` | confirmed: `--where "1) UNION SELECT 999999 --"` exits 101. **Fixed**: an expression whose parentheses close more than they open, or do not balance, or that has a comment or `;` outside quotes, is refused before SQLite sees it (`check_expression`); a row id outside the catalogue is an error, not a panic. This covers the Python `where=` too | panic or wrong selection from untrusted filter text |
 | B27 | When the thread behind `Archive::stream` panics, the stream ends as if it were complete. In Python, `list(ar.genomes(…))` returns fewer genomes and raises nothing. | `archive.rs:1600-1612` | confirmed | a truncated result cannot be told from a finished one |
 | B28 | A live `genomes()` iterator blocks pool threads on the consumer. Any other parallel call made inside the loop (a second iterator, `Archive(path)`, `accessions(where=…)`, `sql`) then hangs for good. It needs a selection of more than about three times the thread count. | `archive.rs:1597-1614` | confirmed: killed after 20 s | hang in ordinary Python use; Ctrl-C does nothing |
 | B29 | After `fork` (the default start method of `multiprocessing` before Python 3.14), any parallel call in the child hangs. | Python binding | agent | hang |
@@ -445,7 +449,8 @@ spread); largest-pack-first scheduling (no faster, 70% more memory); branch-free
 
 1. E1 and E2 (done): the largest gains, no format change. E3 was measured with them and not adopted: 0.75% of R232 for
    a quarter more build time.
-2. The bugs that give wrong results or lose work in ordinary use: B20, B22, B24, B25, B26, B27, B28, B30, B31, B33.
+2. The bugs that give wrong results or lose work in ordinary use: B27, B28, B30, B31, B33 (B20, B22, B24, B25 and B26
+   are fixed).
 3. The cheap guards: B21 (refuse to truncate behind a structurally valid footer), B32, B38, B39, B40, B42, B43.
 4. U13's format fixture and a genes command-line test, before any further codec change.
 5. E4, E5 and U2, which together take hours off an R232 build with genes and its verify.

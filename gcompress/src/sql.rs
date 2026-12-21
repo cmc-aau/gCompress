@@ -54,6 +54,48 @@ fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// Check that a `--where` expression stays inside the `WHERE (…)` it is put in: outside quoted
+/// text its parentheses balance and never close more than they open, and it has no comment
+/// and no `;`. Without this, `1) UNION SELECT …` would add rows from outside the filter.
+fn check_expression(expr: &str) -> Result<()> {
+    let mut depth = 0usize;
+    let mut chars = expr.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' | '`' | '[' => {
+                // quoted text or a quoted name; a doubled quote inside is the quote itself
+                let close = if c == '[' { ']' } else { c };
+                loop {
+                    match chars.next() {
+                        None => bail!("unclosed {c} in {expr:?}"),
+                        Some(d) if d == close => {
+                            if c != '[' && chars.peek() == Some(&close) {
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            '(' => depth += 1,
+            ')' => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => bail!("{expr:?} closes a parenthesis it did not open; give one expression, e.g. \"bases > 5000000 AND contigs < 50\""),
+            },
+            ';' => bail!("{expr:?} has a ';'; give one expression"),
+            '-' if chars.peek() == Some(&'-') => bail!("{expr:?} has a comment (--)"),
+            '/' if chars.peek() == Some(&'*') => bail!("{expr:?} has a comment (/*)"),
+            _ => {}
+        }
+    }
+    if depth > 0 {
+        bail!("{expr:?} leaves a parenthesis open");
+    }
+    Ok(())
+}
+
 fn decl(ty: crate::table::ColType) -> &'static str {
     use crate::table::ColType::*;
     match ty {
@@ -271,13 +313,19 @@ impl Sql {
 
     /// The genomes of `genomes` (those the connection was opened with) for which `expr` is true.
     pub fn ids_where(&self, expr: &str) -> Result<Vec<u32>> {
+        check_expression(expr)?;
         let sql = format!("SELECT rowid FROM {} WHERE ({expr})", crate::table::GENOMES);
+        let n = self.view.archive.catalog.genomes.len();
         let mut ids = Vec::new();
         self.query(
             &sql,
             |_| Ok(()),
             |r| {
-                ids.push(r.get::<_, i64>(0)? as u32);
+                let id = r.get::<_, i64>(0)?;
+                match u32::try_from(id) {
+                    Ok(i) if (i as usize) < n => ids.push(i),
+                    _ => bail!("row {id} is not a genome of the archive"),
+                }
                 Ok(())
             },
         )?;

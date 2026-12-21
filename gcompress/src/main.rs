@@ -468,8 +468,8 @@ struct BuildArgs {
 
 #[derive(Args)]
 struct Selection {
-    /// Select every genome
-    #[arg(long)]
+    /// Select every genome (with --where: every genome for which it is true)
+    #[arg(long, conflicts_with_all = ["taxon", "genome", "list", "sql"])]
     all: bool,
     /// Select genomes in a taxon, e.g. "g__Escherichia" or a ';'-separated prefix (repeatable)
     #[arg(long)]
@@ -887,7 +887,7 @@ fn select(ar: &Arc<Archive>, sel: &Selection, default_all: bool) -> Result<(Vec<
     ids.sort_unstable();
     ids.dedup();
     if let Some(w) = &sel.where_ {
-        ids = if sel.all { sql_where(ar, None, w)? } else { sql_where(ar, Some(ids), w)? };
+        ids = sql_where(ar, Some(ids), w)?;
     }
     Ok((ids, empty_taxa + missing.len()))
 }
@@ -1274,6 +1274,7 @@ fn cmd_list(a: ListArgs) -> Result<()> {
             for id in ids {
                 writeln!(out, "{}", ar.catalog.genomes[id as usize].accession)?;
             }
+            out.flush()?;
             return Ok(());
         }
     };
@@ -1300,6 +1301,7 @@ fn cmd_list(a: ListArgs) -> Result<()> {
         line.push('\n');
         out.write_all(line.as_bytes())?;
     }
+    out.flush()?;
     Ok(())
 }
 
@@ -1636,6 +1638,7 @@ fn cmd_taxa(a: TaxaArgs) -> Result<()> {
         debug_assert!(ar.catalog.taxa.iter().any(|x| taxon_matches(x, t)));
         writeln!(out, "{t}\t{n}\t{}", p.len())?;
     }
+    out.flush()?;
     Ok(())
 }
 
@@ -1967,6 +1970,7 @@ fn cmd_stats(a: StatsArgs) -> Result<()> {
             let r = p.ref_pack.map(|r| r.to_string()).unwrap_or_else(|| "-".into());
             writeln!(out, "{i}\t{}\t{}\t{}\t{r}", p.n_genomes, p.raw_bytes, p.len)?;
         }
+        out.flush()?;
         return Ok(());
     }
     let raw: u64 = c.genomes.iter().map(|g| g.raw_size).sum();

@@ -1027,3 +1027,71 @@ fn ncbi_genes_add_extract_and_refusals() {
     assert!(err.contains("GCF_000000000.1") && err.contains("nothing was written"), "{err}");
     assert_eq!(std::fs::read(&archive).unwrap(), before);
 }
+
+/// Second review, B20, B22, B24, B25 and B26: a genome removed before `genes add` is restored,
+/// a failed final rename keeps the finished archive, output errors are reported, `--all` does
+/// not mix with other selectors, and `--where` stays inside its filter.
+#[test]
+fn restore_past_genes_rename_output_errors_and_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let genomes = write_genomes(d, 0..6, "genomes.tsv");
+    let archive = p("a.gcz");
+    ok(&["build", "-g", &p("genomes.tsv"), "-o", &archive, "-q"]);
+
+    // B20: remove a genome, add genes to the others, then list it again: it is restored
+    std::fs::write(p("rm.txt"), "GCF_000000004.1\n").unwrap();
+    ok(&["append", &archive, "--remove", &p("rm.txt"), "-q"]);
+    let mut table = String::from("accession\tgff\n");
+    for (acc, fasta) in genomes.iter().filter(|(a, _)| a.as_str() != "GCF_000000004.1") {
+        std::fs::write(p(&format!("{acc}.gff")), orf_gff(fasta)).unwrap();
+        table += &format!("{acc}\t{}\n", p(&format!("{acc}.gff")));
+    }
+    std::fs::write(p("genes.tsv"), &table).unwrap();
+    ok(&["genes", "add", &archive, "ncbi", &p("genes.tsv"), "--profile", "ncbi", "-q"]);
+    let dry = text_of(&["append", &archive, "-g", &p("genomes.tsv"), "--dry-run"]);
+    assert!(dry.lines().any(|l| l.starts_with("restore\tGCF_000000004.1\t")), "{dry}");
+    let n_packs = gcompress::archive::Archive::open(Path::new(&archive)).unwrap().catalog.packs.len();
+    let again = gcompress(&["append", &archive, "-g", &p("genomes.tsv")]);
+    assert!(String::from_utf8_lossy(&again.stderr).contains("1 restored"), "{}", String::from_utf8_lossy(&again.stderr));
+    assert_eq!(gcompress::archive::Archive::open(Path::new(&archive)).unwrap().catalog.packs.len(), n_packs, "nothing encoded again");
+    ok(&["verify", &archive, "-q"]);
+
+    // B22: the output is a directory, so the rename fails; the finished archive is kept
+    let blocked = p("blocked.gcz");
+    std::fs::create_dir(&blocked).unwrap();
+    fails(&["build", "-g", &p("genomes.tsv"), "-o", &blocked, "--force", "-q"], "the finished archive is kept at");
+    ok(&["verify", &format!("{blocked}.tmp"), "-q"]);
+    fails(&["subset", &archive, "--all", "-o", &blocked, "--force", "-q"], "the finished archive is kept at");
+
+    // B24: a write that fails is an error, not a truncated listing
+    if Path::new("/dev/full").exists() {
+        for args in [&["list", &archive][..], &["list", &archive, "--long"], &["taxa", &archive], &["stats", &archive, "--packs"]] {
+            let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+            let out = Command::new(env!("CARGO_BIN_EXE_gcompress")).args(args).stdout(full).output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "gcompress {args:?} into a full disk: {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+    // B25: --all does not combine with a selector it would override
+    for other in [&["--taxon", "s__G9 delta"][..], &["--genome", "GCF_000000001.1"], &["--list", &p("rm.txt")], &["--sql", "SELECT accession FROM genomes"]] {
+        fails(&[&["list", &archive, "--all"][..], other].concat(), "cannot be used with");
+    }
+    assert_eq!(text_of(&["list", &archive, "--all", "--where", "contigs = 2"]).lines().count(), 6);
+
+    // B26: --where is one expression; quoted parentheses are fine
+    for (bad, why) in [
+        ("1) UNION SELECT 999999 --", "closes a parenthesis it did not open"),
+        ("1) OR (1", "closes a parenthesis it did not open"),
+        ("(contigs = 2", "leaves a parenthesis open"),
+        ("contigs = 2 -- x", "comment"),
+        ("contigs = 2 /* x */", "comment"),
+        ("contigs = 2; SELECT 1", "';'"),
+        ("species = 'G1", "unclosed"),
+    ] {
+        fails(&["list", &archive, "--where", bad], why);
+    }
+    let quoted = text_of(&["list", &archive, "--taxon", "s__G9 delta", "--where", "(contigs = 2) AND species != 'a)b' AND \"genus\" != ')'"]);
+    assert_eq!(quoted.lines().count(), 2, "{quoted}");
+}
