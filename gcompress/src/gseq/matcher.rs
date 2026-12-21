@@ -269,7 +269,7 @@ struct Index {
     table: Vec<u64>,
     /// first entry of bucket 0: chosen so that an eight-slot bucket is one cache line
     base: usize,
-    bits: u32,
+    buckets: u64,
     slots: usize,
 }
 
@@ -278,17 +278,18 @@ const EMPTY: u64 = u64::MAX;
 impl Index {
     fn new(n: usize, step: usize, slots: usize) -> Index {
         let entries = (n / step.max(1)).max(1);
-        let buckets = (entries / slots).max(1 << 12).next_power_of_two();
-        let bits = buckets.trailing_zeros();
+        // as many buckets as the entries fill, not rounded up to a power of two (review E11)
+        let buckets = entries.div_ceil(slots).max(1 << 12);
         let table = vec![EMPTY; buckets * slots + 8];
         let base = (64 - table.as_ptr() as usize % 64) % 64 / 8;
-        Index { table, base, bits, slots }
+        Index { table, base, buckets: buckets as u64, slots }
     }
     #[inline]
     fn hash(&self, kmer: u64) -> (usize, u64) {
         let h = kmer.wrapping_add(0x632B_E59B_D9B4_E019).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let h2 = (h ^ (h >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        (self.base + ((h >> (64 - self.bits)) as usize) * self.slots, h2 >> 32)
+        // the top 32 bits of the hash, scaled to the number of buckets
+        (self.base + ((((h >> 32) * self.buckets) >> 32) as usize) * self.slots, h2 >> 32)
     }
     #[inline]
     fn insert(&mut self, kmer: u64, pos: u32) {

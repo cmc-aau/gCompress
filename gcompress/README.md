@@ -11,15 +11,15 @@ decodes at about 110 MB/s per thread on a sample of R232's pooled packs, which a
 previous literal model), and at several hundred MB/s per thread on packs of one species. `--seq-codec zstd`
 keeps the fast zstd-long codec (≈ 45% larger). `extract` of a few genomes decodes only as far as needed. `build --anchors N`
 makes each genome decodable from the pack's first N genomes plus itself, which is faster for single genomes but much larger
-in species packs. The full GTDB R232 (901,341 genomes, 3.28 TB) compressed to 133.4 GB (24.6×) and
-decoded, with every genome's MD5 checked, at 4.3 GB/s on 48 threads, with the previous literal model; the current one
-decodes pooled packs 1.5–1.6× faster at about the same size (DESIGN §19.4), and R232 has not been rebuilt with it.
+in species packs. The full GTDB R232 (901,341 genomes, 3.28 TB) compressed to 132.9 GB (24.7×) with the current
+literal model and `--representatives`, and decoded, with every genome's MD5 checked, at 4.3 GB/s on 64 threads
+(DESIGN §22). Prodigal's genes of all of it (3.04 billion genes) add 2.87 GB.
 See `../docs/DESIGN.md` §4.4, §11–§13, §19.
 
 ## Build
 
 ```bash
-cargo build --release      # binary: target/release/gcompress (Rust 1.100 or later; rust-toolchain.toml selects it)
+cargo build --release      # binary: target/release/gcompress (Rust 1.91 or later; rust-toolchain.toml selects 1.100.1)
 cargo test --release
 ```
 
@@ -347,23 +347,27 @@ decodes to what was put in, which is what `verify` and `build --verify` are for.
 `gcompress info` reads only the catalogue (0.4 s for all of GTDB R232):
 
 ```text
-Archive        r232.gcz
-Created        2026-12-18T04:00:10Z, by gcompress 0.1.0 (container v1, catalogue v1)
-Build          min_pack_bases=200000000 max_pack_bases=2000000000 seq_codec=gseq anchors=0 MatchParams {…} order=r232_order.txt
+Archive        r232_reps.gcz
+Created        2026-12-19T05:50:32Z, by gcompress 0.1.0 (container v3, catalogue v5)
+Build          min_pack_bases=200000000 max_pack_bases=2000000000 seq_codec=gseq anchors=0 MatchParams {…} order=r232_order.txt representatives=first | genes add prodigal 2026-12-20T19:05:00Z: r232_genes.tsv
 
 Genomes        901,341 (Archaea 22,343, Bacteria 878,998)
 Taxa           2 domains, 197 phyla, 645 classes, 2,351 orders, 6,747 families, 37,503 genera, 199,923 species
 Largest        s__Escherichia coli (36,408), s__Klebsiella pneumoniae (28,487), s__Salmonella enterica (21,527)
 Sequence       3.23 Tbp (128,195,961 contigs)
 FASTA          3.28 TB
-Archive        133.43 GB (24.6x smaller, 0.331 bits per base, 148.03 kB per genome)
+Archive        135.85 GB (24.2x smaller, 0.337 bits per base, 150.72 kB per genome)
+Genes          prodigal: 901,340 genomes of 901,341, 3,040,851,745 genes, 2.87 GB (0.95 bytes per gene), Prodigal's GFF, without scores; from r232_genes.tsv, 2026-12-20T19:05:00Z
 
-Packs          8,946 (median 13.57 MB, largest 43.11 MB)
-  one species  2,032 packs, 452,813 genomes, 1.86 TB -> 12.19 GB (152.6x)
-  pooled       6,914 packs, 448,528 genomes, 1.42 TB -> 121.21 GB (11.7x)
+Packs          8,946 (median 13.54 MB, largest 43.11 MB)
+  one species  2,032 packs, 452,813 genomes, 1.86 TB -> 12.23 GB (152.1x)
+  pooled       6,914 packs, 448,528 genomes, 1.42 TB -> 120.69 GB (11.8x)
 
-Unused         none
+Unused         27.09 MB (0.02% of the archive); `gcompress compact` reclaims it (27.09 MB)
+  catalogues   27.09 MB of earlier catalogues, from 0 appends
 ```
+
+The archive's size includes the genes; the earlier catalogue is the one `genes add` replaced.
 
 After `append`, it adds one `Append` line per update, the number of packs that reference another
 pack, and what `Unused` is made of: packs whose genomes were all removed (exact), the removed
@@ -397,13 +401,13 @@ options keep them apart:
   `>GCF_000005845.2|NC_000913.3 ...`. It applies to `-c`, `--tar` and `-O` alike. The output is
   then no longer the stored file byte for byte (`--verify` still checks the stored bytes).
 
-## Format (v2)
+## Format (container v3)
 
 ```
 superblock 16 B  "GCZARCH1" | u32 version | u32 reserved
 packs            decodable on their own, or after one reference pack; offsets in the catalogue
 tables           optional: "GCZT" | u8 1 | rows | columns | column directory | one zstd frame per column
-gene blobs       optional: "GCZG" | u8 1 | flags | genome directory | column directory | one zstd frame per column
+gene blobs       optional: "GCZG" | u8 1, 3, 5 (Prodigal) or 2, 4 (other GFF) | flags | genome directory | column directory | one zstd frame per column
 catalogue        "GCZC" | u8 3, 4 or 5 | section table | sections, each a zstd frame
 footer 40 B      "GCZFOOT1" | catalogue offset | length | xxh3 | u32 version | u32 reserved
 ```
@@ -420,10 +424,10 @@ archive without tables is still written as version 3, which older builds read. V
 the directory of gene sets (name, profile, scores, source; per set the gene blobs, each with its
 pack, place, checksum and the genomes it holds), written only when an archive has genes.
 
-Container version 1 has catalogue version 1 or 2: one zstd frame over a single record stream
-(version 2 adds each pack's reference pack). gCompress reads it, and an `append` or `compact`
-writes the current layout. Builds from before the change cannot read a version 2 archive and
-say so.
+Container version 3 marks the sequence codec of the single-table literal model (DESIGN §19.4).
+Archives of containers 1 and 2 hold packs of the earlier codec, which this version does not
+decode: it says so and asks for a rebuild. (Their catalogue versions 1 and 2, one zstd frame
+over a single record stream, are still parsed.)
 
 A **pack** holds the genomes of one species, or of several small, taxonomically adjacent species
 (pooled until `--min-pack-bases`; large species are split at `--max-pack-bases`). Each pack stores
@@ -478,7 +482,9 @@ Safety of the files themselves:
   `--max-pack-bases` is capped at 4,000,000,000 and `build` and `append` refuse, before reading
   any input, a plan with a pack over the limit: in practice a single genome of more than
   4.29 Gbp. Genome sizes come from the fourth column of the table, else from the file size, else
-  for `.gz` from the length in the gzip trailer.
+  for gzip from the length in its trailer (zstd: estimated from the file size).
+* Genome files may be plain, gzip or zstd, recognised by their first bytes whatever their names.
+  The input check refuses bzip2 and xz files before anything is encoded.
 * gCompress's own code is safe Rust (`#![deny(unsafe_code)]`) except two marked lines: a cache
   prefetch, which stable Rust offers only as `unsafe`, and the call into the AVX2 MD5 once the
   CPU is known to have AVX2 (`docs/DESIGN.md` §19.8).

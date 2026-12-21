@@ -1593,7 +1593,8 @@ measured. The current defaults are a reasonable place to stop.
 gCompress now builds with Rust 1.100.1, the latest stable release, instead of 1.91.0: `rust-version = "1.100"`
 in `Cargo.toml`, and `gcompress/rust-toolchain.toml` pins 1.100.1, which rustup installs on first use. No source
 change was needed: the code compiles without warnings, clippy (`--all-targets`) reports nothing, and the 64 tests
-pass. The edition stays 2021.
+pass. The edition stays 2021. (Later, after the second review's U14, `rust-version` went back to `"1.91"`: it is a
+minimum, and 1.91.0 still builds the code; the toolchain file still selects 1.100.1.)
 
 Both compilers built commit 3ce0a26. Each test ran the two binaries alternately, in random order, on the sparse
 set of §20 (738 genomes, 2.46 Gbp, 12 pooled packs), on a host with a load of 7–30 from other work. Raw timings:

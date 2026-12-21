@@ -30,9 +30,13 @@ pub fn check_inputs(genomes: &[InputGenome]) -> Result<()> {
                 Ok(m) if m.is_file() => {
                     // opened and its first bytes read: a file without read permission, or on
                     // a disk that fails, is found now
-                    let mut head = [0u8; 2];
+                    // a file whose compression gCompress does not read is found now, too
+                    let mut head = [0u8; 6];
                     match std::fs::File::open(&g.path).and_then(|f| std::os::unix::fs::FileExt::read_at(&f, &mut head, 0)) {
-                        Ok(_) => None,
+                        Ok(n) => match crate::archive::input_compression(&head[..n]) {
+                            crate::archive::InputCompression::Unsupported(what) => Some(format!("{}: {} is {what}-compressed; gCompress reads plain, gzip and zstd files", g.accession, g.path)),
+                            _ => None,
+                        },
                         Err(e) => Some(format!("{}: {}: {e}", g.accession, g.path)),
                     }
                 }
@@ -54,15 +58,22 @@ pub fn check_inputs(genomes: &[InputGenome]) -> Result<()> {
 /// Uncompressed length of a file of `len` bytes: its length, or for a gzip file (by its magic,
 /// whatever its name) the 32-bit length in its trailer. The trailer describes only the last
 /// member and wraps at 4 GiB, so a value smaller than the file itself (block gzip, several
-/// members, over 4 GiB) is not believed; the fallback is the usual 3.4x for bacterial FASTA.
+/// members, over 4 GiB) is not believed; the fallback is the usual 3.4x for bacterial FASTA,
+/// which is also the estimate for a zstd file.
 fn uncompressed_len(path: &Path, len: u64) -> u64 {
     use std::os::unix::fs::FileExt;
     let Ok(f) = std::fs::File::open(path) else { return len };
-    let mut magic = [0u8; 2];
-    if len < 18 || f.read_exact_at(&mut magic, 0).is_err() || magic != [0x1f, 0x8b] {
+    let mut magic = [0u8; 4];
+    if len < 18 || f.read_exact_at(&mut magic, 0).is_err() {
         return len;
     }
     let guess = (len as f64 * 3.4) as u64;
+    match crate::archive::input_compression(&magic) {
+        crate::archive::InputCompression::Gzip => {}
+        // a zstd frame need not state its size: estimated as for gzip
+        crate::archive::InputCompression::Zstd => return guess,
+        _ => return len,
+    }
     let mut tail = [0u8; 4];
     match f.read_exact_at(&mut tail, len - 4).map(|_| u64::from(u32::from_le_bytes(tail))) {
         Ok(n) if n >= len => n,
@@ -225,18 +236,24 @@ impl Default for PlanOptions {
 /// Smaller species are pooled greedily in taxonomy order until `min_pack_bases`.
 pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>>, opts: &PlanOptions) -> Vec<Vec<usize>> {
     let mut idx: Vec<usize> = (0..genomes.len()).collect();
-    let rank = |i: usize| order.and_then(|o| o.get(&genomes[i].accession).copied()).unwrap_or(usize::MAX);
+    // every key is computed once per genome, so the sort compares integers and, last, accessions;
+    // a taxonomy's id is its place in sorted order, so ids sort as the strings do
+    let rank: Vec<usize> = genomes.iter().map(|g| order.and_then(|o| o.get(&g.accession).copied()).unwrap_or(usize::MAX)).collect();
+    let mut taxa: Vec<&str> = genomes.iter().map(|g| g.taxonomy.as_str()).collect();
+    taxa.sort_unstable();
+    taxa.dedup();
+    let tid_of: HashMap<&str, u32> = taxa.iter().enumerate().map(|(i, t)| (*t, i as u32)).collect();
+    let tid: Vec<u32> = genomes.iter().map(|g| tid_of[g.taxonomy.as_str()]).collect();
     // a species is placed at its first listed genome; species with none listed keep taxonomy order, last
-    let mut srank: HashMap<&str, usize> = HashMap::new();
-    for (i, g) in genomes.iter().enumerate() {
-        let r = srank.entry(g.taxonomy.as_str()).or_insert(usize::MAX);
-        *r = (*r).min(rank(i));
+    let mut srank = vec![usize::MAX; taxa.len()];
+    for (i, &t) in tid.iter().enumerate() {
+        srank[t as usize] = srank[t as usize].min(rank[i]);
     }
-    let sr = |i: usize| srank[genomes[i].taxonomy.as_str()];
-    let later = |i: usize| !opts.representatives.contains(crate::catalog::normalize_accession(&genomes[i].accession));
+    let later: Vec<bool> = genomes.iter().map(|g| !opts.representatives.contains(crate::catalog::normalize_accession(&g.accession))).collect();
     idx.sort_by(|&a, &b| {
-        (sr(a), genomes[a].taxonomy.as_str(), later(a), rank(a), genomes[a].accession.as_str())
-            .cmp(&(sr(b), genomes[b].taxonomy.as_str(), later(b), rank(b), genomes[b].accession.as_str()))
+        (srank[tid[a] as usize], tid[a], later[a], rank[a])
+            .cmp(&(srank[tid[b] as usize], tid[b], later[b], rank[b]))
+            .then_with(|| genomes[a].accession.cmp(&genomes[b].accession))
     });
 
     let mut packs: Vec<Vec<usize>> = Vec::new();
@@ -291,7 +308,7 @@ pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>
     if !opts.representatives.is_empty() {
         // stable: the representatives keep their order, and so do the other genomes
         for p in packs.iter_mut() {
-            p.sort_by_key(|&g| later(g));
+            p.sort_by_key(|&g| later[g]);
         }
     }
     packs

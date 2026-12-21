@@ -48,12 +48,45 @@ pub fn read_genome_file(path: &str) -> Result<Vec<u8>> {
     let mut f = File::open(path).with_context(|| format!("opening {path}"))?;
     let mut buf = Vec::new();
     f.read_to_end(&mut buf)?;
-    if buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b {
-        let mut out = Vec::with_capacity(buf.len() * 4);
-        flate2::read::MultiGzDecoder::new(&buf[..]).read_to_end(&mut out).with_context(|| format!("gunzip {path}"))?;
-        Ok(out)
+    match input_compression(&buf) {
+        InputCompression::Gzip => {
+            let mut out = Vec::with_capacity(buf.len() * 4);
+            flate2::read::MultiGzDecoder::new(&buf[..]).read_to_end(&mut out).with_context(|| format!("gunzip {path}"))?;
+            Ok(out)
+        }
+        InputCompression::Zstd => {
+            let mut out = Vec::with_capacity(buf.len() * 4);
+            zstd::stream::read::Decoder::new(&buf[..])?.read_to_end(&mut out).with_context(|| format!("zstd -d {path}"))?;
+            Ok(out)
+        }
+        InputCompression::Unsupported(what) => bail!("{path} is {what}-compressed; gCompress reads plain, gzip and zstd files"),
+        InputCompression::Plain => Ok(buf),
+    }
+}
+
+/// How an input file is compressed, by its first bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputCompression {
+    Plain,
+    Gzip,
+    Zstd,
+    /// A format gCompress does not read (bzip2, xz), named.
+    Unsupported(&'static str),
+}
+
+/// How a file that starts with `head` (its first 6 bytes, or all of a shorter file) is
+/// compressed.
+pub fn input_compression(head: &[u8]) -> InputCompression {
+    if head.starts_with(&[0x1f, 0x8b]) {
+        InputCompression::Gzip
+    } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        InputCompression::Zstd
+    } else if head.starts_with(b"BZh") {
+        InputCompression::Unsupported("bzip2")
+    } else if head.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
+        InputCompression::Unsupported("xz")
     } else {
-        Ok(buf)
+        InputCompression::Plain
     }
 }
 

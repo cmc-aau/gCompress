@@ -95,6 +95,7 @@ enum GenesCmd {
 
 #[derive(Args)]
 struct GenesAddArgs {
+    /// The archive (.gcz)
     archive: PathBuf,
     /// Gene set: lowercase letters, digits and '_', e.g. prodigal. A new set is created
     set: String,
@@ -122,6 +123,7 @@ struct GenesAddArgs {
 
 #[derive(Args)]
 struct GenesDropArgs {
+    /// The archive (.gcz)
     archive: PathBuf,
     set: String,
     /// Drop only the genes of the genomes in this file (one accession per line)
@@ -150,6 +152,7 @@ enum TableCmd {
 
 #[derive(Args)]
 struct TableAddArgs {
+    /// The archive (.gcz)
     archive: PathBuf,
     /// Table name: lowercase letters, digits and '_', e.g. metadata
     name: String,
@@ -178,12 +181,14 @@ struct TableAddArgs {
 
 #[derive(Args)]
 struct TableDropArgs {
+    /// The archive (.gcz)
     archive: PathBuf,
     name: String,
 }
 
 #[derive(Args)]
 struct TableExportArgs {
+    /// The archive (.gcz)
     archive: PathBuf,
     name: String,
     /// Write to this file instead of stdout
@@ -199,6 +204,7 @@ struct TableExportArgs {
 
 #[derive(Args)]
 struct TableSchemaArgs {
+    /// The archive (.gcz)
     archive: PathBuf,
     /// A table, or `genomes` for every column SQL and `list --columns` can use [default:
     /// list the tables]
@@ -210,6 +216,7 @@ struct TableSchemaArgs {
 
 #[derive(Args)]
 struct SqlArgs {
+    /// The archive (.gcz)
     archive: PathBuf,
     /// One query. `genomes` has a row per genome with the catalogue's columns and every
     /// table's; each table is also there by its own name. E.g. "SELECT genus, count(*) FROM
@@ -253,11 +260,13 @@ fn parse_type(s: &str) -> std::result::Result<(String, ColType), String> {
 
 #[derive(Args)]
 struct RepairArgs {
+    /// The archive (.gcz)
     archive: PathBuf,
 }
 
 #[derive(Args)]
 struct SubsetArgs {
+    /// The archive (.gcz)
     archive: PathBuf,
     #[command(flatten)]
     sel: Selection,
@@ -271,6 +280,7 @@ struct SubsetArgs {
 
 #[derive(Args)]
 struct CompactArgs {
+    /// The archive (.gcz)
     archive: PathBuf,
     /// Output archive
     #[arg(short, long)]
@@ -287,6 +297,7 @@ struct CompletionsArgs {
 
 #[derive(Args)]
 struct AppendArgs {
+    /// The archive (.gcz)
     archive: PathBuf,
     /// TSV: accession, FASTA path, GTDB taxonomy[, genome size bp]. Genomes not yet in the
     /// archive are added; genomes already in it take this taxonomy. May be left out when only
@@ -498,6 +509,7 @@ struct Selection {
 
 #[derive(Args)]
 struct ExtractArgs {
+    /// The archive (.gcz)
     archive: PathBuf,
     #[command(flatten)]
     sel: Selection,
@@ -551,6 +563,7 @@ struct ExtractArgs {
 
 #[derive(Args)]
 struct ListArgs {
+    /// The archive (.gcz)
     archive: PathBuf,
     #[command(flatten)]
     sel: Selection,
@@ -645,6 +658,7 @@ fn open_archive(path: &std::path::Path) -> Result<std::mem::ManuallyDrop<Arc<Arc
 
 #[derive(Args)]
 struct TaxaArgs {
+    /// The archive (.gcz)
     archive: PathBuf,
     /// Rank prefix: d, p, c, o, f, g or s
     #[arg(short, long, default_value = "s", value_parser = parse_rank)]
@@ -653,6 +667,7 @@ struct TaxaArgs {
 
 #[derive(Args)]
 struct StatsArgs {
+    /// The archive (.gcz)
     archive: PathBuf,
     /// Print the pack table instead: id, genomes, FASTA bytes, archive bytes, reference pack
     #[arg(long)]
@@ -661,11 +676,13 @@ struct StatsArgs {
 
 #[derive(Args)]
 struct InfoArgs {
+    /// The archive (.gcz)
     archive: PathBuf,
 }
 
 #[derive(Args)]
 struct VerifyArgs {
+    /// The archive (.gcz)
     archive: PathBuf,
     /// Only check the checksums of the packs and the catalogue: reads the whole archive but
     /// decodes nothing, so it finds damaged bytes, not a genome that decodes wrongly
@@ -775,6 +792,30 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
+/// Log how many of the accessions of `--order` or `--representatives` (`file`, read into
+/// `listed`) are genomes to be stored. When none is, `build` (`strict`) refuses the file, which
+/// is likely the wrong one; `append` warns, since its new genomes may be few.
+fn report_listed<'a>(genomes: &[gcompress::plan::InputGenome], file: Option<&std::path::Path>, listed: Option<impl Iterator<Item = &'a String>>, strict: bool) -> Result<()> {
+    let (Some(file), Some(listed)) = (file, listed) else { return Ok(()) };
+    let wanted: std::collections::HashSet<&str> = genomes.iter().map(|g| g.accession.as_str()).collect();
+    let (mut n, mut hit) = (0u64, 0u64);
+    for a in listed {
+        n += 1;
+        hit += u64::from(wanted.contains(a.as_str()));
+    }
+    let what = if strict { "in the genome table" } else { "among the new genomes" };
+    if hit == 0 && n > 0 {
+        let msg = format!("none of the {} accessions of {} is {what}", commas(n), file.display());
+        if strict {
+            bail!("{msg}");
+        }
+        warn!("{msg}");
+    } else {
+        info!("{}: {} accessions, {} of them {what} ({} genomes).", file.display(), commas(n), commas(hit), commas(genomes.len() as u64));
+    }
+    Ok(())
+}
+
 fn cmd_build(a: BuildArgs) -> Result<()> {
     if !a.dry_run {
         check_writable_output(&a.output, Some(a.force))?;
@@ -784,14 +825,10 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
     let est: u64 = genomes.iter().map(|g| g.est_bases).sum();
     info!(" - {} genomes, ~{:.2} Gbp", commas(genomes.len() as u64), est as f64 / 1e9);
     let order = a.order.as_ref().map(|p| read_order(p)).transpose()?;
-    if let Some(o) = &order {
-        info!("Read the genome order from file: {} accessions.", commas(o.len() as u64));
-    }
     let representatives: std::collections::HashSet<String> =
         a.representatives.as_ref().map(|p| read_accessions(p)).transpose()?.unwrap_or_default().into_iter().collect();
-    if a.representatives.is_some() {
-        info!("Read the species representatives from file: {} accessions.", commas(representatives.len() as u64));
-    }
+    report_listed(&genomes, a.order.as_deref(), order.as_ref().map(|o| o.keys()), true)?;
+    report_listed(&genomes, a.representatives.as_deref(), Some(representatives.iter()), true)?;
     check_pack_options(a.min_pack_bases, a.max_pack_bases)?;
     let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases, representatives };
     let packs = plan_packs(&genomes, order.as_ref(), &popts);
@@ -2490,7 +2527,12 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     // content it is listed again and not encoded a second time
     let (restore, fresh) = ar.restorable(fresh)?;
     let order = a.order.as_ref().map(|p| read_order(p)).transpose()?;
-    let representatives = a.representatives.as_ref().map(|p| read_accessions(p)).transpose()?.unwrap_or_default().into_iter().collect();
+    let representatives: std::collections::HashSet<String> =
+        a.representatives.as_ref().map(|p| read_accessions(p)).transpose()?.unwrap_or_default().into_iter().collect();
+    if !fresh.is_empty() {
+        report_listed(&fresh, a.order.as_deref(), order.as_ref().map(|o| o.keys()), false)?;
+        report_listed(&fresh, a.representatives.as_deref(), Some(representatives.iter()), false)?;
+    }
     check_pack_options(a.min_pack_bases, a.max_pack_bases)?;
     let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases, representatives };
     let (packs, mut refs) = if a.no_reference || a.anchors > 0 {

@@ -12,8 +12,7 @@
 //! Implementing a virtual table means implementing rusqlite's `unsafe` traits; this module is
 //! the third place in gCompress with `unsafe` (DESIGN §19.8). It holds no unsafe blocks of its
 //! own: the traits are unsafe because SQLite calls them through raw pointers, which rusqlite
-//! manages.
-#![allow(unsafe_code)]
+//! manages. Only the three `unsafe impl`s below are allowed `unsafe`.
 
 use crate::table::{format_date, Cell, GenomeView, ViewColumn};
 use anyhow::{anyhow, bail, Result};
@@ -115,8 +114,10 @@ struct Tab {
 
 // SQLite's part of the struct is raw pointers; the connection that owns them is used on one
 // thread at a time
+#[allow(unsafe_code)]
 unsafe impl Send for Tab {}
 
+#[allow(unsafe_code)]
 unsafe impl VTab for Tab {
     type Aux = Arc<Source>;
     type Cursor<'a> = Cursor;
@@ -196,6 +197,7 @@ impl Cursor {
     }
 }
 
+#[allow(unsafe_code)]
 unsafe impl VTabCursor for Cursor {
     fn filter(&mut self, _idx_num: c_int, _idx_str: Option<&CStr>, _args: &Filters<'_>) -> rusqlite::Result<()> {
         self.pos = 0;
