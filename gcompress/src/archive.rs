@@ -1792,7 +1792,8 @@ pub struct GeneAddOptions {
     /// Where the genes come from, for the catalogue.
     pub source: String,
     /// The profile of the GFF files ([`genes::PROFILE_PRODIGAL`] or
-    /// [`crate::gff::PROFILE_NCBI`]); a set keeps the profile it was created with.
+    /// [`crate::gff::PROFILE_NCBI`] or [`crate::gff::PROFILE_GFF`]); a set keeps the profile it
+    /// was created with.
     pub profile: u8,
 }
 
@@ -1942,11 +1943,13 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
                 let faa = row.faa.as_deref().map(genes::read_text_file).transpose()?;
                 let contigs = genes::contigs_of(data);
                 let input = genes::GeneInput { gff: &gff, fna: fna.as_deref(), faa: faa.as_deref(), table: row.table };
-                if opts.profile == crate::gff::PROFILE_NCBI {
+                if crate::gff::is_generic(opts.profile) {
                     let raw = crate::gff::raw_contigs(data);
-                    let (gg, hash) = crate::gff::parse_ncbi(&input, &raw)?;
+                    let (gg, hash) = crate::gff::parse_gff(&input, &raw, opts.profile)?;
                     let n_genes = gg.n_genes() as u32;
-                    let records = n_genes as u64 * (fna.is_some() as u64 + faa.is_some() as u64);
+                    // the records of the caller's FASTA files (a gene FASTA may hold RNA genes too)
+                    let count = |f: &Option<Vec<u8>>| f.as_deref().map_or(0, |f| f.starts_with(b">") as u64 + memchr::memmem::find_iter(f, b"\n>").count() as u64);
+                    let records = count(&fna) + count(&faa);
                     let fixed = gg.fixed_records();
                     return Ok(CheckedGenes { index: g.index, hash, n_genes, records, fixed, kind: Checked::Gff { genes: gg, names: raw.into_iter().map(|c| c.name).collect() } });
                 }
@@ -1987,7 +1990,7 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
                 f.0 += members.iter().map(|c| c.records).sum::<u64>();
                 f.1 += members.iter().map(|c| c.fixed).sum::<u64>();
             }
-            let blob = if opts.profile == crate::gff::PROFILE_NCBI {
+            let blob = if crate::gff::is_generic(opts.profile) {
                 let mut bgs = Vec::with_capacity(members.len());
                 let mut names = Vec::with_capacity(members.len());
                 for c in &members {

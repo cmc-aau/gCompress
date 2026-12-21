@@ -83,7 +83,8 @@ struct GenesArgs {
 
 #[derive(Subcommand)]
 enum GenesCmd {
-    /// Add genes from GFF files: Prodigal's, or NCBI's with --profile ncbi. Each GFF must have
+    /// Add genes from GFF files: Prodigal's (and Pyrodigal's and Prodigal-gv's), NCBI's with
+    /// --profile ncbi, or any other caller's with --profile gff. Each GFF must have
     /// been called on the genome as stored, and state its translation table (or the genes table
     /// gives it); if any genome's genes do not fit, every genome is still checked and nothing is
     /// written
@@ -104,10 +105,12 @@ struct GenesAddArgs {
     /// Keep Prodigal's scores (decided when the set is created)
     #[arg(long)]
     gene_scores: bool,
-    /// What the GFF files are: prodigal (Prodigal's GFF, with its gene and protein FASTA) or
-    /// ncbi (NCBI's GFF from PGAP, RefSeq or GenBank, with its cds_from_genomic and
-    /// translated_cds FASTA). Decided when the set is created
-    #[arg(long, value_parser = ["prodigal", "ncbi"], default_value = "prodigal")]
+    /// What the GFF files are: prodigal (Prodigal's GFF, with its gene and protein FASTA;
+    /// Pyrodigal's and Prodigal-gv's too), ncbi (NCBI's GFF from PGAP, RefSeq or GenBank, with
+    /// its cds_from_genomic and translated_cds FASTA) or gff (any GFF3, e.g. Bakta, Prokka,
+    /// FragGeneScan, Balrog; the gene and protein FASTA take the form of the caller's files when
+    /// they are given, else of the caller the GFF shows). Decided when the set is created
+    #[arg(long, value_parser = ["prodigal", "ncbi", "gff"], default_value = "prodigal")]
     profile: String,
     /// Replace the genes of genomes that already have genes in the set
     #[arg(long)]
@@ -1372,7 +1375,8 @@ fn add_genes_from(archive: &std::path::Path, set: &str, file: &std::path::Path, 
         match (s.profile, s.scores) {
             (gcompress::genes::PROFILE_PRODIGAL, true) => "Prodigal's GFF, with its scores",
             (gcompress::genes::PROFILE_PRODIGAL, false) => "Prodigal's GFF, without scores",
-            _ => "NCBI's GFF",
+            (gcompress::gff::PROFILE_NCBI, _) => "NCBI's GFF",
+            _ => "GFF",
         },
         scaled(s.blob_bytes, "B"),
         plural(s.blobs as u64, "gene blob", "gene blobs"),
@@ -1873,7 +1877,8 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
             match (s.profile, s.scores) {
                 (gcompress::genes::PROFILE_PRODIGAL, true) => "Prodigal's GFF, with its scores",
                 (gcompress::genes::PROFILE_PRODIGAL, false) => "Prodigal's GFF, without scores",
-                _ => "NCBI's GFF",
+                (gcompress::gff::PROFILE_NCBI, _) => "NCBI's GFF",
+                _ => "GFF",
             },
             s.source
         )?;

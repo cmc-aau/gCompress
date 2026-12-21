@@ -30,9 +30,31 @@ use std::fmt::Write as _;
 use std::io::Read;
 
 pub const BLOB_VERSION: u8 = 2;
+/// Blobs with a FASTA form per genome, the `##FASTA` section and a stored record order.
+pub const BLOB_VERSION_FORMS: u8 = 4;
 /// Profile of a gene set: NCBI's GFF (PGAP, RefSeq and GenBank annotation) and its
 /// `cds_from_genomic` and `translated_cds` FASTA files.
 pub const PROFILE_NCBI: u8 = 2;
+/// Profile of a gene set: any GFF3, with the gene and protein FASTA in the form of the caller
+/// that wrote it (see `FORM_*`).
+pub const PROFILE_GFF: u8 = 3;
+
+/// The generic profiles.
+pub fn is_generic(profile: u8) -> bool {
+    profile == PROFILE_NCBI || profile == PROFILE_GFF
+}
+
+/// FASTA forms. NCBI's `cds_from_genomic` and `translated_cds` files.
+pub const FORM_NCBI: u8 = 0;
+/// `>locus_tag product` (Bakta, Prokka); the gene FASTA also holds the features whose types
+/// [`GffGenome::ffn_types`] lists.
+pub const FORM_LOCUS: u8 = 1;
+/// `>ID` (FragGeneScan).
+pub const FORM_ID: u8 = 2;
+/// Prodigal's headers, `>seqid_n # start # end # strand # attributes`, for callers that write
+/// no FASTA of their own.
+pub const FORM_PRODIGAL: u8 = 3;
+const FORMS: u8 = 4;
 
 /// Marker bytes in attribute values: the line's locus tag; a `locus_tag` that is the previous
 /// one plus one; a `locus_tag` equal to the previous one; the line's `seqid:start..end`;
@@ -73,6 +95,8 @@ const NCBI_WIDTH: u8 = 70;
 pub struct RawContig {
     pub name: Vec<u8>,
     pub seq: Vec<u8>,
+    /// The whole header line, without `>`.
+    pub header: Vec<u8>,
 }
 
 /// The contigs of a FASTA file: letters only, in upper case, IUPAC codes kept.
@@ -82,7 +106,7 @@ pub fn raw_contigs(fasta: &[u8]) -> Vec<RawContig> {
         if let Some(h) = line.strip_prefix(b">") {
             let h = h.strip_suffix(b"\r").unwrap_or(h);
             let end = h.iter().position(|&b| b == b' ' || b == b'\t').unwrap_or(h.len());
-            out.push(RawContig { name: h[..end].to_vec(), seq: Vec::new() });
+            out.push(RawContig { name: h[..end].to_vec(), seq: Vec::new(), header: h.to_vec() });
         } else if let Some(c) = out.last_mut() {
             c.seq.extend(line.iter().filter(|b| b.is_ascii_alphabetic()).map(|b| b.to_ascii_uppercase()));
         }
@@ -173,6 +197,19 @@ pub struct GffGenome {
     pub ends: Vec<u32>,
     /// Header habits of the FASTA files (`STYLE_*` bits), chosen to fit the files given.
     pub style: u8,
+    /// The FASTA form (`FORM_*`).
+    pub form: u8,
+    /// [`FORM_LOCUS`]: the types of features other than CDS in the gene FASTA, comma-separated.
+    pub ffn_types: String,
+    /// Line width of the GFF's `##FASTA` section, which is the genome (0: no section).
+    pub trailer: u8,
+    /// How the `##FASTA` section writes the genome: bit 0, headers are whole header lines, not
+    /// names ([`TRAILER_FULL`]); bit 1, IUPAC codes other than N are written as N
+    /// ([`TRAILER_N`], Prokka).
+    pub trailer_how: u8,
+    /// The order of the gene and protein FASTA records when it is not the rule's: output record
+    /// i is rule record `order[k][i]` (empty: the rule's order).
+    pub order: [Vec<u32>; 2],
 }
 
 /// A pseudo CDS without a protein_id has an empty key in its record ID (GenBank), not its
@@ -183,6 +220,9 @@ pub const STYLE_PARTIAL: u8 = 2;
 /// Records state the CDS's own cross-references as `[db_xref=...]` (NCBI's files).
 pub const STYLE_DB_XREF: u8 = 4;
 const STYLES: u8 = 8;
+/// Column 8 is the reading frame, not the phase, except on a CDS with a `start_range`
+/// (FragGeneScan): the CDS is read from its first base.
+pub const STYLE_FRAME: u8 = 8;
 
 /// Longest stretch scanned for the start codons of a minus-strand gene.
 const MAX_SCAN: usize = 200_000;
@@ -472,8 +512,9 @@ impl CdsRecord {
     }
 }
 
-/// The CDS records of a genome's features, in order of their first line.
-pub fn cds_records(feats: &[&Feature]) -> Vec<CdsRecord> {
+/// The CDS records of a genome's features, in order of their first line. With `frame`, column
+/// 8 is not the phase (see [`STYLE_FRAME`]).
+pub fn cds_records(feats: &[&Feature], frame: bool) -> Vec<CdsRecord> {
     let mut by_id: HashMap<&str, usize> = HashMap::new();
     let mut out: Vec<CdsRecord> = Vec::new();
     for (i, f) in feats.iter().enumerate() {
@@ -504,6 +545,9 @@ pub fn cds_records(feats: &[&Feature]) -> Vec<CdsRecord> {
         r.lo_partial = ps.iter().any(|f| f.attr("start_range").is_some());
         r.hi_partial = ps.iter().any(|f| f.attr("end_range").is_some());
         r.pseudo = ps.iter().any(|f| matches!(f.attr("pseudo"), Some("true" | "True")));
+        if frame && !r.five_partial() {
+            r.phase5 = 0;
+        }
     }
     out
 }
@@ -692,7 +736,7 @@ type Record = (Vec<u8>, Vec<u8>);
 /// The gene and protein records of a genome, by rule.
 fn ncbi_records(g: &GffGenome, contigs: &[RawContig], want_fna: bool, want_faa: bool) -> Result<(Vec<Record>, Vec<Record>)> {
     let feats: Vec<&Feature> = g.features().collect();
-    let recs = ordered_records(&feats, contigs)?;
+    let recs = ordered_records(&feats, contigs, g.style & STYLE_FRAME != 0)?;
     let xrefs = if g.style & STYLE_DB_XREF != 0 { feature_xrefs(&feats) } else { HashMap::new() };
     let (mut fna, mut faa) = (Vec::new(), Vec::new());
     for (k, r) in recs.iter().enumerate() {
@@ -711,10 +755,189 @@ fn ncbi_records(g: &GffGenome, contigs: &[RawContig], want_fna: bool, want_faa: 
     Ok((fna, faa))
 }
 
+/// The protein of a record as Prodigal-family callers write it (Bakta, Prokka, FragGeneScan and
+/// [`FORM_PRODIGAL`]): the first residue is M when the first codon is ATG, GTG or TTG; with
+/// `transl_except` applied; a final stop dropped unless `keep_stop`.
+fn caller_protein(feats: &[&Feature], r: &CdsRecord, bases: &[u8], table: u32, keep_stop: bool) -> Result<Vec<u8>> {
+    let code = genes::genetic_code(table).context("unknown translation table")?;
+    let nt = &bases[(r.phase5 as usize).min(bases.len())..];
+    let mut p: Vec<u8> = nt.as_chunks::<3>().0.iter().map(|&c| amino(code, c)).collect();
+    if nt.len() >= 3 && matches!(&nt[..3], b"ATG" | b"GTG" | b"TTG") {
+        p[0] = b'M';
+    }
+    if let Some(te) = rec_attr(feats, r, "transl_except") {
+        for (lo, hi, aa) in transl_excepts(&te) {
+            if let Some(off) = r.offset_of(lo, hi) {
+                if off >= r.phase5 {
+                    let i = ((off - r.phase5) / 3) as usize;
+                    if i < p.len() {
+                        p[i] = aa_letter(&aa);
+                    }
+                }
+            }
+        }
+    }
+    if !keep_stop && p.last() == Some(&b'*') {
+        p.pop();
+    }
+    Ok(p)
+}
+
+/// A one-part record for a feature that is not a CDS (the gene FASTA of [`FORM_LOCUS`]).
+fn feature_record(i: usize, f: &Feature) -> CdsRecord {
+    CdsRecord { parts: vec![i], contig: f.contig, minus: f.strand == b'-', iv: vec![(f.start, f.end)], phase5: 0, lo_partial: false, hi_partial: false, pseudo: false }
+}
+
+/// The header of a record in a form other than NCBI's. `n` counts the records of its contig.
+fn caller_header(form: u8, feats: &[&Feature], r: &CdsRecord, n: usize, contig: &RawContig) -> String {
+    let a = |k: &str| rec_attr(feats, r, k);
+    match form {
+        FORM_LOCUS => {
+            let key = a("locus_tag").or_else(|| a("ID")).unwrap_or_default();
+            match a("product") {
+                Some(p) => format!("{key} {p}"),
+                None => key,
+            }
+        }
+        FORM_ID => a("ID").unwrap_or_default(),
+        _ => {
+            let lo = r.iv.first().map_or(0, |x| x.0);
+            let hi = r.iv.last().map_or(0, |x| x.1);
+            format!("{}_{n} # {lo} # {hi} # {} # {}", String::from_utf8_lossy(&contig.name), if r.minus { "-1" } else { "1" }, feats[r.parts[0]].attrs_text())
+        }
+    }
+}
+
+/// The gene and protein records of a genome in a form other than NCBI's, in GFF order.
+fn caller_records(g: &GffGenome, contigs: &[RawContig], want_fna: bool, want_faa: bool) -> Result<(Vec<Record>, Vec<Record>)> {
+    let feats: Vec<&Feature> = g.features().collect();
+    let recs = cds_records(&feats, g.style & STYLE_FRAME != 0);
+    let mut first: HashMap<usize, usize> = HashMap::with_capacity(recs.len());
+    for (k, r) in recs.iter().enumerate() {
+        first.insert(r.parts[0], k);
+    }
+    let types: Vec<&str> = if g.form == FORM_LOCUS { g.ffn_types.split(',').filter(|t| !t.is_empty()).collect() } else { Vec::new() };
+    let mut per_contig: HashMap<u32, usize> = HashMap::new();
+    let (mut fna, mut faa) = (Vec::new(), Vec::new());
+    for (i, f) in feats.iter().enumerate() {
+        let (r, cds) = match first.get(&i) {
+            Some(&k) => (std::borrow::Cow::Borrowed(&recs[k]), true),
+            None if f.ftype != "CDS" && types.contains(&f.ftype.as_str()) => (std::borrow::Cow::Owned(feature_record(i, f)), false),
+            None => continue,
+        };
+        let contig = contigs.get(r.contig as usize).context("feature on a contig the genome lacks")?;
+        let n = per_contig.entry(r.contig).or_insert(0);
+        if cds {
+            *n += 1;
+        }
+        let head = caller_header(g.form, &feats, &r, *n, contig).into_bytes();
+        let bases = rec_bases(&r, &contig.seq)?;
+        if want_faa && cds {
+            let table = rec_table(&feats, &r, g.table)?;
+            faa.push((head.clone(), caller_protein(&feats, &r, &bases, table, g.form == FORM_PRODIGAL)?));
+        }
+        if want_fna {
+            fna.push((head, bases[(r.phase5 as usize).min(bases.len())..].to_vec()));
+        }
+    }
+    Ok((fna, faa))
+}
+
+/// The records of a genome by rule, in the stored order.
+fn records(g: &GffGenome, contigs: &[RawContig], want_fna: bool, want_faa: bool) -> Result<(Vec<Record>, Vec<Record>)> {
+    let (mut fna, mut faa) = rule_records(g, contigs, want_fna, want_faa)?;
+    for (k, recs) in [&mut fna, &mut faa].into_iter().enumerate() {
+        let order = &g.order[k];
+        if order.is_empty() || recs.is_empty() {
+            continue;
+        }
+        if order.len() != recs.len() {
+            bail!("corrupt gene blob: the record order does not fit");
+        }
+        let mut taken: Vec<Option<Record>> = std::mem::take(recs).into_iter().map(Some).collect();
+        for &i in order {
+            recs.push(taken.get_mut(i as usize).and_then(Option::take).context("corrupt gene blob: record order")?);
+        }
+    }
+    Ok((fna, faa))
+}
+
+fn rule_records(g: &GffGenome, contigs: &[RawContig], want_fna: bool, want_faa: bool) -> Result<(Vec<Record>, Vec<Record>)> {
+    if g.form == FORM_NCBI {
+        ncbi_records(g, contigs, want_fna, want_faa)
+    } else {
+        caller_records(g, contigs, want_fna, want_faa)
+    }
+}
+
+/// The output position of each record: where `given`'s headers appear in `rule`'s, when they
+/// are the same headers in another order.
+fn find_order(rule: &[Record], given: &[Record]) -> Option<Vec<u32>> {
+    if rule.len() != given.len() || rule.iter().zip(given).all(|(a, b)| a.0 == b.0) {
+        return None;
+    }
+    let mut at: HashMap<&[u8], std::collections::VecDeque<u32>> = HashMap::new();
+    for (i, r) in rule.iter().enumerate() {
+        at.entry(r.0.as_slice()).or_default().push_back(i as u32);
+    }
+    given.iter().map(|g| at.get_mut(g.0.as_slice()).and_then(|q| q.pop_front())).collect()
+}
+
+pub const TRAILER_FULL: u8 = 1;
+pub const TRAILER_N: u8 = 2;
+
+/// The `##FASTA` section: the genome, with headers and letters as `how` says
+/// ([`GffGenome::trailer_how`]) and lines of `width`.
+fn trailer_text(contigs: &[RawContig], width: u8, how: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    for c in contigs {
+        out.push(b'>');
+        out.extend_from_slice(if how & TRAILER_FULL != 0 { &c.header } else { &c.name });
+        out.push(b'\n');
+        for line in c.seq.chunks(width.max(1) as usize) {
+            if how & TRAILER_N != 0 {
+                out.extend(line.iter().map(|&b| if matches!(b, b'A' | b'C' | b'G' | b'T') { b } else { b'N' }));
+            } else {
+                out.extend_from_slice(line);
+            }
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+/// The FASTA form a GFF's caller writes, from its comments and sources, when no FASTA files
+/// are given: the form, the feature types of its gene FASTA, and its line widths.
+fn guess_form(g: &GffGenome) -> (u8, String, [u8; 2]) {
+    let comment = |t: &str| g.lines.iter().any(|l| matches!(l, Line::Other(s) if s.contains(t)));
+    let cds: Vec<&Feature> = g.features().filter(|f| f.ftype == "CDS").collect();
+    let types = |skip: &[&str]| {
+        let mut t: Vec<&str> = Vec::new();
+        for f in g.features() {
+            if f.ftype != "CDS" && !skip.contains(&f.ftype.as_str()) && !t.contains(&f.ftype.as_str()) {
+                t.push(&f.ftype);
+            }
+        }
+        t.join(",")
+    };
+    if comment("#!processor NCBI") || cds.iter().any(|f| f.attr("gbkey").is_some()) {
+        (FORM_NCBI, String::new(), [NCBI_WIDTH; 2])
+    } else if comment("Annotated with Bakta") {
+        (FORM_LOCUS, types(&["region", "crispr-repeat", "crispr-spacer", "gap"]), [0, 0])
+    } else if cds.iter().any(|f| f.source.starts_with("Prodigal:")) && cds.iter().all(|f| f.attr("locus_tag").is_some()) {
+        // Prokka
+        (FORM_LOCUS, types(&["repeat_region", "region", "gap"]), [60, 60])
+    } else if cds.first().is_some_and(|f| f.source == "FGS") {
+        (FORM_ID, String::new(), [0, 0])
+    } else {
+        (FORM_PRODIGAL, String::new(), [70, 60])
+    }
+}
+
 /// The CDS records in NCBI's order: by first line, except that a CDS across the origin of its
 /// contig comes first on that contig.
-fn ordered_records(feats: &[&Feature], contigs: &[RawContig]) -> Result<Vec<CdsRecord>> {
-    let mut recs = cds_records(feats);
+fn ordered_records(feats: &[&Feature], contigs: &[RawContig], frame: bool) -> Result<Vec<CdsRecord>> {
+    let mut recs = cds_records(feats, frame);
     let mut rank: HashMap<u32, usize> = HashMap::new();
     for r in &recs {
         let n = rank.len();
@@ -728,14 +951,6 @@ fn ordered_records(feats: &[&Feature], contigs: &[RawContig]) -> Result<Vec<CdsR
     }
     keyed.sort_by_key(|k| k.0);
     Ok(keyed.into_iter().map(|k| k.1).collect())
-}
-
-/// The headers of a genome's records for each style, for choosing one.
-fn style_headers(g: &GffGenome, contigs: &[RawContig], style: u8) -> Result<Vec<String>> {
-    let feats: Vec<&Feature> = g.features().collect();
-    let recs = ordered_records(&feats, contigs)?;
-    let xrefs = feature_xrefs(&feats);
-    Ok(recs.iter().enumerate().map(|(k, r)| ncbi_header(&feats, r, k + 1, &contigs[r.contig as usize], style, &xrefs)).collect())
 }
 
 fn write_fasta(out: &mut Vec<u8>, recs: &[Record], width: u8) {
@@ -814,7 +1029,7 @@ impl GffGenome {
     /// Genes: the CDS records.
     pub fn n_genes(&self) -> usize {
         let feats: Vec<&Feature> = self.features().collect();
-        cds_records(&feats).len()
+        cds_records(&feats, false).len()
     }
 
     /// The GFF, and the gene and protein FASTA files, of these genes on `contigs`.
@@ -836,8 +1051,12 @@ impl GffGenome {
                 }
             }
         }
+        if want.gff && self.trailer != 0 {
+            f.gff.extend_from_slice(b"##FASTA\n");
+            f.gff.extend_from_slice(&trailer_text(contigs, self.trailer, self.trailer_how));
+        }
         if want.fna || want.faa {
-            let (mut fna, mut faa) = ncbi_records(self, contigs, want.fna, want.faa)?;
+            let (mut fna, mut faa) = records(self, contigs, want.fna, want.faa)?;
             for fix in &self.fixes {
                 let recs = if fix.kind < 2 { &mut fna } else { &mut faa };
                 if recs.is_empty() {
@@ -856,10 +1075,22 @@ impl GffGenome {
 
 /// The input of one genome (see [`genes::GeneInput`]).
 pub fn parse_ncbi(input: &genes::GeneInput, contigs: &[RawContig]) -> Result<(GffGenome, u64)> {
+    parse_gff(input, contigs, PROFILE_NCBI)
+}
+
+/// The input of one genome for a generic profile: with [`PROFILE_NCBI`] the FASTA files are
+/// NCBI's; with [`PROFILE_GFF`] their form is chosen to fit the files given, or else from the
+/// GFF.
+pub fn parse_gff(input: &genes::GeneInput, contigs: &[RawContig], profile: u8) -> Result<(GffGenome, u64)> {
     let text = std::str::from_utf8(input.gff).context("the GFF is not UTF-8 text")?;
     if text.is_empty() {
         bail!("the GFF file is empty");
     }
+    // a ##FASTA section (Bakta, Prokka) must be the genome; it is not stored
+    let (text, trailer) = match text.strip_prefix("##FASTA\n").map(|t| (0, t)).or_else(|| text.find("\n##FASTA\n").map(|i| (i + 1, &text[i + 9..]))) {
+        Some((at, rest)) => (&text[..at], Some(rest)),
+        None => (text, None),
+    };
     if let Some(t) = input.table {
         if genes::genetic_code(t).is_none() {
             bail!("translation table {t} is not one gCompress knows");
@@ -869,7 +1100,22 @@ pub fn parse_ncbi(input: &genes::GeneInput, contigs: &[RawContig]) -> Result<(Gf
     if by_name.len() != contigs.len() {
         bail!("the genome has two sequences with the same name");
     }
-    let mut g = GffGenome { final_newline: text.ends_with('\n'), table: input.table.unwrap_or(0), widths: [NCBI_WIDTH; 2], ..Default::default() };
+    let mut g = GffGenome { final_newline: text.ends_with('\n') || text.is_empty(), table: input.table.unwrap_or(0), widths: [NCBI_WIDTH; 2], ..Default::default() };
+    if let Some(t) = trailer {
+        let lines: Vec<&str> = t.lines().take(2).collect();
+        let width = lines.get(1).map_or(0, |l| l.len());
+        let full = lines.first().is_some_and(|h| h.len() > 1 && contigs.first().is_some_and(|c| h.as_bytes()[1..] != c.name[..]));
+        g.trailer = u8::try_from(width).ok().filter(|&w| w > 0).context("the ##FASTA section has lines longer than 255")?;
+        g.trailer_how = if full { TRAILER_FULL } else { 0 };
+        let as_is = trailer_text(contigs, g.trailer, g.trailer_how);
+        if t.as_bytes() != as_is {
+            // Prokka writes IUPAC codes as N
+            g.trailer_how |= TRAILER_N;
+            if t.as_bytes() != trailer_text(contigs, g.trailer, g.trailer_how) {
+                genes::first_difference("##FASTA section (the genome, as the GFF holds it)", t.as_bytes(), &as_is)?;
+            }
+        }
+    }
     let body = text.strip_suffix('\n').unwrap_or(text);
     for (i, line) in body.split('\n').enumerate() {
         let n = i + 1;
@@ -930,35 +1176,13 @@ pub fn parse_ncbi(input: &genes::GeneInput, contigs: &[RawContig]) -> Result<(Gf
         g.lines.push(Line::Feature(feat));
     }
     // the CDS must fit the genome: same contig for all parts, a known table, a stop codon at
-    // the 3' end unless the gene is partial there or a pseudogene
-    {
-        let feats: Vec<&Feature> = g.features().collect();
-        for r in cds_records(&feats) {
-            let f0 = feats[r.parts[0]];
-            let id = f0.attr("ID").unwrap_or("(no ID)");
-            let what = || format!("CDS {id} at {}..{}", f0.start, f0.end);
-            if r.parts.iter().any(|&i| feats[i].contig != r.contig || (feats[i].strand == b'-') != r.minus) {
-                bail!("{}: its lines are on different sequences or strands", what());
-            }
-            let table = rec_table(&feats, &r, g.table).with_context(what)?;
-            if let (Some(stated), Some(given)) = (rec_attr(&feats, &r, "transl_table"), input.table) {
-                if stated != given.to_string() {
-                    bail!("{}: the GFF states translation table {stated}, the genes table {given}", what());
-                }
-            }
-            let len = contigs[r.contig as usize].seq.len() as u64;
-            let bases = rec_bases(&r, &contigs[r.contig as usize].seq).with_context(what)?;
-            // a CDS whose 3' end is within a codon of its contig's end is cut off there, however
-            // its caller marks it (§5.5)
-            let at_edge = if r.minus { r.iv.first().is_some_and(|&(s, _)| s <= 3) } else { r.iv.last().is_some_and(|&(_, e)| e + 3 > len && e <= len) };
-            if !r.pseudo && !r.three_partial() && !at_edge {
-                let nt = &bases[(r.phase5 as usize).min(bases.len())..];
-                let code = genes::genetic_code(table).context("unknown translation table")?;
-                if nt.len() % 3 != 0 || nt.len() < 3 || amino(code, [nt[nt.len() - 3], nt[nt.len() - 2], nt[nt.len() - 1]]) != b'*' {
-                    bail!("{} ({}): does not end in a stop codon of translation table {table}", what(), if r.minus { '-' } else { '+' });
-                }
-            }
-        }
+    // the 3' end unless the gene is partial there or a pseudogene. A caller that writes its
+    // reading frame in column 8 (FragGeneScan) fails this until column 8 is read as such.
+    let checked = check_cds(&g, input, contigs, false);
+    if checked.is_err() && check_cds(&g, input, contigs, true).is_ok() {
+        g.style |= STYLE_FRAME;
+    } else {
+        checked?;
     }
     // the ends of genes, from the genome where they can be
     g.ptable = match g.table {
@@ -969,30 +1193,62 @@ pub fn parse_ncbi(input: &genes::GeneInput, contigs: &[RawContig]) -> Result<(Gf
     // the stored form must give the GFF back exactly
     let files = g.render(contigs, Want::ALL)?;
     genes::first_difference("GFF", input.gff, &files.gff)?;
-    // the header habits that fit the caller's own FASTA files best
+    // the form and header habits that fit the caller's own FASTA files best
+    let frame = g.style & STYLE_FRAME;
     if let Some(given) = input.fna.or(input.faa) {
         let (recs, _) = read_fasta_records(given)?;
         let prot = input.fna.is_none();
+        let given_heads: std::collections::HashSet<&[u8]> = recs.iter().map(|r| r.0.as_slice()).collect();
+        let mut candidates: Vec<(u8, u8, String)> = (0..STYLES).map(|style| (FORM_NCBI, style, String::new())).collect();
+        if profile == PROFILE_GFF {
+            // the feature types of the gene FASTA: those whose locus tag or ID heads a record
+            let keys: std::collections::HashSet<&[u8]> = recs.iter().map(|r| r.0.split(|&b| b == b' ').next().unwrap_or(&[])).collect();
+            let mut types: Vec<&str> = Vec::new();
+            for f in g.features() {
+                let key = f.attr("locus_tag").or_else(|| f.attr("ID")).map(unescape).unwrap_or_default();
+                if f.ftype != "CDS" && keys.contains(key.as_bytes()) && !types.contains(&f.ftype.as_str()) {
+                    types.push(&f.ftype);
+                }
+            }
+            let types = if prot { String::new() } else { types.join(",") };
+            candidates.extend([(FORM_LOCUS, 0, types), (FORM_ID, 0, String::new()), (FORM_PRODIGAL, 0, String::new())]);
+        }
         let mut best = (usize::MAX, 0);
-        for style in 0..STYLES {
-            let heads = style_headers(&g, contigs, style)?;
-            let misses = heads.iter().zip(&recs).filter(|(h, r)| if prot { h.replacen("_cds_", "_prot_", 1).as_bytes() != r.0 } else { h.as_bytes() != r.0 }).count();
+        for (i, (form, style, types)) in candidates.iter().enumerate() {
+            let trial = GffGenome { form: *form, style: style | frame, ffn_types: types.clone(), ..g.clone() };
+            let (fna, faa) = rule_records(&trial, contigs, !prot, prot)?;
+            let heads = if prot { faa } else { fna };
+            let misses = heads.iter().filter(|h| !given_heads.contains(h.0.as_slice())).count() + recs.len().abs_diff(heads.len());
             if misses < best.0 {
-                best = (misses, style);
+                best = (misses, i);
             }
         }
-        g.style = best.1;
+        let (form, style, types) = candidates.swap_remove(best.1);
+        (g.form, g.style, g.ffn_types) = (form, style | frame, types);
+    } else if profile == PROFILE_GFF {
+        let (form, types, widths) = guess_form(&g);
+        (g.form, g.ffn_types, g.widths) = (form, types, widths);
     }
     // corrections for the caller's own FASTA files
-    let (rule_fna, rule_faa) = ncbi_records(&g, contigs, true, true)?;
+    let (rule_fna, rule_faa) = rule_records(&g, contigs, true, true)?;
     for (k, (given, rule)) in [(input.fna, &rule_fna), (input.faa, &rule_faa)].into_iter().enumerate() {
         let Some(given) = given else { continue };
         let (recs, width) = read_fasta_records(given)?;
         let what = if k == 0 { "gene FASTA" } else { "protein FASTA" };
         if recs.len() != rule.len() {
-            bail!("the {what} has {} records; the GFF has {} CDS", recs.len(), rule.len());
+            bail!("the {what} has {} records; the GFF gives {}", recs.len(), rule.len());
         }
         g.widths[k] = width;
+        // records in another order (FragGeneScan, on several threads)
+        let rule = &match find_order(rule, &recs) {
+            Some(order) => {
+                let mut taken: Vec<Option<&Record>> = rule.iter().map(Some).collect();
+                let permuted: Vec<Record> = order.iter().map(|&i| taken[i as usize].take().cloned().unwrap_or_default()).collect();
+                g.order[k] = order;
+                permuted
+            }
+            None => rule.clone(),
+        };
         for (i, (a, b)) in rule.iter().zip(&recs).enumerate() {
             for (part, (x, y)) in [(&a.0, &b.0), (&a.1, &b.1)].into_iter().enumerate() {
                 if x != y {
@@ -1012,6 +1268,46 @@ pub fn parse_ncbi(input: &genes::GeneInput, contigs: &[RawContig]) -> Result<(Gf
         genes::first_difference("protein FASTA", faa, &files.faa)?;
     }
     Ok((g, files.hash()))
+}
+
+
+/// Check that the CDS fit the genome: one contig and strand per CDS, a known translation table
+/// that the genes table does not contradict, and a stop codon at the 3' end unless the CDS is
+/// partial there or a pseudogene. With `frame`, column 8 is not the phase ([`STYLE_FRAME`]).
+fn check_cds(g: &GffGenome, input: &genes::GeneInput, contigs: &[RawContig], frame: bool) -> Result<()> {
+    let feats: Vec<&Feature> = g.features().collect();
+    for r in cds_records(&feats, frame) {
+        let f0 = feats[r.parts[0]];
+        let id = f0.attr("ID").unwrap_or("(no ID)");
+        let what = || format!("CDS {id} at {}..{}", f0.start, f0.end);
+        if r.parts.iter().any(|&i| feats[i].contig != r.contig || (feats[i].strand == b'-') != r.minus) {
+            bail!("{}: its lines are on different sequences or strands", what());
+        }
+        let table = rec_table(&feats, &r, g.table).with_context(what)?;
+        if let (Some(stated), Some(given)) = (rec_attr(&feats, &r, "transl_table"), input.table) {
+            if stated != given.to_string() {
+                bail!("{}: the GFF states translation table {stated}, the genes table {given}", what());
+            }
+        }
+        let len = contigs[r.contig as usize].seq.len() as u64;
+        let bases = rec_bases(&r, &contigs[r.contig as usize].seq).with_context(what)?;
+        // a CDS whose 3' end is within two codons of its contig's end is cut off there, however
+        // its caller marks it (§5.5): most callers end it at the last whole codon, FragGeneScan
+        // one codon before
+        let at_edge = if r.minus { r.iv.first().is_some_and(|&(s, _)| s <= 6) } else { r.iv.last().is_some_and(|&(_, e)| e + 6 > len && e <= len) };
+        if !r.pseudo && !r.three_partial() && !at_edge {
+            let nt = &bases[(r.phase5 as usize).min(bases.len())..];
+            let code = genes::genetic_code(table).context("unknown translation table")?;
+            if nt.len() % 3 != 0 || nt.len() < 3 || amino(code, [nt[nt.len() - 3], nt[nt.len() - 2], nt[nt.len() - 1]]) != b'*' {
+                let past = r.iv.last().map_or(0, |&(_, e)| e.saturating_sub(len));
+                if (1..3).contains(&past) {
+                    bail!("{} ({}): ends {past} bases past the end of its contig ({len} bases)", what(), if r.minus { '-' } else { '+' });
+                }
+                bail!("{} ({}): does not end in a stop codon of translation table {table}", what(), if r.minus { '-' } else { '+' });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The value as stored: the line's locus tag and coordinates replaced by markers.
@@ -1086,7 +1382,9 @@ pub struct BlobGenome<'a> {
     pub hash: u64,
 }
 
-const FIXED: [&str; 15] = ["head", "other", "kind", "contig", "shape_dict", "shape", "start", "len", "score", "fix_rec", "fix_kind", "fix_pre", "fix_suf", "fix_mid", "end"];
+const FIXED: [&str; 16] = ["head", "other", "kind", "contig", "shape_dict", "shape", "start", "len", "score", "fix_rec", "fix_kind", "fix_pre", "fix_suf", "fix_mid", "end", "order"];
+/// Version 2 blobs have the first 15 columns.
+const FIXED_V2: usize = 15;
 const C_HEAD: usize = 0;
 const C_OTHER: usize = 1;
 const C_KIND: usize = 2;
@@ -1102,6 +1400,7 @@ const C_FIX_PRE: usize = 11;
 const C_FIX_SUF: usize = 12;
 const C_FIX_MID: usize = 13;
 const C_END: usize = 14;
+const C_ORDER: usize = 15;
 /// Attribute value columns are named `v:<key>`.
 const VALUE_PREFIX: &str = "v:";
 
@@ -1120,7 +1419,7 @@ pub fn encode_blob(genomes: &[BlobGenome], names: &[Vec<Vec<u8>>], profile: u8) 
     let (names_out, raws) = build_columns(genomes, names)?;
     let mut w = Writer::new();
     w.fixed(genes::GENE_MAGIC);
-    w.u8(BLOB_VERSION);
+    w.u8(BLOB_VERSION_FORMS);
     w.u8(profile);
     w.uvar(genomes.len() as u64);
     for (bg, n) in genomes.iter().zip(names) {
@@ -1149,7 +1448,7 @@ pub fn check_stored(g: &GffGenome, contigs: &[RawContig]) -> Result<()> {
     let names = vec![contigs.iter().map(|c| c.name.clone()).collect::<Vec<_>>()];
     let (cols, raws) = build_columns(&[BlobGenome { index: 0, genes: g, hash: 0 }], &names)?;
     let entry = Entry { index: 0, contigs: contigs.len() as u32, lines: g.lines.len() as u64, genes: 0, hash: 0 };
-    let back = GffBlob::from_columns(PROFILE_NCBI, vec![entry], &cols, raws).and_then(|b| b.genome(0, contigs)).context("internal error: the stored genes cannot be read back")?;
+    let back = GffBlob::from_columns(PROFILE_NCBI, BLOB_VERSION_FORMS, vec![entry], &cols, raws).and_then(|b| b.genome(0, contigs)).context("internal error: the stored genes cannot be read back")?;
     if back != *g {
         let line = back.lines.iter().zip(&g.lines).position(|(a, b)| a != b).map_or(String::new(), |i| format!(" (line {})", i + 1));
         bail!("internal error: the stored genes do not give the GFF back{line}");
@@ -1181,6 +1480,14 @@ fn build_columns(genomes: &[BlobGenome], names: &[Vec<Vec<u8>>]) -> Result<(Vec<
         head.u8(g.widths[1]);
         head.u8(g.style);
         head.uvar(g.fixes.len() as u64);
+        head.u8(g.form);
+        head.u8(g.trailer);
+        head.u8(g.trailer_how);
+        head.str(&g.ffn_types);
+        for o in &g.order {
+            head.uvar(o.len() as u64);
+            ints[C_ORDER].extend(o.iter().map(|&x| x as u64));
+        }
         let (mut prev_contig, mut prev_start, mut prev_len) = (0i64, 0i64, 0i64);
         let mut prev_locus = String::new();
         if g.ends.len() != g.features().count() {
@@ -1305,12 +1612,16 @@ struct Cursor {
     score: usize,
     fix: usize,
     fix_mid: usize,
+    order: usize,
     vals: Vec<usize>,
 }
 
 /// A decoded gene blob of the generic profile.
 pub struct GffBlob {
     pub profile: u8,
+    version: u8,
+    /// Columns before the value columns.
+    nfixed: usize,
     pub entries: Vec<Entry>,
     raws: Vec<Vec<u8>>,
     ints: Vec<Vec<u64>>,
@@ -1331,11 +1642,16 @@ impl GffBlob {
     /// Parse a blob whose magic and version 2 the caller has checked.
     pub fn parse(bytes: &[u8]) -> Result<GffBlob> {
         let mut r = Reader::new(bytes);
-        if r.fixed(4).ok() != Some(&genes::GENE_MAGIC[..]) || r.u8()? != BLOB_VERSION {
+        if r.fixed(4).ok() != Some(&genes::GENE_MAGIC[..]) {
             bail!("not a gene blob of the generic profile");
         }
+        let version = r.u8()?;
+        if version != BLOB_VERSION && version != BLOB_VERSION_FORMS {
+            bail!("not a gene blob of the generic profile");
+        }
+        let nfixed = if version == BLOB_VERSION { FIXED_V2 } else { FIXED.len() };
         let profile = r.u8()?;
-        if profile != PROFILE_NCBI {
+        if !is_generic(profile) {
             bail!("unknown gene profile {profile}");
         }
         let n = r.count(12)?;
@@ -1344,13 +1660,13 @@ impl GffBlob {
             entries.push(Entry { index: r.u32()?, contigs: r.u32()?, lines: r.uvar()?, genes: r.u32()?, hash: r.u64le()? });
         }
         let n_cols = r.count(3)?;
-        if n_cols < FIXED.len() {
+        if n_cols < nfixed {
             bail!("corrupt gene blob: {n_cols} columns");
         }
         let mut dir = Vec::with_capacity(n_cols);
         for c in 0..n_cols {
             let name = r.str()?;
-            let fits = match FIXED.get(c) {
+            let fits = match FIXED[..nfixed].get(c) {
                 Some(&f) => name == f,
                 None => name.starts_with(VALUE_PREFIX),
             };
@@ -1375,19 +1691,22 @@ impl GffBlob {
             bail!("trailing bytes in gene blob");
         }
         let names: Vec<String> = dir.into_iter().map(|d| d.0).collect();
-        GffBlob::from_columns(profile, entries, &names, raws)
+        GffBlob::from_columns(profile, version, entries, &names, raws)
     }
 
     /// A blob from its directory and decompressed columns.
-    fn from_columns(profile: u8, entries: Vec<Entry>, names: &[String], raws: Vec<Vec<u8>>) -> Result<GffBlob> {
+    fn from_columns(profile: u8, version: u8, entries: Vec<Entry>, names: &[String], raws: Vec<Vec<u8>>) -> Result<GffBlob> {
         let n = entries.len();
+        let nfixed = if version == BLOB_VERSION { FIXED_V2 } else { FIXED.len() };
         let keys: Vec<String> = names.iter().filter_map(|c| c.strip_prefix(VALUE_PREFIX)).map(str::to_string).collect();
-        if names.len() != raws.len() || keys.len() + FIXED.len() != raws.len() {
+        if names.len() != raws.len() || keys.len() + nfixed != raws.len() {
             bail!("corrupt gene blob: columns");
         }
         let mut ints = vec![Vec::new(); FIXED.len()];
-        for c in [C_KIND, C_CONTIG, C_SHAPE, C_START, C_LEN, C_FIX_REC, C_FIX_KIND, C_FIX_PRE, C_FIX_SUF, C_END] {
-            ints[c] = genes::unplanes(&raws[c])?;
+        for c in [C_KIND, C_CONTIG, C_SHAPE, C_START, C_LEN, C_FIX_REC, C_FIX_KIND, C_FIX_PRE, C_FIX_SUF, C_END, C_ORDER] {
+            if c < nfixed {
+                ints[c] = genes::unplanes(&raws[c])?;
+            }
         }
         let key_ids: HashMap<&str, usize> = keys.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
         let mut shapes = Vec::new();
@@ -1416,6 +1735,16 @@ impl GffBlob {
             h.u8()?;
             h.u8()?;
             let n_fix = usize::try_from(h.uvar()?).ok().filter(|&n| n <= ints[C_FIX_REC].len()).context("corrupt gene blob: corrections")?;
+            if version != BLOB_VERSION {
+                h.u8()?;
+                h.u8()?;
+                h.u8()?;
+                h.str()?;
+                for _ in 0..2 {
+                    let k = usize::try_from(h.uvar()?).ok().filter(|&k| k <= ints[C_ORDER].len()).context("corrupt gene blob: record order")?;
+                    cur.order = cur.order.checked_add(k).context("corrupt gene blob: record order")?;
+                }
+            }
             let end = cur.line.checked_add(e.lines as usize).filter(|&x| x <= ints[C_KIND].len()).context("corrupt gene blob: line counts")?;
             for li in cur.line..end {
                 if ints[C_KIND][li] == 1 {
@@ -1423,7 +1752,7 @@ impl GffBlob {
                 } else {
                     let s = *ints[C_SHAPE].get(cur.feat).context("corrupt gene blob: shapes")? as usize;
                     for &k in shape_cols.get(s).context("corrupt gene blob: shape index")? {
-                        next_line(&raws[FIXED.len() + k], &mut cur.vals[k])?;
+                        next_line(&raws[nfixed + k], &mut cur.vals[k])?;
                     }
                     next_line(&raws[C_SCORE], &mut cur.score)?;
                     if *ints[C_END].get(cur.feat).context("corrupt gene blob: ends")? == 0 {
@@ -1443,11 +1772,12 @@ impl GffBlob {
         let ok = cur.line == ints[C_KIND].len()
             && [C_CONTIG, C_SHAPE, C_START, C_END].iter().all(|&c| ints[c].len() == cur.feat)
             && ints[C_LEN].len() == cur.len
-            && [C_FIX_REC, C_FIX_KIND, C_FIX_PRE, C_FIX_SUF].iter().all(|&c| ints[c].len() == cur.fix);
+            && [C_FIX_REC, C_FIX_KIND, C_FIX_PRE, C_FIX_SUF].iter().all(|&c| ints[c].len() == cur.fix)
+            && ints[C_ORDER].len() == cur.order;
         if !ok {
             bail!("corrupt gene blob: column lengths do not match its directory");
         }
-        Ok(GffBlob { profile, entries, raws, ints, shapes, shape_cols, starts })
+        Ok(GffBlob { profile, version, nfixed, entries, raws, ints, shapes, shape_cols, starts })
     }
 
     pub fn slot_of(&self, index: u32) -> Option<usize> {
@@ -1465,13 +1795,31 @@ impl GffBlob {
         let mut g = GffGenome { final_newline: h.u8()? != 0, table: h.u32()?, ptable: h.u32()?, ..Default::default() };
         g.widths = [h.u8()?, h.u8()?];
         g.style = h.u8()?;
-        if g.style >= STYLES {
+        if g.style >= if self.version == BLOB_VERSION { STYLES } else { STYLES * 2 } {
             bail!("corrupt gene blob: style");
         }
         let n_fix = usize::try_from(h.uvar()?).ok().filter(|&n| n <= self.ints[C_FIX_REC].len()).context("corrupt gene blob: corrections")?;
+        if self.version != BLOB_VERSION {
+            g.form = h.u8()?;
+            g.trailer = h.u8()?;
+            g.trailer_how = h.u8()?;
+            if g.trailer_how > (TRAILER_FULL | TRAILER_N) {
+                bail!("corrupt gene blob: FASTA section");
+            }
+            g.ffn_types = h.str()?;
+            if g.form >= FORMS {
+                bail!("corrupt gene blob: FASTA form");
+            }
+            for order in &mut g.order {
+                let n = h.uvar()? as usize;
+                let o = self.ints[C_ORDER].get(c.order..c.order.saturating_add(n)).context("corrupt gene blob: record order")?;
+                *order = o.iter().map(|&x| u32::try_from(x).map_err(|_| anyhow::anyhow!("corrupt gene blob: record order"))).collect::<Result<_>>()?;
+                c.order += n;
+            }
+        }
         let (mut prev_contig, mut prev_start, mut prev_len) = (0i64, 0i64, 0i64);
         let mut prev_locus = String::new();
-        let mut last: Vec<Option<String>> = vec![None; self.raws.len() - FIXED.len()];
+        let mut last: Vec<Option<String>> = vec![None; self.raws.len() - self.nfixed];
         let bad = || anyhow::anyhow!("corrupt gene blob: feature");
         for li in c.line..c.line + e.lines as usize {
             if self.ints[C_KIND][li] == 1 {
@@ -1511,7 +1859,7 @@ impl GffBlob {
             let score = String::from_utf8(next_line(&self.raws[C_SCORE], &mut c.score)?.to_vec())?;
             let mut f = Feature { contig, source: source.clone(), ftype: ftype.clone(), start: start as u64, end: end as u64, score, strand: *strand, phase: *phase, layout: layout.clone(), values: Vec::new() };
             let coords = coords_of(&contigs[contig as usize].name, &f);
-            let raw: Vec<&[u8]> = self.shape_cols[si].iter().map(|&k| next_line(&self.raws[FIXED.len() + k], &mut c.vals[k])).collect::<Result<_>>()?;
+            let raw: Vec<&[u8]> = self.shape_cols[si].iter().map(|&k| next_line(&self.raws[self.nfixed + k], &mut c.vals[k])).collect::<Result<_>>()?;
             // the locus tag first: other values may name it
             let keys: Vec<&str> = layout_keys(layout).collect();
             let li = keys.iter().position(|&k| k == "locus_tag");
@@ -1568,7 +1916,7 @@ mod tests {
     fn contigs() -> Vec<RawContig> {
         //          1        10        20        30        40        50
         let s1 = b"CCATGAAACCCTGAGGGTAAATTTGGGCCCATGTTTCATTTACAYTGGGNNN".to_vec();
-        vec![RawContig { name: b"c1".to_vec(), seq: s1 }, RawContig { name: b"c2".to_vec(), seq: b"ATGAAATAG".to_vec() }]
+        vec![RawContig { name: b"c1".to_vec(), seq: s1, header: b"c1 first".to_vec() }, RawContig { name: b"c2".to_vec(), seq: b"ATGAAATAG".to_vec(), header: b"c2".to_vec() }]
     }
 
     fn gff() -> String {
@@ -1625,7 +1973,7 @@ mod tests {
         assert!(refused(&gff.replace("CDS\t3\t20", "CDS\t3\t23")));
         // but one cut off at its contig's end need not
         assert!(!refused(&gff.replace("CDS\t1\t9", "CDS\t1\t8")));
-        assert!(refused(&gff.replace("CDS\t1\t9", "CDS\t1\t5")));
+        assert!(refused(&gff.replace("CDS\t1\t9", "CDS\t1\t3")));
         // another sequence name, another length
         assert!(refused(&gff.replace("c2\t", "c3\t")));
         assert!(refused(&gff.replace("c1 1 52", "c1 1 53")));
@@ -1666,6 +2014,57 @@ mod tests {
         assert!(fna.contains(">lcl|c1_cds_2 [locus_tag=T_0002] [protein=gone] [pseudo=true] [partial=3'] [location=complement(<29..49)]"), "{fna}");
         let (g2, _) = parse_ncbi(&genes::GeneInput { gff: gff.as_bytes(), fna: Some(&files.fna), faa: Some(&files.faa), table: None }, &c).unwrap();
         assert_eq!((g2.style, g2.fixes.len()), (g.style, 0));
+    }
+
+    /// Other callers' forms: Bakta's `>locus_tag product` with an RNA gene in the gene FASTA and
+    /// the genome in a `##FASTA` section (IUPAC codes as N, as Prokka writes them); a frame in
+    /// column 8 and records in another order (FragGeneScan).
+    #[test]
+    fn caller_forms() {
+        let c = contigs();
+        let gff = [
+            "##gff-version 3",
+            "# Annotated with Bakta",
+            "c1\tPyrodigal\tCDS\t3\t20\t.\t+\t0\tID=B_1;locus_tag=B_1;product=one%2C small",
+            "c1\tInfernal\ttRNA\t29\t49\t.\t-\t.\tID=B_2;locus_tag=B_2;product=tRNA-Gly",
+            "c2\tPyrodigal\tCDS\t1\t9\t.\t+\t0\tID=B_3;locus_tag=B_3",
+            "##FASTA",
+            ">c1",
+            "CCATGAAACCCTGAGGGTAAATTTGGGCCCATGTTTCATTTACANTGGGNNN",
+            ">c2",
+            "ATGAAATAG",
+            "",
+        ]
+        .join("\n");
+        let fna = ">B_1 one, small\nATGAAACCCTGAGGGTAA\n>B_2 tRNA-Gly\nCCCARTGTAAATGAAACATGG\n>B_3\nATGAAATAG\n";
+        let faa = ">B_1 one, small\nMKP*G\n>B_3\nMK\n";
+        let input = genes::GeneInput { gff: gff.as_bytes(), fna: Some(fna.as_bytes()), faa: Some(faa.as_bytes()), table: Some(11) };
+        let (g, hash) = parse_gff(&input, &c, PROFILE_GFF).unwrap();
+        assert_eq!((g.form, g.ffn_types.as_str(), g.trailer, g.trailer_how, g.fixes.len()), (FORM_LOCUS, "tRNA", 52, TRAILER_N, 0));
+        let names = vec![c.iter().map(|x| x.name.clone()).collect::<Vec<_>>()];
+        let blob = encode_blob(&[BlobGenome { index: 0, genes: &g, hash }], &names, PROFILE_GFF).unwrap();
+        let back = GffBlob::parse(&blob).unwrap().genome(0, &c).unwrap();
+        assert_eq!(back, g);
+        let files = back.render(&c, Want::ALL).unwrap();
+        assert_eq!((files.gff.as_slice(), files.fna.as_slice(), files.faa.as_slice()), (gff.as_bytes(), fna.as_bytes(), faa.as_bytes()));
+        // without the FASTA files, the form is guessed from the GFF
+        let (g2, _) = parse_gff(&genes::GeneInput { gff: gff.as_bytes(), table: Some(11), ..Default::default() }, &c, PROFILE_GFF).unwrap();
+        assert_eq!(g2.render(&c, Want::ALL).unwrap().faa, faa.as_bytes());
+        // a genome that is not the GFF's
+        assert!(parse_gff(&genes::GeneInput { gff: gff.replace("TTTACAN", "TTTACAG").as_bytes(), table: Some(11), ..Default::default() }, &c, PROFILE_GFF).is_err());
+
+        // FragGeneScan: column 8 is its frame; FASTA records in another order
+        let gff = "##gff-version 3\nc1\tFGS\tCDS\t3\t20\t.\t+\t2\tID=c1_3_20_+;product=predicted protein\nc2\tFGS\tCDS\t1\t9\t.\t+\t1\tID=c2_1_9_+;product=predicted protein\n";
+        let fna = ">c2_1_9_+\nATGAAATAG\n>c1_3_20_+\nATGAAACCCTGAGGGTAA\n";
+        let faa = ">c2_1_9_+\nMK\n>c1_3_20_+\nMKP*G\n";
+        let input = genes::GeneInput { gff: gff.as_bytes(), fna: Some(fna.as_bytes()), faa: Some(faa.as_bytes()), table: Some(11) };
+        let (g, hash) = parse_gff(&input, &c, PROFILE_GFF).unwrap();
+        assert_eq!((g.form, g.style & STYLE_FRAME, &g.order, g.fixes.len()), (FORM_ID, STYLE_FRAME, &[vec![1, 0], vec![1, 0]], 0));
+        let blob = encode_blob(&[BlobGenome { index: 0, genes: &g, hash }], &names, PROFILE_GFF).unwrap();
+        let files = GffBlob::parse(&blob).unwrap().genome(0, &c).unwrap().render(&c, Want::ALL).unwrap();
+        assert_eq!((files.fna.as_slice(), files.faa.as_slice()), (fna.as_bytes(), faa.as_bytes()));
+        // with the NCBI profile, column 8 is the phase: the CDS no longer end in a stop
+        assert!(parse_gff(&genes::GeneInput { gff: gff.as_bytes(), table: Some(11), ..Default::default() }, &c, PROFILE_NCBI).is_ok_and(|(g, _)| g.style & STYLE_FRAME != 0));
     }
 
     /// A value that repeats the 11th of its line: the reference must not be a newline byte.

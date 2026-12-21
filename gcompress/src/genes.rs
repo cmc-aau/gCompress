@@ -28,6 +28,9 @@ use xxhash_rust::xxh3::Xxh3;
 
 pub const GENE_MAGIC: &[u8; 4] = b"GCZG";
 const GENE_VERSION: u8 = 1;
+/// A Prodigal blob with genomes of Pyrodigal's or Prodigal-gv's variants of the format (bits 1
+/// to 3 of a genome's flags byte).
+const GENE_VERSION_VARIANTS: u8 = 3;
 const FLAG_SCORES: u8 = 1;
 /// zstd level of the columns.
 pub(crate) const COLUMN_LEVEL: i32 = 19;
@@ -184,6 +187,13 @@ pub struct GenomeGenes {
     pub version_line: String,
     /// The `seqhdr` of the Sequence Data lines is the whole header line, not just its name.
     pub full_headers: bool,
+    /// The GFF's gene IDs are `<contig name>_<n>`, not `<seqnum>_<n>` (Pyrodigal); the FASTA
+    /// headers keep `<seqnum>_<n>`.
+    pub id_by_name: bool,
+    /// Each gene states `genetic_code=<its contig's table>` after `rbs_spacer` (Prodigal-gv).
+    pub genetic_code_attr: bool,
+    /// The version line is repeated before each contig's Sequence Data line (Pyrodigal).
+    pub version_per_contig: bool,
     /// Column 2 of the gene lines.
     pub source: String,
     /// The distinct `# Model Data:` lines.
@@ -425,9 +435,18 @@ pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) 
     let mut model_ids: HashMap<&str, u32> = HashMap::new();
     let mut rbs_ids: HashMap<String, u32> = HashMap::new();
     let mut code: &[u8; 64] = CODES[0].1;
+    let mut cur_table = 0u32;
     let mut table_used = false;
+    let mut repeats = 0usize;
     while let Some((i, line)) = lines.next() {
         let n = i + 1;
+        if line == version_line && !seqhdrs.is_empty() {
+            // Pyrodigal: before every contig's Sequence Data line
+            repeats += 1;
+            expected.extend_from_slice(line.as_bytes());
+            expected.push(b'\n');
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("# Sequence Data: ") {
             let c = seqhdrs.len();
             let contig = contigs.get(c).with_context(|| format!("line {n}: the GFF has more sequences than the genome ({})", contigs.len()))?;
@@ -456,6 +475,7 @@ pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) 
                 (None, None) => bail!("line {}: no translation table: the Model Data line states no transl_table and the genes table gives none", n + 1),
             };
             code = genetic_code(table).with_context(|| format!("line {}: translation table {table} is not one gCompress knows", n + 1))?;
+            cur_table = table;
             marks.push(expected.len());
             expected.extend_from_slice(model.as_bytes());
             expected.push(b'\n');
@@ -489,8 +509,22 @@ pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) 
             _ => bail!("line {n}: bad strand {}", f[6]),
         };
         let attrs = f[8].strip_suffix(';').with_context(|| format!("line {n}: the attributes do not end with ';'"))?;
+        let mut pieces: Vec<&str> = attrs.split(';').collect();
+        // Prodigal-gv: genetic_code=<table> after rbs_spacer, on every gene or none
+        let gcode = pieces.get(5).is_some_and(|p| p.starts_with("genetic_code="));
+        if g.genes.is_empty() {
+            g.genetic_code_attr = gcode;
+        } else if gcode != g.genetic_code_attr {
+            bail!("line {n}: genetic_code is stated on some genes and not others");
+        }
+        if gcode {
+            let v = pieces.remove(5);
+            if v != format!("genetic_code={cur_table}") {
+                bail!("line {n}: {v}, but the contig's translation table is {cur_table}");
+            }
+        }
         let mut vals = [""; 13];
-        let mut it = attrs.split(';');
+        let mut it = pieces.into_iter();
         for (k, key) in ATTR_KEYS.iter().enumerate() {
             vals[k] = it.next().and_then(|kv| kv.strip_prefix(key)).and_then(|r| r.strip_prefix('=')).with_context(|| format!("line {n}: expected attribute {key} (Prodigal's attributes, in Prodigal's order)"))?;
         }
@@ -499,8 +533,15 @@ pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) 
         }
         g.contig_genes[c] += 1;
         let k = g.contig_genes[c];
-        if vals[0] != format!("{}_{k}", c + 1) {
-            bail!("line {n}: ID {} is not {}_{k}", vals[0], c + 1);
+        // Prodigal numbers genes by contig number (1_1); Pyrodigal by contig name (contig_1)
+        let by_num = format!("{}_{k}", c + 1);
+        let by_name = format!("{name}_{k}", name = String::from_utf8_lossy(contig.name()));
+        if g.genes.is_empty() {
+            g.id_by_name = vals[0] != by_num && vals[0] == by_name;
+        }
+        let want_id = if g.id_by_name { &by_name } else { &by_num };
+        if vals[0] != *want_id {
+            bail!("line {n}: ID {} is not {want_id}", vals[0]);
         }
         let partial = match vals[1] {
             "00" => 0,
@@ -546,6 +587,9 @@ pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) 
         for (k, key) in ATTR_KEYS[..cut].iter().enumerate() {
             let v = if *key == "gc_cont" { gc.as_str() } else { vals[k] };
             expected.extend_from_slice(format!("{key}={v};").as_bytes());
+            if *key == "rbs_spacer" && g.genetic_code_attr {
+                expected.extend_from_slice(format!("genetic_code={cur_table};").as_bytes());
+            }
         }
         expected.push(b'\n');
         gene_gcs.push(gc);
@@ -557,6 +601,10 @@ pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) 
     if seqhdrs.len() != contigs.len() {
         bail!("the GFF describes {} sequences; the genome has {}", seqhdrs.len(), contigs.len());
     }
+    if repeats != 0 && repeats != contigs.len() - 1 {
+        bail!("the version line is repeated {repeats} times; expected once per contig after the first, or never");
+    }
+    g.version_per_contig = repeats != 0;
     // seqhdr is either every contig's name or every contig's whole header line
     g.full_headers = seqhdrs.iter().zip(contigs).any(|(h, c)| h.as_bytes() != c.name());
     for (i, (h, c)) in seqhdrs.iter().zip(contigs).enumerate() {
@@ -684,6 +732,10 @@ pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> 
     let mut attrs: Vec<u8> = Vec::with_capacity(256);
     for (c, contig) in contigs.iter().enumerate() {
         if want.gff {
+            if c > 0 && g.version_per_contig {
+                f.gff.extend_from_slice(g.version_line.as_bytes());
+                f.gff.push(b'\n');
+            }
             sequence_data_line(&mut f.gff, c, contig, g.full_headers);
             f.gff.extend_from_slice(g.models[g.contig_model[c] as usize].as_bytes());
             f.gff.push(b'\n');
@@ -706,8 +758,13 @@ pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> 
                 LEFT => "10",
                 _ => "11",
             };
+            // the attributes after ID
             attrs.clear();
-            let _ = write!(attrs, "ID={}_{k};partial={partial};start_type={};rbs_motif={motif};rbs_spacer={spacer};gc_cont={}", c + 1, start_type_str(&st), gene_gc(&contig.seq, gene.start, gene.end));
+            let _ = write!(attrs, ";partial={partial};start_type={};rbs_motif={motif};rbs_spacer={spacer}", start_type_str(&st));
+            if g.genetic_code_attr {
+                let _ = write!(attrs, ";genetic_code={}", tables[c]);
+            }
+            let _ = write!(attrs, ";gc_cont={}", gene_gc(&contig.seq, gene.start, gene.end));
             let strand = if gene.minus { '-' } else { '+' };
             if want.gff {
                 f.gff.extend_from_slice(name);
@@ -716,7 +773,13 @@ pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> 
                     Some(sc) => push_fixed(&mut f.gff, sc.col6, sc.negzero & NEGZERO_COL6 != 0, 1),
                     None => f.gff.push(b'.'),
                 }
-                let _ = write!(f.gff, "\t{strand}\t0\t");
+                let _ = write!(f.gff, "\t{strand}\t0\tID=");
+                if g.id_by_name {
+                    f.gff.extend_from_slice(name);
+                    let _ = write!(f.gff, "_{k}");
+                } else {
+                    let _ = write!(f.gff, "{}_{k}", c + 1);
+                }
                 f.gff.extend_from_slice(&attrs);
                 if let Some(sc) = sc {
                     for k in 0..N_SCORES {
@@ -732,7 +795,7 @@ pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> 
             let mut head = Vec::with_capacity(name.len() + attrs.len() + 48);
             head.push(b'>');
             head.extend_from_slice(name);
-            let _ = write!(head, "_{k} # {} # {} # {} # ", gene.start, gene.end, if gene.minus { "-1" } else { "1" });
+            let _ = write!(head, "_{k} # {} # {} # {} # ID={}_{k}", gene.start, gene.end, if gene.minus { "-1" } else { "1" }, c + 1);
             head.extend_from_slice(&attrs);
             head.push(b'\n');
             if want.fna {
@@ -873,7 +936,7 @@ pub fn encode_blob(genomes: &[BlobGenome], scores: bool) -> Result<Vec<u8>> {
             text.str(m);
         }
         text.uvar(g.table as u64);
-        text.u8(g.full_headers as u8);
+        text.u8(g.full_headers as u8 | (g.id_by_name as u8) << 1 | (g.genetic_code_attr as u8) << 2 | (g.version_per_contig as u8) << 3);
         let rbs: Vec<u64> = g
             .rbs
             .iter()
@@ -937,7 +1000,8 @@ pub fn encode_blob(genomes: &[BlobGenome], scores: bool) -> Result<Vec<u8>> {
         .collect();
     let mut w = Writer::new();
     w.fixed(GENE_MAGIC);
-    w.u8(GENE_VERSION);
+    // version 3 only when a genome needs it, so that older builds still read the rest
+    w.u8(if genomes.iter().any(|bg| bg.genes.id_by_name || bg.genes.genetic_code_attr || bg.genes.version_per_contig) { GENE_VERSION_VARIANTS } else { GENE_VERSION });
     w.u8(if scores { FLAG_SCORES } else { 0 });
     w.uvar(genomes.len() as u64);
     for bg in genomes {
@@ -987,6 +1051,9 @@ struct GenomeHead {
     models: Vec<String>,
     table: u32,
     full_headers: bool,
+    id_by_name: bool,
+    genetic_code_attr: bool,
+    version_per_contig: bool,
 }
 
 /// A decoded gene blob.
@@ -1007,7 +1074,7 @@ impl Blob {
             bail!("not a gene blob");
         }
         let v = r.u8()?;
-        if v != GENE_VERSION {
+        if v != GENE_VERSION && v != GENE_VERSION_VARIANTS {
             bail!("unsupported gene blob version {v}");
         }
         let scores = r.u8()? & FLAG_SCORES != 0;
@@ -1051,7 +1118,12 @@ impl Blob {
             let source = t.str()?;
             let nm = t.count(1)?;
             let models = (0..nm).map(|_| t.str()).collect::<Result<_>>()?;
-            heads.push(GenomeHead { version_line, source, models, table: t.u32()?, full_headers: t.u8()? != 0 });
+            let table = t.u32()?;
+            let flags = t.u8()?;
+            if flags > if v == GENE_VERSION { 1 } else { 15 } {
+                bail!("corrupt gene blob: genome flags");
+            }
+            heads.push(GenomeHead { version_line, source, models, table, full_headers: flags & 1 != 0, id_by_name: flags & 2 != 0, genetic_code_attr: flags & 4 != 0, version_per_contig: flags & 8 != 0 });
         }
         let mut d = Reader::new(&raws[C_RBS_DICT]);
         let mut rbs = Vec::new();
@@ -1102,6 +1174,9 @@ impl Blob {
         let mut g = GenomeGenes {
             version_line: h.version_line.clone(),
             full_headers: h.full_headers,
+            id_by_name: h.id_by_name,
+            genetic_code_attr: h.genetic_code_attr,
+            version_per_contig: h.version_per_contig,
             source: h.source.clone(),
             models: h.models.clone(),
             contig_model: c[C_CONTIG_MODEL][ci..ci + nc].iter().map(|&m| m as u32).collect(),
@@ -1170,6 +1245,7 @@ pub fn profile_name(profile: u8) -> &'static str {
     match profile {
         PROFILE_PRODIGAL => "prodigal",
         crate::gff::PROFILE_NCBI => "ncbi",
+        crate::gff::PROFILE_GFF => "gff",
         _ => "unknown",
     }
 }
@@ -1179,15 +1255,17 @@ pub fn profile_by_name(name: &str) -> Result<u8> {
     match name {
         "prodigal" => Ok(PROFILE_PRODIGAL),
         "ncbi" => Ok(crate::gff::PROFILE_NCBI),
-        _ => bail!("unknown gene profile {name:?}: use prodigal or ncbi"),
+        "gff" => Ok(crate::gff::PROFILE_GFF),
+        _ => bail!("unknown gene profile {name:?}: use prodigal, ncbi or gff"),
     }
 }
 
 /// The ends of the three file names of a genome's genes in a profile: GTDB's names for
-/// Prodigal's files, NCBI's for NCBI's.
+/// Prodigal's files, NCBI's for NCBI's, and `.gff`, `.ffn` and `.faa` for other callers'.
 pub fn file_suffixes(profile: u8) -> [&'static str; 3] {
     match profile {
         crate::gff::PROFILE_NCBI => ["_genomic.gff", "_cds_from_genomic.fna", "_translated_cds.faa"],
+        crate::gff::PROFILE_GFF => [".gff", ".ffn", ".faa"],
         _ => ["_protein.gff", "_protein.fna", "_protein.faa"],
     }
 }
@@ -1201,8 +1279,8 @@ pub enum AnyBlob {
 impl AnyBlob {
     pub fn parse(bytes: &[u8]) -> Result<AnyBlob> {
         match bytes.get(4) {
-            Some(&GENE_VERSION) => Ok(AnyBlob::Prodigal(Blob::parse(bytes)?)),
-            Some(&crate::gff::BLOB_VERSION) => Ok(AnyBlob::Gff(crate::gff::GffBlob::parse(bytes)?)),
+            Some(&GENE_VERSION | &GENE_VERSION_VARIANTS) => Ok(AnyBlob::Prodigal(Blob::parse(bytes)?)),
+            Some(&crate::gff::BLOB_VERSION | &crate::gff::BLOB_VERSION_FORMS) => Ok(AnyBlob::Gff(crate::gff::GffBlob::parse(bytes)?)),
             Some(v) if bytes.starts_with(GENE_MAGIC) => bail!("unsupported gene blob version {v}"),
             _ => bail!("not a gene blob"),
         }
@@ -1344,7 +1422,7 @@ pub fn read_sets(r: &mut Reader, n: u64) -> Result<Vec<GeneSet>> {
     for _ in 0..n {
         let mut s = GeneSet { name: r.str()?, profile: r.u8()?, scores: r.u8()? != 0, source: r.str()?, added: r.str()?, blobs: Vec::new() };
         check_set_name(&s.name)?;
-        if s.profile != PROFILE_PRODIGAL && s.profile != crate::gff::PROFILE_NCBI {
+        if s.profile != PROFILE_PRODIGAL && !crate::gff::is_generic(s.profile) {
             bail!("gene set {}: unknown profile {}", s.name, s.profile);
         }
         let nb = r.count(13)?;
@@ -1523,6 +1601,26 @@ mod tests {
         // a gene moved by one base no longer fits
         let moved = gff.replace("\t17\t34\t", "\t18\t35\t");
         assert!(parse_prodigal(&GeneInput { gff: moved.as_bytes(), ..Default::default() }, &contigs, false).is_err());
+
+        // Pyrodigal: IDs from contig names, the version line before every contig; Prodigal-gv:
+        // a genetic_code attribute equal to the contig's table
+        let pyrodigal = gff.replace("ID=1_", "ID=c1_").replace("ID=2_", "ID=c2_").replace("\n# Sequence Data: seqnum=2", "\n##gff-version  3\n# Sequence Data: seqnum=2");
+        let gv = gff.replace("rbs_spacer=None;", "rbs_spacer=None;genetic_code=11;");
+        for (text, flags) in [(&pyrodigal, (true, false, true)), (&gv, (false, true, false))] {
+            let (g, hash) = parse_prodigal(&GeneInput { gff: text.as_bytes(), ..Default::default() }, &contigs, true).unwrap();
+            assert_eq!((g.id_by_name, g.genetic_code_attr, g.version_per_contig), flags);
+            let blob = encode_blob(&[BlobGenome::new(7, &g, hash, &contigs).unwrap()], true).unwrap();
+            assert_eq!(blob[4], GENE_VERSION_VARIANTS);
+            let back = Blob::parse(&blob).unwrap().genome(0, &contigs).unwrap();
+            let files = render(&back, &contigs, Want::ALL).unwrap();
+            assert_eq!(String::from_utf8(files.gff).unwrap(), *text);
+            // FASTA headers keep Prodigal's IDs
+            assert!(files.faa.starts_with(b">c1_1 # 1 # 15 # 1 # ID=1_1;"));
+        }
+        // a genetic code that is not the contig's table, or on some genes only
+        for bad in [gv.replace("genetic_code=11;", "genetic_code=4;"), gv.replacen("genetic_code=11;", "", 1)] {
+            assert!(parse_prodigal(&GeneInput { gff: bad.as_bytes(), ..Default::default() }, &contigs, true).is_err());
+        }
         // no translation table
         let none = gff.replace(";transl_table=11", "");
         let e = parse_prodigal(&GeneInput { gff: none.as_bytes(), ..Default::default() }, &contigs, false).unwrap_err();

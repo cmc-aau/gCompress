@@ -1,7 +1,8 @@
-# Genes stored as coordinates (design 2026-12-20, revised and built 2026-12-21; §5.5 revised from eleven callers and built for NCBI and PGAP 2026-12-21)
+# Genes stored as coordinates (design 2026-12-20, revised and built 2026-12-21; §5.5 revised from eleven callers and built for NCBI and PGAP 2026-12-21, and for every caller 2026-12-22)
 
 The Prodigal profile is built (step 1 of §8); §11 has what was measured. The generic profile (§5.5) is built for
-NCBI's and PGAP's files (step 2); §12 has what was measured. This document describes how gCompress can keep the gene calls of a genome (a GFF file) in an
+NCBI's and PGAP's files (step 2); §12 has what was measured. It was extended to every other caller on 2026-12-22,
+and the Prodigal profile to Pyrodigal and Prodigal-gv; §13 has what was measured. This document describes how gCompress can keep the gene calls of a genome (a GFF file) in an
 archive without keeping the genes themselves, and give back the GFF file, the gene sequences and the protein
 sequences on request. The numbers come from a prototype run on 2,300 random GTDB R232 genomes (§9). §10 lists the
 decisions taken on 2026-12-21.
@@ -29,6 +30,10 @@ decisions taken on 2026-12-21.
   FASTA files are rebuilt from it byte for byte: every record of 15 PGAP runs and of NCBI's own files for the same 15
   assemblies. That costs 13.8 bytes per gene for PGAP and 26.0 for NCBI's RefSeq files, against 33 and 44 for the
   GFF alone under `xz -9e`, and about 640 for the three files gzipped.
+- Every other caller's files are kept (§13). Pyrodigal's and Prodigal-gv's go in the Prodigal profile at 1.93 bytes
+  per gene. Bakta's, Prokka's, FragGeneScan's, Balrog's and the converted Glimmer3, MetaGeneAnnotator and
+  GeneMarkS-2 files go in `--profile gff`, at 1.9–14 bytes per gene. The GFF comes back exactly, and the gene and
+  protein FASTA come back in the caller's own form, byte for byte where the caller wrote them.
 
 ## 1. What is wanted
 
@@ -246,9 +251,10 @@ gCompress must handle.
 | Caller | Profile |
 |---|---|
 | Prodigal | Prodigal |
-| Pyrodigal | Prodigal, with two variants: the source (`pyrodigal_v3.7.1`), and a CDS `ID` of `<contig name>_<n>` where Prodigal writes `<seqnum>_<n>`. Its FASTA headers keep `ID=<seqnum>_<n>`. `seqhdr` holds the first word, already one of §3's two choices. |
-| Prodigal-gv | Prodigal, with a `genetic_code` attribute on each CDS |
-| NCBI and PGAP, Bakta, Prokka, Balrog, FragGeneScan | generic |
+| Pyrodigal | Prodigal, with two variants: a CDS `ID` of `<contig name>_<n>` where Prodigal writes `<seqnum>_<n>` (its FASTA headers keep `ID=<seqnum>_<n>`), and `##gff-version  3` repeated before each contig. `seqhdr` holds the first word, already one of §3's two choices. The source (`pyrodigal.v3.7.1`) is kept as text. |
+| Prodigal-gv | Prodigal, with a `genetic_code` attribute on each CDS, which must equal its contig's `transl_table` |
+| NCBI and PGAP | generic, `--profile ncbi` |
+| Bakta, Prokka, Balrog, FragGeneScan | generic, `--profile gff` |
 | Glimmer3, MetaGeneAnnotator, GeneMarkS-2 as PGAP runs it | none: they write no GFF (`.predict`, tab text, LST) |
 
 gCompress reads GFF3 only. The three formats without GFF are converted first. `bench/genecallers` has a converter
@@ -296,16 +302,17 @@ rRNA, ncRNA, CRISPR arrays, repeats, regions, oriC and gaps (PGAP, Bakta, Prokka
   - gCompress therefore derives the flag: a CDS that reaches a contig end with no start codon (or no stop codon)
     at that end is partial, whatever the attributes say. The attributes still come back as written.
 - **Column 8 is not always the phase.** FragGeneScan writes its reading frame there: all 48,572 of its CDS are
-  whole codons, yet 0, 1 and 2 each fill a third. So column 8 is used as the phase only for a CDS that is partial
-  at its 5' end. A complete CDS is read from its start codon, and the later lines of a joined gene continue the
-  earlier ones. In NCBI's and PGAP's files a non-zero phase appears only on a CDS partial at its 5' end, on a later
-  line of a joined gene, or on a pseudo CDS, so this rule loses nothing there.
+  whole codons, yet 0, 1 and 2 each fill a third. As built, column 8 is read as the phase first. If the genome's
+  CDS then fail the stop-codon check, and pass it with column 8 used only for a CDS partial at its 5' end, the
+  genome is marked as writing a frame there (one bit). In NCBI's and PGAP's files a non-zero phase appears only on
+  a CDS partial at its 5' end, on a later line of a joined gene, or on a pseudo CDS.
 - **A CDS can cross the origin.** NCBI writes an end beyond the contig's length on a circular replicon (3 CDS
   here); the gene is the contig's tail followed by its head. Glimmer writes start > stop, which its converter
   turns into the same form.
 - **`##FASTA` trailers** (Bakta, Prokka) hold the genome itself. gCompress does not store the trailer. It checks it
   base for base against the archived genome, a stronger same-FASTA check than coordinates allow. It stores the
-  line width and writes the trailer back from the genome.
+  line width, whether headers are names or whole lines, and whether IUPAC codes other than N are written as N
+  (Prokka does this), and writes the trailer back from the genome.
 
 **Gene and protein FASTA.** PGAP, Bakta, Prokka and FragGeneScan write their own, and their headers can be rebuilt
 from the GFF:
@@ -354,8 +361,7 @@ the files it rebuilds and refuses the genome on any difference.
 
 The CDS's `transl_table` gives its table, or else the genes table. A CDS with neither is refused.
 
-Built for NCBI's and PGAP's files on 2026-12-21: §12 has how, and what was measured. Other callers' GFF files
-are stored by the same code, but their FASTA headers are not built yet.
+Built for NCBI's and PGAP's files on 2026-12-21 (§12), and for every other caller on 2026-12-22 (§13).
 
 ## 6. Commands
 
@@ -631,8 +637,8 @@ middle bytes). None were needed on these 30 sets of files.
 - a CDS whose lines lie on different contigs or strands;
 - a CDS without a translation table, or with one the genes table contradicts;
 - a CDS that does not end in a stop codon of its table, unless it is a pseudo CDS, partial at its 3' end
-  (`end_range`, or a 3' end within a codon of the contig's end), or not the last part of its gene;
-- a `##FASTA` section, not supported yet;
+  (`end_range`, or a 3' end within two codons of the contig's end, §13), or not the last part of its gene;
+- a `##FASTA` section that is not the genome (supported since §13);
 - gene or protein FASTA files with another number of records than the GFF has CDS.
 
 **Measured** on the 15 genomes of `bench/genecallers`:
@@ -659,4 +665,59 @@ middle bytes). None were needed on these 30 sets of files.
 | Bakta, Prokka | refused: `##FASTA` section |
 
 Their FASTA files would come back in NCBI's form, not the caller's; the header templates of §5.5 are not built.
-The Prodigal profile stays the one for Prodigal's own files: it keeps them in 1.57 bytes per gene.
+The Prodigal profile stays the one for Prodigal's own files: it keeps them in 1.57 bytes per gene. §13 replaces
+this table.
+
+## 13. Every caller (2026-12-22)
+
+**Pyrodigal and Prodigal-gv** go in the Prodigal profile, with the variants of §5.5 as per-genome flags. A gene blob
+that has a genome using one is version 3, which older builds refuse; blobs without them stay version 1, so R232's
+are unchanged. Neither caller states a table that the genes table must supply: Prodigal-gv's per-contig
+`transl_table` and `genetic_code` are both checked.
+
+**`--profile gff`** (gene blob version 4, profile 3) keeps any other caller's files. The GFF is stored as in §12, and
+the gene and protein FASTA are rebuilt in one of four forms, one byte per genome:
+
+| Form | Header | Gene FASTA holds | Protein | Line width |
+|---|---|---|---|---|
+| NCBI | §12 | CDS | §12 | 70 |
+| locus (Bakta, Prokka) | `>locus_tag product`, or `ID` where there is no locus tag; product percent-decoded | CDS and the feature types the caller's file holds (tRNA, rRNA, ncRNA, …), in GFF order | first residue M when its codon is ATG, GTG or TTG; `transl_except` applied; final stop dropped | stored per genome |
+| ID (FragGeneScan) | `>ID` | CDS | as locus | stored |
+| Prodigal-style (callers with no FASTA) | `>{seqid}_{n} # start # end # strand # attributes` | CDS | as locus, final stop kept | 70 and 60 |
+
+- With the caller's FASTA files, gCompress tries every form and keeps the one whose headers miss the fewest records;
+  the feature types of the locus form are read from the given gene FASTA. Without them, the form is guessed from
+  the GFF: Bakta's `# Annotated with Bakta` comment, Prokka's `Prodigal:` source on every CDS with a locus tag,
+  FragGeneScan's `FGS` source, else Prodigal-style.
+- Records in another order than the rule's (FragGeneScan writes them across contigs out of order) store the order
+  as a permutation, one column for the whole blob.
+- Records that still differ store a correction, as in §12.
+- A 3' end within two codons of the contig's end counts as cut off: FragGeneScan ends such a gene one codon short.
+  A gene that runs 1 or 2 bases past its contig is refused with that reason.
+
+**Measured** on the 15 genomes of `bench/genecallers`, each caller's files with its FASTA files given where it
+writes them, the table given where the GFF states none:
+
+| Caller | Genomes stored | Genes | Bytes per gene | GFF alone, xz -9e | Corrections |
+|---|---|---|---|---|---|
+| Pyrodigal (Prodigal profile) | 15 | 44,317 | **1.93** (7.20 with scores) | | |
+| Prodigal-gv (Prodigal profile) | 15 | 44,325 | **1.93** (7.58 with scores) | | |
+| Bakta | 15 | 44,211 | **9.99** | 19.7 | 1 of 88,422 records |
+| Prokka | 15 | 44,181 | **9.25** | 16.2 | 7 of 88,362 |
+| FragGeneScan | 11 (table 11 only) | 42,561 | **7.10** | 8.3 | 3 of 85,122 |
+| Balrog | 14 | 42,684 | **1.87** | 4.4 | |
+| Glimmer3 (converted) | 15 | 47,316 | **5.26** | 9.5 | |
+| MetaGeneAnnotator (converted) | 11 (table 11 only) | 40,856 | **14.16** | 19.6 | |
+| GeneMarkS-2 (converted) | 15 | 44,108 | **5.08** | 10.7 | |
+| PGAP (`--profile ncbi`) | 15 | 44,227 | 13.81 | 33.2 | 0 |
+| NCBI (`--profile ncbi`) | 15 | 43,897 | 26.07 | 43.6 | 0 |
+
+- `extract --files gff,genes,proteins --verify` gave back every file given, byte for byte: GFF (with its `##FASTA`
+  section), gene and protein FASTA. `verify` passed on every archive.
+- Bakta's and Prokka's GFF sizes leave out the genome in their `##FASTA` section, which gCompress does not store.
+- Without the caller's FASTA files, the guessed form gave back 29 of Bakta's 30 FASTA files, 27 of Prokka's 30 and
+  15 of FragGeneScan's 22: what differs is the records the corrections and the stored order fix.
+- Refused, as they should be: FragGeneScan and MetaGeneAnnotator in the 4 table-4 and table-25 genomes (their genes
+  end at UGA, which is not a stop there), and Balrog in one genome, whose gene ends 2 bases past its contig.
+- Blobs written by the previous build (version 2, `--profile ncbi`) read and verify unchanged; that build refuses
+  the new profile ("unknown profile 3").
