@@ -1,0 +1,53 @@
+E3: seed index every 4th position instead of every 8th, with E1 and E2 in (main 08a199b).
+s8 = step 8 (default at 08a199b); s4 = step 4; s4x = step 4 with the index sized to its entries (E11), not a power of two.
+Shared host, AMD EPYC 7402, 96 threads, load 13-30. Builds: -t 16 --max-memory 0, variants alternated, two rounds.
+sparse = 738 genomes of R232 pooled packs 1328-1339 (--order sparse.acc); campy = Campylobacterales, 14,392 genomes (campylo_all.tsv, campylo_order_tree.txt).
+
+== Builds: round, set, variant, archive bytes, wall s, user s, max RSS kB
+1	sparse	s8	305488999	27.87	279.84	6769576
+1	sparse	s4	303717388	41.32	349.28	9950880
+1	sparse	s4x	303684283	37.68	348.13	8350124
+1	campy	s8	725628939	127.85	986.03	27907812
+1	campy	s4	719178205	120.21	1313.16	41598700
+1	campy	s4x	719140101	107.60	1274.35	37364508
+2	sparse	s8	305488999	26.22	270.88	6759024
+2	sparse	s4	303717388	38.06	333.47	9938668
+2	sparse	s4x	303684283	31.75	324.36	8451224
+2	campy	s8	725628935	77.85	958.34	24229292
+2	campy	s4	719178210	119.02	1239.52	37804112
+2	campy	s4x	719140101	100.99	1207.96	37056600
+
+== Verify with the s8 binary
+verify sparse s8 OK
+verify sparse s4 OK
+verify sparse s4x OK
+verify campy s8 OK
+verify campy s4 OK
+verify campy s4x OK
+
+== Decode (extract --all --null -t 16, s8 binary): set, variant, wall s, user s, max RSS kB
+sparse	s8	2.62	25.35	2347008
+sparse	s4	2.64	25.71	2326748
+sparse	s4x	2.67	25.61	2307992
+campy	s8	7.34	83.19	7693248
+campy	s4	6.74	83.78	8061728
+campy	s4x	7.75	82.83	6270068
+
+== Size change by pack kind (stats --packs; a species pack holds one species)
+campy species packs=18 s8=158306491 s4=-3.02% s4x=-2.97%
+campy pooled  packs=49 s8=566936717 s4=-0.29% s4x=-0.31%
+sparse pooled packs=12 s8=305460385 s4=-0.58% s4x=-0.59%
+
+== One pack encoded alone (codec-bench, one process, run beside the builds above): list, variant, wall s, user s, max RSS kB, output
+p0.files	s8	37.85	36.40	1030460	55 files, 204156978 residues, 1575103 header bytes, read in 1.2 s codec=gseq bytes=27619712 hdr_bytes=73083 bpb=1.0823 enc_s=31.14 (6.6 MB/s) dec_s=2.35 (86.9 MB/s) per_genome_KB=502.2 
+p0.files	s4	39.88	40.02	1413804	55 files, 204156978 residues, 1575103 header bytes, read in 1.1 s codec=gseq bytes=27473168 hdr_bytes=73083 bpb=1.0766 enc_s=33.14 (6.2 MB/s) dec_s=2.36 (86.3 MB/s) per_genome_KB=499.5 
+p0.files	s4x	39.25	39.39	1198244	55 files, 204156978 residues, 1575103 header bytes, read in 1.1 s codec=gseq bytes=27475261 hdr_bytes=73083 bpb=1.0766 enc_s=32.40 (6.3 MB/s) dec_s=2.37 (86.1 MB/s) per_genome_KB=499.6 
+cj400.files	s8	15.11	13.89	2942768	400 files, 679241072 residues, 2181268 header bytes, read in 1.9 s codec=gseq bytes=4557127 hdr_bytes=120858 bpb=0.0537 enc_s=10.12 (67.1 MB/s) dec_s=0.96 (709.0 MB/s) per_genome_KB=11.4 
+cj400.files	s4	18.79	17.48	4032620	400 files, 679241072 residues, 2181268 header bytes, read in 1.8 s codec=gseq bytes=4362103 hdr_bytes=120858 bpb=0.0514 enc_s=13.93 (48.8 MB/s) dec_s=1.10 (620.2 MB/s) per_genome_KB=10.9 
+cj400.files	s4x	18.82	18.07	3361524	400 files, 679241072 residues, 2181268 header bytes, read in 1.9 s codec=gseq bytes=4376298 hdr_bytes=120858 bpb=0.0515 enc_s=14.68 (46.3 MB/s) dec_s=0.84 (808.3 MB/s) per_genome_KB=10.9 
+
+== R232 (r232_reps.gcz) sequence bytes by pack kind
+species packs                    2,032 packs  12.23 GB   9.2%
+pooled, >= 2 genomes per species 3,758 packs  43.13 GB  32.4%
+pooled, < 2 genomes per species  3,156 packs  77.56 GB  58.3%
+Estimate at step 4: 12.23 x 3.0-4.0% + 43.13 x 0.3% + 77.56 x 0.59% = 0.37-0.49 + 0.13 + 0.46 = about 1.0 GB (0.7-0.8%).

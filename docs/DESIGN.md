@@ -1504,6 +1504,30 @@ factors on the packs it writes.
 that take 40 minutes, about 4 hours or 7–9 hours longer. The defaults stay as they are. If build time ever stops
 mattering, every 4th position (0.4% for 1.3x) is the cheapest of the three.
 
+**Measured again after E2 (2026-12-21).** The faster encoder of the second review (REVIEW §9.2, E2) made every 4th
+position cost about what every 8th cost before it, so the setting was measured again, with E1 and E2 in (08a199b).
+It was built three ways, alternately, at 16 threads with no memory budget: every 8th position, every 4th, and every
+4th with the index sized to its entries rather than rounded up to a power of two (REVIEW E11). Raw numbers are in
+`bench/review/review2/e3_seed_step.log`.
+
+| Test set | Every 8th | Every 4th | Every 4th, sized index | Build CPU, sized index | Peak memory, sized index |
+|---|---|---|---|---|---|
+| Sparse, 738 genomes | 305.49 MB | −0.58% | −0.59% | 275 → 336 s (+22%) | 6.8 → 8.4 GB |
+| Campylobacterales, 14,392 genomes | 725.63 MB | −0.89% | −0.89% | 972 → 1,241 s (+28%) | 24–28 → 37 GB |
+| … its 18 species packs | 158.31 MB | −3.02% | −2.97% | | |
+| … its 49 pooled packs | 566.94 MB | −0.29% | −0.31% | | |
+| One species pack, 400 *C. jejuni* genomes (`codec-bench`) | 4.56 MB | −4.28% | −3.97% | | 2.94 → 3.36 GB (every 4th: 4.03 GB) |
+
+Every archive verified with the every-8th binary, and decoding took the same CPU time (25.4–25.7 s and 82.8–83.8 s).
+Species packs gain far more than guessed above: 3–4%, not less than pooled packs. R232's species packs hold
+12.2 GB, its pooled packs with two or more genomes per species 43.1 GB and those with fewer 77.6 GB, so every 4th
+position would save about 0.37–0.49 + 0.13 + 0.46, about 1.0 GB (0.75%). Against the code with E2, builds take
+22–28% more CPU and 25–40% more memory; the R232 build, already held back by its memory budget (§22), would take
+about 50 minutes longer or more. The sized index gives the same size within 0.05% and half the extra memory.
+
+**Not adopted again.** 0.75% of the archive does not pay for a quarter more build time and memory. E2's gain is kept
+as faster builds.
+
 ### 20.4 The literal model
 
 **A probe first.** The `probe` feature scores candidate literal models on every literal the decoder decodes, next
@@ -1547,7 +1571,7 @@ pooled packs 0.6–1.2% smaller, about 1 GB, at about 1.5x the decode time of th
 
 | Change | R232 saving (estimate) | Cost to queries | Other cost | Format |
 |---|---|---|---|---|
-| More sensitive seeds: every 4th position, span 17 | 0.57 GB (every 4th only), 1.1 GB (both) | none measurable | build 1.3x or 2.7x; encoder memory +15% | unchanged |
+| More sensitive seeds: every 4th position, span 17 | 0.57 GB (every 4th only), 1.1 GB (both); every 4th measured again with species packs: about 1.0 GB | none measurable | build 1.3x or 2.7x; encoder memory +15%. After E2, every 4th: build CPU +22–28%, memory +25–40% | unchanged |
 | The same at span 17 every 2nd, or span 14 every 4th | 1.6 GB | none measurable | build 4–5x | unchanged |
 | Header tokens (zstd) | 0.21 GB | a few ms per pack touched (estimate) | | new header coding |
 | F3: second-diagonal agreement in the flag's context | 0.19 GB | +6.5% CPU time on pooled packs | | new literal model |

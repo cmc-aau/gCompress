@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-21 08:14, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-21 09:05, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -34,7 +34,7 @@ reviewed.
 | 4. Queries (7) | 6: Q1–Q5, Q7 | Q6 was measured and dropped |
 | 5. Streaming (5) | S3, S4 (with the format change: 1.5–1.6x on pooled packs), S5; S2 in part | none: R232 is rebuilt with the new literal model ([DESIGN.md](DESIGN.md) §22). S1 is advice on usage, not a change |
 | 6. Features (24) | all 24 | none |
-| 9. Second review (2026-12-21) | E1, E2: decoding about a quarter and encoding about a fifth faster on pooled packs, same format | 29 bugs (B20–B48), 10 speed and memory items (E3–E12), one compression idea, 14 quality-of-life items |
+| 9. Second review (2026-12-21) | E1, E2: decoding about a quarter and encoding about a fifth faster on pooled packs, same format. E3 was measured and not adopted | 29 bugs (B20–B48), 9 speed and memory items (E4–E12), one compression idea, 14 quality-of-life items |
 
 How far the addressed items were taken:
 
@@ -351,7 +351,7 @@ logging and the sectioned catalogue. Six reviewers each read one area and reprod
 reported; the top findings of each area were then run again by hand. Nothing in the repository was changed.
 The evidence labels are those of the top of this file: **confirmed** was run again by hand, **agent** was
 reproduced or measured by a reviewer only, **reading** was not run. Every row is **open** except E1 and E2,
-which are **done**.
+which are **done**, and E3, which was **measured** and not adopted.
 
 Prototype patches, test files and timing logs are in `bench/review/review2/`. The two codec patches
 (`decode_speed_d4.patch`, `encode_speed_e3.patch`) are now in the code, with two clippy fixes.
@@ -400,7 +400,7 @@ cases. The two largest findings are speedups that need no format change (E1, E2)
 |---|---|---|---|---|
 | E1 | **Literal decoding.** The row update compiles to a branch on the base just decoded (one mispredicted branch per symbol), the coder branches on the last symbol, and its state lives in memory. Updating the row packed in one 64-bit word, selecting bounds without a branch and keeping the coder's state in locals gives the same arithmetic, so the format does not change. | `gseq/lit.rs:82-91`, `189-236`; `gseq/coder.rs:153` | confirmed on R232 data with `decode_speed_d4.patch`, every MD5 checked: 12 sparse pooled packs, one thread, 35.2 s to 26.0 s; Campylobacterales, 16 threads, 113 to 95.5 CPU-seconds; one pack's decode alone 3.15 s to 2.34 s. **Done**, with E2 (see below) | **−26% CPU** on pooled packs including MD5 and rendering, −16% on Campylobacterales, −8% on a species pack |
 | E2 | **Encoding.** Index inserts after a match miss the cache one by one, `ident` compares byte by byte, and two values are recomputed at every position. Batched, prefetched inserts into cache-line buckets, a byte-parallel `ident` and a rolling k-mer give the same bytes. | `gseq/matcher.rs:326-347`, `435-448`, `485` | confirmed with `encode_speed_e3.patch`: sparse set at 16 threads 352 to 288 CPU-seconds, every pack the same size and verified by the unpatched binary; 400 *Campylobacter_D jejuni* genomes 19.7 s to 10.2 s, same archive size. **Done**: both patches are in the code; 88 tests pass and clippy is clean. Built with the final binary, the 738-genome pooled set and the 400-genome species pack give the same packs, byte for byte in size, as the binary at 3df2424, which verifies both; the final binary verifies archives made at 3df2424, genes included | **−18% CPU** on pooled packs, **−48%** on a species pack |
-| E3 | **Seed step 4 at today's build time.** With E2, indexing every 4th position costs what every 8th costs now. §3.3 did not adopt it because it made builds 1.3x as long. | as E2 | confirmed on one sparse pack: 32.8 s (today), 26.4 s (E2), 32.0 s (E2 with step 4), 0.53% smaller, encoder memory +27% | about 0.57 GB of R232 (§3.3) for no extra build time |
+| E3 | **Seed step 4 at the build time before E2.** With E2, indexing every 4th position costs about what every 8th cost before E2. §3.3 did not adopt it because it made builds 1.3x as long. | as E2 | confirmed on one sparse pack: 32.8 s (before E2), 26.4 s (E2), 32.0 s (E2 with step 4), 0.53% smaller, encoder memory +27%. **Measured** with E2 in, then not adopted ([DESIGN.md](DESIGN.md) §20.3): against the code with E2, builds take 22–28% more CPU and 25–40% more memory, for about 1.0 GB of R232 (0.75%) | about 1.0 GB of R232, for a quarter more build time |
 | E4 | **The input check.** The NFS server answers about 330 files a second from 8 threads up to 512, so more threads do not help. The check's lookups are reused by the later read, so running it beside the encoding, in pack order on its own small pool, costs nothing extra. | `plan.rs:22-42` | agent, measured on 21,000 cold files; the gain on a whole build is an estimate | the 39 minutes before R232's first pack |
 | E5 | **Genes dominate `verify`.** Campylobacterales with genes: 534 CPU-seconds against 107 for the genomes. `amino()` is the hot spot; a table lookup makes translation 3.7x as fast and all gene work about 1.5x. A GFF-only extract still translates every gene, and `contigs_of` re-parses each rendered FASTA. | `genes.rs:86-102`, `143`; `main.rs:2009` | agent: all three files 3.76 s to 2.58 s, `verify` 3.81 s to 2.56 s, `genes add` 5.38 s to 3.67 s, same 171 files (`genes_amino_table.patch`) | about a third of gene time; more with the other two; `verify --no-genes` for a quick pass |
 | E6 | **Opening during or after an unfinished append** reads the whole tail to find the last footer: 0.5 s per GiB from the page cache, a full read on cold NFS, for every reader while an append runs. | `archive.rs:998` | agent: 4.8 s for 8 GiB, 18 s for 32 GiB | constant time with the old length kept in a side file |
@@ -420,7 +420,7 @@ spread); largest-pack-first scheduling (no faster, 70% more memory); branch-free
 | ID | Finding | Evidence | Gain |
 |---|---|---|---|
 | C1 | After a missed prediction, the base is coded from the order-6 row, which does not know what the predicted base was. In species packs 68–73% of misses are transitions. A small adaptive table of the three other bases, in the context of the predicted base, replaces the row after a miss. It changes the stream format and adds about 2% to decode time. | agent, on 15-genome species packs and pooled test packs (`subst_table_c1_on_d4.patch`); not measured on R232 | species packs −1.3% to −1.9%; pooled packs −0.07% to −0.25% |
-| E3 | Seed step 4, once E2 has paid for it (§9.2). | confirmed on one sparse pack | −0.53% on that pack |
+| E3 | Seed step 4, once E2 has paid for it (§9.2). **Measured**, not adopted: build CPU +22–28% against the code with E2. | confirmed on the sparse set and Campylobacterales (`e3_seed_step.log`) | species packs −3.0% to −4.0%, pooled packs −0.3% to −0.6%; about 1.0 GB of R232 (0.75%) |
 
 ### 9.4 Quality of life
 
@@ -443,7 +443,8 @@ spread); largest-pack-first scheduling (no faster, 70% more memory); branch-free
 
 ### 9.5 Suggested order
 
-1. E1 and E2 (done): the largest gains, no format change. Then E3, which is a one-line default now that E2 is in.
+1. E1 and E2 (done): the largest gains, no format change. E3 was measured with them and not adopted: 0.75% of R232 for
+   a quarter more build time.
 2. The bugs that give wrong results or lose work in ordinary use: B20, B22, B24, B25, B26, B27, B28, B30, B31, B33.
 3. The cheap guards: B21 (refuse to truncate behind a structurally valid footer), B32, B38, B39, B40, B42, B43.
 4. U13's format fixture and a genes command-line test, before any further codec change.
