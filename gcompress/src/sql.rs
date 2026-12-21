@@ -7,7 +7,9 @@
 //!
 //! The connection is in memory and locked down before any query runs: no extension loading,
 //! no attached databases, defensive mode, and an authorizer that allows reading and nothing
-//! else, so a query cannot write a file or change the connection.
+//! else, so a query cannot write a file or change the connection. Its sorts and temporary
+//! tables are held in memory too (SQLite would write them to /var/tmp), within the archive's
+//! memory budget, and [`Sql::set_timeout`] limits how long a query may run (review U11).
 //!
 //! Implementing a virtual table means implementing rusqlite's `unsafe` traits; this module is
 //! the third place in gCompress with `unsafe` (DESIGN §19.8). It holds no unsafe blocks of its
@@ -22,7 +24,8 @@ use rusqlite::vtab::{Context, CreateVTab, Filters, IndexInfo, Module, VTab, VTab
 use rusqlite::{ffi, Connection};
 use std::borrow::Cow;
 use std::ffi::{c_int, CStr, CString};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub use rusqlite::types::ValueRef;
 
@@ -31,7 +34,38 @@ pub use rusqlite::types::ValueRef;
 struct Source {
     view: Arc<GenomeView>,
     ids: Option<Vec<u32>>,
+    /// Accession -> cursor position, built when first needed: for `genomes` with `ids`
+    /// (slot 0), and for each stored table (slot 1 + its index). `genomes` without `ids` uses
+    /// the archive's own index.
+    index: Vec<std::sync::OnceLock<std::collections::HashMap<String, usize>>>,
 }
+
+impl Source {
+    /// The cursor position of the row of accession `acc` in `genomes` (`table` `None`) or in
+    /// stored table `table`, if there is one.
+    fn position(&self, table: Option<usize>, acc: &str) -> Option<usize> {
+        let ar = &self.view.archive;
+        if let (None, None) = (table, &self.ids) {
+            // the archive's lookup accepts RS_ and GB_; SQL equality does not
+            return ar.lookup(&[acc])[0].filter(|&id| ar.catalog.genomes[id as usize].accession == acc).map(|id| id as usize);
+        }
+        let slot = table.map_or(0, |t| t + 1);
+        let m = self.index[slot].get_or_init(|| match table {
+            None => self.ids.iter().flatten().enumerate().map(|(pos, &id)| (ar.catalog.genomes[id as usize].accession.clone(), pos)).collect(),
+            Some(t) => {
+                let t = &self.view.tables[t];
+                match t.column(0) {
+                    Ok(keys) => t.live_rows().iter().enumerate().filter_map(|(pos, &row)| if let Cell::Text(a) = keys.cell(row as usize) { Some((a.to_string(), pos)) } else { None }).collect(),
+                    Err(_) => Default::default(),
+                }
+            }
+        });
+        m.get(acc).copied()
+    }
+}
+
+/// `idx_num` of a scan that reads the one row whose accession equals the filter's argument.
+const BY_ACCESSION: c_int = 1;
 
 fn set(ctx: &mut Context, c: Cell) -> rusqlite::Result<()> {
     match c {
@@ -157,13 +191,28 @@ unsafe impl VTab for Tab {
             Some(t) => self.src.view.tables[t].live_rows().len(),
             None => self.src.ids.as_ref().map_or(self.src.view.archive.catalog.genomes.len(), |v| v.len()),
         };
+        // `accession = x` (review E10): one row found by its accession, where a join would
+        // otherwise scan the whole table for each row of the other. Only under the default
+        // collation, and SQLite still checks the row it gets.
+        let key = match self.table {
+            Some(_) => Some(0),
+            None => self.src.view.columns.iter().position(|(_, c)| matches!(c, ViewColumn::Catalog(crate::table::CatColumn::Accession))),
+        };
+        let eq = info.constraints().enumerate().find(|(i, c)| c.is_usable() && Some(c.column() as usize) == key && c.operator() == rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_EQ && info.collation(*i).is_ok_and(|n| n.eq_ignore_ascii_case("BINARY"))).map(|(i, _)| i);
+        if let Some(i) = eq {
+            info.constraint_usage(i).set_argv_index(1);
+            info.set_idx_num(BY_ACCESSION);
+            info.set_estimated_cost(1.0);
+            info.set_estimated_rows(1);
+            return Ok(true);
+        }
         info.set_estimated_cost(rows as f64);
         info.set_estimated_rows(rows as i64);
         Ok(true)
     }
 
     fn open(&self) -> rusqlite::Result<Cursor> {
-        Ok(Cursor { base: ffi::sqlite3_vtab_cursor::default(), src: self.src.clone(), table: self.table, pos: 0 })
+        Ok(Cursor { base: ffi::sqlite3_vtab_cursor::default(), src: self.src.clone(), table: self.table, pos: 0, end: usize::MAX })
     }
 }
 
@@ -177,6 +226,8 @@ struct Cursor {
     src: Arc<Source>,
     table: Option<usize>,
     pos: usize,
+    /// The scan stops here (or at the table's end): one row past the row found by accession.
+    end: usize,
 }
 
 impl Cursor {
@@ -199,8 +250,21 @@ impl Cursor {
 
 #[allow(unsafe_code)]
 unsafe impl VTabCursor for Cursor {
-    fn filter(&mut self, _idx_num: c_int, _idx_str: Option<&CStr>, _args: &Filters<'_>) -> rusqlite::Result<()> {
+    fn filter(&mut self, idx_num: c_int, _idx_str: Option<&CStr>, args: &Filters<'_>) -> rusqlite::Result<()> {
         self.pos = 0;
+        self.end = usize::MAX;
+        if idx_num == BY_ACCESSION {
+            // the column is TEXT: a number compares as its text, NULL matches nothing
+            let acc = match args.get::<rusqlite::types::Value>(0)? {
+                rusqlite::types::Value::Text(t) => Some(t),
+                rusqlite::types::Value::Integer(i) => Some(i.to_string()),
+                _ => None,
+            };
+            match acc.and_then(|a| self.src.position(self.table, &a)) {
+                Some(p) => (self.pos, self.end) = (p, p + 1),
+                None => self.end = 0,
+            }
+        }
         Ok(())
     }
     fn next(&mut self) -> rusqlite::Result<()> {
@@ -208,7 +272,7 @@ unsafe impl VTabCursor for Cursor {
         Ok(())
     }
     fn eof(&self) -> bool {
-        self.pos >= self.len()
+        self.pos >= self.len().min(self.end)
     }
     fn column(&self, ctx: &mut Context, i: c_int) -> rusqlite::Result<()> {
         let view = &self.src.view;
@@ -224,10 +288,25 @@ unsafe impl VTabCursor for Cursor {
     }
 }
 
+/// Whether `sql` selects every column (`SELECT *`, `t.*`): a `*` after SELECT, DISTINCT, ALL,
+/// a comma or a dot, not the `*` of `count(*)` or of a product.
+fn selects_all(sql: &str) -> bool {
+    let lower = sql.to_lowercase();
+    lower.match_indices('*').any(|(i, _)| {
+        let before = lower[..i].trim_end();
+        before.ends_with(',') || before.ends_with('.') || ["select", "distinct", "all"].iter().any(|w| before.ends_with(w) && !before[..before.len() - w.len()].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+    })
+}
+
 /// A locked-down SQLite connection over an archive's genome view.
 pub struct Sql {
     conn: Connection,
     view: Arc<GenomeView>,
+    /// SQLite's heap limit: the archive's memory budget.
+    memory: Option<u64>,
+    timeout: Option<Duration>,
+    /// When the query running must stop, checked by SQLite's progress handler.
+    deadline: Arc<Mutex<Option<Instant>>>,
 }
 
 /// The value of a result column, as text for output.
@@ -252,11 +331,19 @@ impl Sql {
     pub fn open(view: Arc<GenomeView>, ids: Option<Vec<u32>>) -> Result<Sql> {
         let conn = Connection::open_in_memory()?;
         const MODULE: Module<Tab> = Module::read_only_module();
-        let src = Arc::new(Source { view: view.clone(), ids });
+        let index = (0..=view.tables.len()).map(|_| Default::default()).collect();
+        let src = Arc::new(Source { view: view.clone(), ids, index });
         conn.create_module(c"gcz", &MODULE, Some(src))?;
         conn.execute_batch(&format!("CREATE VIRTUAL TABLE {} USING gcz", crate::table::GENOMES))?;
         for (i, t) in view.tables.iter().enumerate() {
             conn.execute_batch(&format!("CREATE VIRTUAL TABLE {} USING gcz({i})", quote(&t.entry.name)))?;
+        }
+        // sorts and temporary tables in memory, not files, within the memory budget. The heap
+        // limit is SQLite's, for the whole process; the archive's data is not counted in it
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        let memory = view.archive.max_memory;
+        if let Some(m) = memory {
+            conn.query_row(&format!("PRAGMA hard_heap_limit = {m}"), [], |_| Ok(()))?;
         }
         // lock down: nothing a query does may reach a file or change the connection
         conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
@@ -267,7 +354,15 @@ impl Sql {
             AuthAction::Select | AuthAction::Read { .. } | AuthAction::Function { .. } | AuthAction::Recursive => Authorization::Allow,
             _ => Authorization::Deny,
         }))?;
-        Ok(Sql { conn, view })
+        let deadline: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let at = Arc::clone(&deadline);
+        conn.progress_handler(100_000, Some(move || at.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|d| Instant::now() >= d)))?;
+        Ok(Sql { conn, view, memory, timeout: None, deadline })
+    }
+
+    /// Stop each query that runs longer than `t` (none: no limit, the default).
+    pub fn set_timeout(&mut self, t: Option<Duration>) {
+        self.timeout = t;
     }
 
     /// Decode, in parallel, the table columns a query names, before SQLite reads them one row
@@ -275,6 +370,10 @@ impl Sql {
     /// the query does not use, never miss one it does.
     fn preload(&self, sql: &str) -> Result<()> {
         let words: std::collections::HashSet<String> = sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+        if selects_all(sql) {
+            let all: Vec<ViewColumn> = self.view.columns.iter().map(|c| c.1).collect();
+            return self.view.preload(&all);
+        }
         let mut cols: Vec<ViewColumn> = self.view.columns.iter().filter(|(n, _)| words.contains(&n.to_lowercase())).map(|c| c.1).collect();
         // a stored table's own columns, when the query names the table
         for (ti, t) in self.view.tables.iter().enumerate() {
@@ -296,11 +395,30 @@ impl Sql {
         if msg.contains("not authorized") {
             return anyhow!("{msg}: queries may only read (SELECT)");
         }
+        if let (rusqlite::Error::SqliteFailure(f, _), Some(t)) = (&e, self.timeout) {
+            if f.code == rusqlite::ErrorCode::OperationInterrupted {
+                return anyhow!("the query was stopped after its time limit of {} s (--timeout)\n  in: {sql}", t.as_secs_f64());
+            }
+        }
+        if let (rusqlite::Error::SqliteFailure(f, _), Some(m)) = (&e, self.memory) {
+            if f.code == rusqlite::ErrorCode::OutOfMemory {
+                let budget = if m >= 1 << 30 { format!("{:.1} GB", m as f64 / (1u64 << 30) as f64) } else { format!("{} MB", m >> 20) };
+                return anyhow!("the query needs more memory than the budget of {budget} allows (--max-memory; 0 for no limit)\n  in: {sql}");
+            }
+        }
         anyhow!("{msg}\n  in: {sql}")
     }
 
     /// Run `sql`, one query; `f` gets the column names once, then every row.
-    pub fn query(&self, sql: &str, mut header: impl FnMut(&[String]) -> Result<()>, mut row: impl FnMut(&rusqlite::Row) -> Result<()>) -> Result<()> {
+    pub fn query(&self, sql: &str, header: impl FnMut(&[String]) -> Result<()>, row: impl FnMut(&rusqlite::Row) -> Result<()>) -> Result<()> {
+        // the time limit counts from here, decoding the columns included
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = self.timeout.map(|t| Instant::now() + t);
+        let r = self.run(sql, header, row);
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        r
+    }
+
+    fn run(&self, sql: &str, mut header: impl FnMut(&[String]) -> Result<()>, mut row: impl FnMut(&rusqlite::Row) -> Result<()>) -> Result<()> {
         self.preload(sql)?;
         let mut st = self.conn.prepare(sql).map_err(|e| self.explain(e, sql))?;
         if !st.readonly() {
@@ -357,5 +475,20 @@ impl Sql {
             },
         )?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::selects_all;
+
+    #[test]
+    fn star_means_every_column_only_where_it_does() {
+        for q in ["SELECT * FROM genomes", "select distinct * from t", "SELECT accession, * FROM genomes", "SELECT g.* FROM genomes g", "SELECT ALL *  FROM t"] {
+            assert!(selects_all(q), "{q}");
+        }
+        for q in ["SELECT count(*) FROM genomes", "SELECT bases * 2 FROM genomes", "SELECT accession FROM genomes", "SELECT recall*2 FROM t", "SELECT overall * 2 FROM t"] {
+            assert!(!selects_all(q), "{q}");
+        }
     }
 }

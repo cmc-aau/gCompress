@@ -8,7 +8,8 @@ use gcompress::pack::{CodecOptions, SeqCodec, STREAM_NAMES};
 use gcompress::plan::{check_inputs, check_pack_sizes, plan_packs, read_accessions, read_genomes_tsv, read_order, PlanOptions};
 use gcompress::table::{CatColumn, ColType, GenomeView, NewTable, RawTable, ViewColumn, CATALOG_COLUMNS};
 use gcompress::{tar, timestamp};
-use std::collections::BTreeMap;
+use gcompress::progress::commas;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,7 +26,7 @@ struct Cli {
     threads: Option<u16>,
     /// Memory to plan for, e.g. 64G or 800M: fewer packs are encoded or decoded at once when
     /// their estimated memory would exceed it. 0 sets no limit [default: 80% of the memory
-    /// available at start]
+    /// available at start: free memory, or the job's control group limit if lower]
     #[arg(long, global = true, value_name = "SIZE", value_parser = parse_size)]
     max_memory: Option<u64>,
     /// Log only warnings and errors, and show no progress
@@ -232,6 +233,14 @@ struct SqlArgs {
     /// Leave out the header row
     #[arg(long)]
     no_header: bool,
+    /// Stop the query if it runs longer than this many seconds [default: no limit]
+    #[arg(long, value_name = "SECONDS", value_parser = parse_seconds)]
+    timeout: Option<std::time::Duration>,
+}
+
+/// Seconds, for `--timeout`.
+fn parse_seconds(s: &str) -> std::result::Result<std::time::Duration, String> {
+    s.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0 && *v < 1e9).map(std::time::Duration::from_secs_f64).ok_or_else(|| "expected a number of seconds greater than 0, e.g. 60 or 0.5".to_string())
 }
 
 /// `SET=FILE` for `--genes`.
@@ -521,9 +530,15 @@ struct ExtractArgs {
     #[arg(short = 'O', long, conflicts_with = "stdout")]
     outdir: Option<PathBuf>,
     /// With -O or --tar, file each genome under directories made from its accession, as on the
-    /// NCBI FTP site: GCF_000005845.2 goes to GCF/000/005/845/ (at most 1,000 assemblies each)
+    /// NCBI FTP site: GCF_000005845.2 goes to GCF/000/005/845/, so no directory has more than
+    /// 1,000 entries (the last holds the versions of one assembly)
     #[arg(long)]
     nested: bool,
+    /// With -O, keep the files already there and extract only the genomes whose files are
+    /// missing: an extract that was stopped is resumed. Files are written under a temporary
+    /// name and renamed when complete, so one that exists is whole
+    #[arg(long)]
+    skip_existing: bool,
     /// Write a contig, or part of one, to stdout as FASTA: ACCESSION:CONTIG or
     /// ACCESSION:CONTIG:FROM-TO, counted from 1 with both ends included. May be repeated
     #[arg(long, value_name = "REGION", conflicts_with_all = ["all", "taxon", "genome", "list", "where_", "sql", "outdir", "tar", "gzip", "nested", "verify", "null", "files", "set", "require_genes"])]
@@ -635,27 +650,14 @@ fn parse_size(s: &str) -> std::result::Result<u64, String> {
 }
 
 /// The memory budget in use: `--max-memory`, or 80% of what is available (the smaller of the
-/// kernel's MemAvailable and the limit of this process's control group). `None`: no limit.
+/// kernel's MemAvailable and the limits of this process's control group,
+/// [`gcompress::sysmem`]). `None`: no limit.
 static MAX_MEMORY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
 
 fn max_memory() -> Option<u64> {
     *MAX_MEMORY.get().unwrap_or(&None)
 }
 
-fn available_memory() -> Option<u64> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
-    let avail = meminfo.as_deref().and_then(|m| m.lines().find_map(|l| l.strip_prefix("MemAvailable:"))).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok()).map(|kb| kb * 1024);
-    // a container or batch job may be allowed less than the machine has free
-    let cgroup = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]
-        .iter()
-        .find_map(|p| std::fs::read_to_string(p).ok())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&v| v < 1 << 60);
-    match (avail, cgroup) {
-        (Some(a), Some(c)) => Some(a.min(c)),
-        (a, c) => a.or(c),
-    }
-}
 
 /// Open an archive for a command. It is never dropped: freeing the catalogue of a large
 /// archive entry by entry takes tens of milliseconds, which the exit of the process does at once.
@@ -762,7 +764,7 @@ fn run(cli: Cli) -> Result<()> {
     let budget = match cli.max_memory {
         Some(0) => None,
         Some(b) => Some(b),
-        None => available_memory().map(|a| a / 5 * 4),
+        None => gcompress::sysmem::default_budget(),
     };
     let _ = MAX_MEMORY.set(budget);
     match cli.cmd {
@@ -857,7 +859,9 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
     }
     // tables are read first: a bad table should not cost a build
     let known: std::collections::HashSet<String> = genomes.iter().map(|g| gcompress::catalog::normalize_accession(&g.accession).to_string()).collect();
-    let tables = read_table_args(&a.table, &|acc| known.contains(acc))?;
+    // a table's rows are stored in catalogue order: the order of the packs planned
+    let planned: HashMap<&str, u64> = packs.iter().flatten().enumerate().map(|(i, &g)| (gcompress::catalog::normalize_accession(&genomes[g].accession), i as u64)).collect();
+    let tables = read_table_args(&a.table, &|acc| planned.get(acc).copied())?;
     let gene_rows = match &a.genes {
         Some((set, file)) => Some(read_genes_arg(set, file, a.gene_scores, &|acc| known.contains(acc), None)?),
         None => None,
@@ -902,6 +906,16 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
     Ok(())
 }
 
+/// `s` as a log line: its first letter in upper case, and a full stop unless it asks.
+fn sentence(s: &str) -> String {
+    let mut c = s.chars();
+    let mut out: String = c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect());
+    if !out.ends_with('?') {
+        out.push('.');
+    }
+    out
+}
+
 /// Returns selected genome ids and the number of requested taxa and accessions that matched
 /// nothing (each is named in a warning).
 ///
@@ -924,7 +938,7 @@ fn select(ar: &Arc<Archive>, sel: &Selection, default_all: bool) -> Result<(Vec<
     for t in &sel.taxon {
         let v = ar.catalog.genomes_in_taxon(t);
         if v.is_empty() {
-            warn!("No genomes in taxon '{t}'.");
+            warn!("{}", sentence(&ar.catalog.taxon_miss(t)));
             empty_taxa += 1;
         }
         ids.extend(v);
@@ -933,16 +947,24 @@ fn select(ar: &Arc<Archive>, sel: &Selection, default_all: bool) -> Result<(Vec<
     if let Some(p) = &sel.list {
         accs.extend(read_accessions(p)?);
     }
+    let mut missing = Vec::new();
     if let Some(q) = &sel.sql {
-        let found = sql_accessions(ar, q)?;
-        if found.is_empty() {
+        let rows = sql_accessions(ar, q)?;
+        if rows.is_empty() {
             warn!("The query returned no genomes.");
         }
-        accs.extend(found);
+        // a first column of something else than accessions is a mistake, not a list of misses
+        let (found, not_found) = ar.resolve_accessions(rows.iter().map(|s| s.as_str()));
+        if found.is_empty() && !not_found.is_empty() {
+            bail!("--sql: none of the {} values of the query's first column is an accession of the archive (the first is {:?}); put the accession first, e.g. SELECT accession FROM genomes WHERE ...", commas(not_found.len() as u64), not_found[0]);
+        }
+        ids.extend(found);
+        missing.extend(not_found);
     }
-    let (found, missing) = ar.resolve_accessions(accs.iter().map(|s| s.as_str()));
-    for m in &missing {
-        warn!("Accession not in archive: {m}");
+    let (found, not_found) = ar.resolve_accessions(accs.iter().map(|s| s.as_str()));
+    missing.extend(not_found);
+    for m in ar.catalog.accession_misses(&missing) {
+        warn!("{}", sentence(&m));
     }
     ids.extend(found);
     ids.sort_unstable();
@@ -983,16 +1005,18 @@ fn sql_accessions(_: &Arc<Archive>, _: &str) -> Result<Vec<String>> {
 
 /// Read the tables of `--table NAME=FILE,...`, keeping the rows whose accession `known`
 /// accepts, and log what was read.
-fn read_table_args(specs: &[(String, Vec<PathBuf>)], known: &(dyn Fn(&str) -> bool + Sync)) -> Result<Vec<NewTable>> {
+fn read_table_args(specs: &[(String, Vec<PathBuf>)], rank: &(dyn Fn(&str) -> Option<u64> + Sync)) -> Result<Vec<NewTable>> {
     let mut out = Vec::new();
     for (name, files) in specs {
-        out.push(read_table(name, files, None, &[], &[], None, known)?);
+        out.push(read_table(name, files, None, &[], &[], None, rank)?);
     }
     Ok(out)
 }
 
 /// Read one table from `files` (merged into `merge_into` if given) and log what was read.
-fn read_table(name: &str, files: &[PathBuf], key: Option<&str>, types: &[(String, ColType)], nulls: &[String], merge_into: Option<RawTable>, known: &(dyn Fn(&str) -> bool + Sync)) -> Result<NewTable> {
+/// `rank` is a genome's place in the catalogue (the order the rows are stored in), `None` for
+/// an accession the archive does not hold.
+fn read_table(name: &str, files: &[PathBuf], key: Option<&str>, types: &[(String, ColType)], nulls: &[String], merge_into: Option<RawTable>, rank: &(dyn Fn(&str) -> Option<u64> + Sync)) -> Result<NewTable> {
     info!("Reading table {name} from {}.", files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", "));
     let mut raw = RawTable::read(files).with_context(|| format!("table {name}"))?;
     raw.set_key(key).with_context(|| format!("table {name}"))?;
@@ -1000,7 +1024,7 @@ fn read_table(name: &str, files: &[PathBuf], key: Option<&str>, types: &[(String
         raw = old.merge(raw);
     }
     let source = files.iter().map(|f| f.file_name().map_or_else(|| f.display().to_string(), |n| n.to_string_lossy().into_owned())).collect::<Vec<_>>().join(", ");
-    let (t, rep) = gcompress::table::encode_raw_with(name, &raw, types, nulls, known, &source).with_context(|| format!("table {name}"))?;
+    let (t, rep) = gcompress::table::encode_raw_ranked(name, &raw, types, nulls, rank, &source).with_context(|| format!("table {name}"))?;
     info!(" - {} rows, {} columns; {} stored", commas(rep.rows_kept as u64), t.entry.columns.len(), scaled(t.blob.len() as u64, "B"));
     if rep.not_in_archive > 0 {
         let n = rep.not_in_archive as u64;
@@ -1091,6 +1115,9 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
     if a.nested && a.outdir.is_none() && !a.tar {
         bail!("--nested arranges the files written by -O <dir> or --tar; it has no meaning for other outputs");
     }
+    if a.skip_existing && a.outdir.is_none() {
+        bail!("--skip-existing keeps the files already in the -O <dir>; it has no meaning for other outputs");
+    }
     if let Some(sep) = &a.tag_headers {
         if sep.chars().any(|c| c.is_whitespace() || c.is_control()) {
             bail!("--tag-headers: the separator must not contain whitespace (the accession would no longer be part of the sequence name)");
@@ -1135,14 +1162,46 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
         Some(sub) => a.outdir.as_ref().unwrap().join(sub),
         None => a.outdir.clone().unwrap(),
     };
-    if let Some(d) = &a.outdir {
-        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
-        if a.nested {
-            let dirs: std::collections::BTreeSet<PathBuf> = ids.iter().map(|&id| dir_of(&ar.catalog.genomes[id as usize].accession)).collect();
-            for sub in &dirs {
-                std::fs::create_dir_all(sub).with_context(|| format!("creating {}", sub.display()))?;
+    // the names of a genome's files, from --files (no gene files for a genome without genes)
+    let profile = gene_reader.as_ref().map_or(gcompress::genes::PROFILE_PRODIGAL, |r| r.profile());
+    let [sg, sn, sa] = gcompress::genes::file_suffixes(profile);
+    let names_of = |g: &gcompress::catalog::GenomeEntry| -> Vec<String> {
+        let mut v = Vec::new();
+        if want_genome {
+            v.push(format!("{}.fna{gz}", g.accession));
+        }
+        if gene_reader.as_ref().is_some_and(|r| r.has(g)) {
+            for (on, suffix) in [(want.gff, sg), (want.fna, sn), (want.faa, sa)] {
+                if on {
+                    v.push(format!("{}{suffix}{gz}", g.accession));
+                }
             }
         }
+        v
+    };
+    let mut ids = ids;
+    let mut tmp = None;
+    if let Some(d) = &a.outdir {
+        let had_files = std::fs::read_dir(d).is_ok_and(|mut r| r.next().is_some());
+        if a.skip_existing {
+            use rayon::prelude::*;
+            let before = ids.len();
+            ids = ids
+                .into_par_iter()
+                .filter(|&id| {
+                    let g = &ar.catalog.genomes[id as usize];
+                    let dir = dir_of(&g.accession);
+                    !names_of(g).iter().all(|n| dir.join(n).exists())
+                })
+                .collect();
+            if ids.len() < before {
+                info!("Skipping {} genomes whose files are all in {} already.", commas((before - ids.len()) as u64), d.display());
+            }
+        } else if had_files {
+            warn!("{} is not empty: files of the same names are replaced (--skip-existing keeps them and extracts only the genomes whose files are missing).", d.display());
+        }
+        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
+        tmp = Some(TmpDirs::new(d));
     }
     // tar members carry the archive's creation time, so the same archive gives the same stream
     let mtime = timestamp::parse(&ar.catalog.created).unwrap_or_else(timestamp::now_secs);
@@ -1210,26 +1269,47 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
                 return tx.send((head, body)).map_err(|_| anyhow::anyhow!("stdout closed"));
             }
             // Written under a temporary name and renamed when complete: a file that has its
-            // final name is never partial, whatever stops the run.
+            // final name is never partial, whatever stops the run. The temporary file is made
+            // in a directory of the thread's own, so that making it does not wait on the
+            // output directory, which the rename then changes once (review E8).
             let dir = dir_of(&g.accession);
-            let (path, tmp) = (dir.join(&name), dir.join(format!(".{name}.{}.tmp", std::process::id())));
-            let _registered = gcompress::cleanup::register(&tmp);
-            let write = || -> std::io::Result<()> {
-                match a.gzip {
-                    Some(level) => {
-                        let f = std::fs::File::create(&tmp)?;
-                        let mut e = flate2::write::GzEncoder::new(std::io::BufWriter::new(f), flate2::Compression::new(level));
-                        e.write_all(data)?;
-                        e.finish()?.flush()?;
+            let path = dir.join(&name);
+            let tmp_name = format!(".{name}.{}.tmp", std::process::id());
+            let write_at = |tmp: &std::path::Path| -> std::io::Result<()> {
+                let _registered = gcompress::cleanup::register(tmp);
+                let r = (|| {
+                    match a.gzip {
+                        Some(level) => {
+                            let f = std::fs::File::create(tmp)?;
+                            let mut e = flate2::write::GzEncoder::new(std::io::BufWriter::new(f), flate2::Compression::new(level));
+                            e.write_all(data)?;
+                            e.finish()?.flush()?;
+                        }
+                        None => std::fs::write(tmp, &data[..])?,
                     }
-                    None => std::fs::write(&tmp, &data[..])?,
+                    match std::fs::rename(tmp, &path) {
+                        // a --nested directory is made when its first file arrives
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !dir.exists() => {
+                            std::fs::create_dir_all(&dir)?;
+                            std::fs::rename(tmp, &path)
+                        }
+                        r => r,
+                    }
+                })();
+                if r.is_err() {
+                    let _ = std::fs::remove_file(tmp);
                 }
-                std::fs::rename(&tmp, &path)
+                r
             };
-            write().map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                anyhow::Error::from(e).context(format!("writing {}", path.display()))
-            })
+            let r = match tmp.as_ref().and_then(|t| t.own()) {
+                // another file system under the output directory: the temporary file goes next to the file
+                Some(own) => match write_at(&own.join(&tmp_name)) {
+                    Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => write_at(&dir.join(&tmp_name)),
+                    r => r,
+                },
+                None => write_at(&dir.join(&tmp_name)),
+            };
+            r.map_err(|e| anyhow::Error::from(e).context(format!("writing {}", path.display())))
         };
         let decoded = ar.par_for_each(&ids, a.verify, |g, data| {
             progress.inc(1);
@@ -1263,6 +1343,7 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
     });
     // a failed write is the cause; the decoders only saw the queue close
     drop(progress);
+    drop(tmp);
     written.context("writing to stdout")?;
     decoded?;
     let el = t0.elapsed().as_secs_f64();
@@ -1276,6 +1357,54 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
         bail!("{n_missing} requested taxa or accessions not found in the archive");
     }
     Ok(())
+}
+
+/// Directories for the temporary files of `extract -O`, one per thread, under
+/// `<outdir>/.gcompress-<pid>.tmp/`, made when a thread first writes and removed at the end.
+/// A thread whose directory cannot be made writes its temporary files next to their final ones.
+struct TmpDirs {
+    root: PathBuf,
+    made: bool,
+    slots: Vec<std::sync::OnceLock<Option<(PathBuf, gcompress::cleanup::TempFile)>>>,
+    _root_guard: gcompress::cleanup::TempFile,
+}
+
+impl TmpDirs {
+    fn new(outdir: &std::path::Path) -> TmpDirs {
+        let root = outdir.join(format!(".gcompress-{}.tmp", std::process::id()));
+        let guard = gcompress::cleanup::register(&root);
+        let made = std::fs::create_dir(&root).is_ok();
+        TmpDirs { root, made, slots: (0..=rayon::current_num_threads()).map(|_| std::sync::OnceLock::new()).collect(), _root_guard: guard }
+    }
+
+    /// The calling thread's directory, if it could be made.
+    fn own(&self) -> Option<PathBuf> {
+        if !self.made {
+            return None;
+        }
+        let i = rayon::current_thread_index().filter(|&i| i + 1 < self.slots.len()).unwrap_or(self.slots.len() - 1);
+        self.slots[i]
+            .get_or_init(|| {
+                let d = self.root.join(i.to_string());
+                let guard = gcompress::cleanup::register(&d);
+                std::fs::create_dir(&d).ok().map(|_| (d, guard))
+            })
+            .as_ref()
+            .map(|(d, _)| d.clone())
+    }
+}
+
+impl Drop for TmpDirs {
+    fn drop(&mut self) {
+        for s in &self.slots {
+            if let Some(Some((d, _))) = s.get() {
+                let _ = std::fs::remove_dir(d);
+            }
+        }
+        if self.made {
+            let _ = std::fs::remove_dir(&self.root);
+        }
+    }
 }
 
 /// One line per contig of the genomes `ids`, in catalogue order.
@@ -1585,8 +1714,8 @@ fn cmd_table_add(a: TableAddArgs) -> Result<()> {
         }
         _ => None,
     };
-    let known: std::collections::HashSet<&str> = ar.catalog.genomes.iter().map(|g| g.accession.as_str()).collect();
-    let mut t = read_table(&a.name, &a.files, a.key.as_deref(), &a.types, &a.nulls, merge_into, &|x| known.contains(x))?;
+    let known: HashMap<&str, u64> = ar.catalog.genomes.iter().enumerate().map(|(i, g)| (g.accession.as_str(), i as u64)).collect();
+    let mut t = read_table(&a.name, &a.files, a.key.as_deref(), &a.types, &a.nulls, merge_into, &|x| known.get(x).copied())?;
     if let (Some(e), true) = (&existing, a.merge) {
         t.entry.source = format!("{}; merged {}", e.source, t.entry.source);
     }
@@ -1721,7 +1850,8 @@ fn cmd_table_schema(a: TableSchemaArgs) -> Result<()> {
 fn cmd_sql(a: SqlArgs) -> Result<()> {
     let ar = open_archive(&a.archive)?;
     let view = Arc::new(GenomeView::new(Arc::clone(&ar))?);
-    let sql = gcompress::sql::Sql::open(view, None)?;
+    let mut sql = gcompress::sql::Sql::open(view, None)?;
+    sql.set_timeout(a.timeout);
     let out = std::cell::RefCell::new(output(None)?);
     let push = |line: &mut String, v: &str| {
         if a.csv {
@@ -1791,19 +1921,6 @@ fn cmd_taxa(a: TaxaArgs) -> Result<()> {
     }
     out.flush()?;
     Ok(())
-}
-
-/// `1234567` as `1,234,567`.
-fn commas(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// A count with a decimal prefix: `scaled(133_428_376_064, "B")` is `133.43 GB`.
@@ -2530,8 +2647,11 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     let removed: HashSet<&str> = remove.iter().map(|r| gcompress::catalog::normalize_accession(r)).collect();
     // a table keeps the rows of genomes the archive will hold: those it has and those added
     let tables = {
-        let held: HashSet<&str> = ar.catalog.genomes.iter().map(|g| g.accession.as_str()).collect();
-        read_table_args(&a.table, &|x| !removed.contains(x) && (held.contains(x) || retaxonomy.contains_key(x)))?
+        // in catalogue order: the archive's genomes, then the new ones in the genome table's order
+        let held: HashMap<&str, u64> = ar.catalog.genomes.iter().enumerate().map(|(i, g)| (g.accession.as_str(), i as u64)).collect();
+        let n = held.len() as u64;
+        let added: HashMap<&str, u64> = all.iter().enumerate().map(|(i, g)| (gcompress::catalog::normalize_accession(&g.accession), n + i as u64)).collect();
+        read_table_args(&a.table, &|x| if removed.contains(x) { None } else { held.get(x).or_else(|| added.get(x)).copied() })?
     };
     // the genes table is checked before anything is written; its genes once the genomes are in
     let gene_rows = match &a.genes {

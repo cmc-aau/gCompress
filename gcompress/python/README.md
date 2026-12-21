@@ -13,7 +13,7 @@ That needs a Rust toolchain; pip fetches [maturin](https://www.maturin.rs) to do
 ```python
 import gcompress
 
-ar = gcompress.Archive("gtdb.gcz")
+ar = gcompress.Archive("gtdb.gcz")         # or: with gcompress.Archive("gtdb.gcz") as ar: ...
 len(ar)                                    # number of genomes
 "GCF_000005845.2" in ar
 ar.metadata                                # {"release": "R232", ...} from build --meta
@@ -24,7 +24,7 @@ fasta = ar.get("GCF_000005845.2")          # bytes: the FASTA file as it was add
 for accession, taxonomy, fasta in ar.genomes(taxon="g__Escherichia"):
     ...
 for accession, taxonomy, fasta in ar.genomes(accessions=["GCF_000005845.2", "GCF_000006945.2"], verify=True):
-    ...
+    ...                                    # accessions: a list, set, tuple or any iterable of str
 
 ar.accessions(taxon="s__Escherichia coli") # list of accessions
 ar.entries()                               # (accession, taxonomy, fasta_bytes, contigs, bases, md5) per genome
@@ -65,21 +65,33 @@ ar.accessions(taxon="g__Escherichia", where="contigs = 1")   # `where` narrows `
 for accession, taxonomy, fasta in ar.genomes(taxon="g__Escherichia", where="checkm2_completeness >= 99"):
     ...
 ar.sql("SELECT genus, count(*) AS n FROM genomes GROUP BY genus ORDER BY n DESC").to_pandas()
+ar.sql("SELECT ...", timeout=60)           # stop a query that runs longer than 60 s
 ```
 
 `where` and `sql` see the table `genomes`, a row per genome with the catalogue's columns
 (`accession`, `bases`, `contigs`, `genus`, ...) and every table's, and each table by its own name.
-A bad query raises `ValueError`.
+A bad query raises `ValueError`, and so does one past its `timeout` or one whose sorts and
+temporary tables outgrow the memory budget (they are held in memory, never in files).
 
-A missing accession raises `KeyError`, a bad region `ValueError`, a file that cannot be opened
-`OSError`, and damage found while decoding `RuntimeError`.
+A missing accession raises `KeyError`, and so does a taxon with no genomes: the message says what
+may have been meant (`s__Helicobacter pylori_C` for `s__Helicobacter pylori`, `GCF_000005845.2`
+for `GCF_000005845`). A bad region raises `ValueError`, a file that cannot be opened `OSError`,
+and damage found while decoding `RuntimeError`, as does a bug in gCompress (a Rust panic), so
+`except Exception` catches every error.
+
+`ar.close()`, or the end of a `with` block, lets go of the archive's file and catalogue; any
+later call raises `ValueError`. An iterator from `genomes()` made before then runs to its end.
 
 `gcompress.set_threads(n)` sets the number of decoding threads, from the next call on. The
 module keeps its own thread pool and makes a new one in a child process, so it works after
 `fork` (the default start method of `multiprocessing` on Linux before Python 3.14).
 `Archive()` takes a `str` or a `pathlib.Path`.
 `gcompress.Archive(path, max_memory=64 * 2**30)` limits how many packs are decoded at once by
-their estimated memory.
+their estimated memory. The default is the command line's: 80% of the memory available to the
+process (the job's control group limit under Slurm or systemd, if lower than the machine's free
+memory); `max_memory=0` sets no limit.
 
 `tests/test_gcompress.py ARCHIVE GCOMPRESS_BINARY` checks the module against the command-line
-tool on any archive.
+tool on any archive; without arguments it uses the crate's format fixture. From the crate,
+`GCOMPRESS_PYTHON=$VIRTUAL_ENV/bin/python cargo test --release --test python` runs it (without
+`GCOMPRESS_PYTHON` that test only says it is skipped).

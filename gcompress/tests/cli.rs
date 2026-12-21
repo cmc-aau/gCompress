@@ -246,6 +246,21 @@ fn nested_dirs_dry_run_and_size_limits() {
     let gz = d.join("gz");
     ok(&["extract", archive, "--genome", "GCF_000000003.1", "-O", gz.to_str().unwrap(), "--nested", "--gzip", "1"]);
     assert!(gz.join("GCF/000/000/003/GCF_000000003.1.fna.gz").is_file());
+    // review E8: no temporary directory is left; U4: a stopped extract is resumed, and a
+    // file that is there is kept
+    assert_eq!(std::fs::read_dir(&out).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with('.')).count(), 0);
+    let (gone, kept) = (out.join("GCF/000/000/002/GCF_000000002.1.fna"), out.join("GCF/000/000/004/GCF_000000004.1.fna"));
+    std::fs::remove_file(&gone).unwrap();
+    std::fs::remove_dir(gone.parent().unwrap()).unwrap();
+    std::fs::write(&kept, "kept").unwrap();
+    let resumed = gcompress(&["extract", archive, "--all", "-O", out.to_str().unwrap(), "--nested", "--skip-existing"]);
+    assert!(resumed.status.success() && err(&resumed).contains("Skipping 6 genomes whose files are all in") && err(&resumed).contains("Extracted 1 genomes"), "{}", err(&resumed));
+    assert_eq!(std::fs::read(&gone).unwrap(), expected["GCF_000000002.1"]);
+    assert_eq!(std::fs::read(&kept).unwrap(), b"kept");
+    let again = gcompress(&["extract", archive, "--genome", "GCF_000000004.1", "-O", out.to_str().unwrap(), "--nested"]);
+    assert!(again.status.success() && err(&again).contains("is not empty: files of the same names are replaced"), "{}", err(&again));
+    assert_eq!(std::fs::read(&kept).unwrap(), expected["GCF_000000004.1"]);
+    fails(&["extract", archive, "--all", "-c", "--skip-existing"], "--skip-existing keeps the files already in the -O <dir>");
     let no_dir = gcompress(&["extract", archive, "--all", "-c", "--nested"]);
     assert!(no_dir.status.code() == Some(1) && no_dir.stdout.is_empty() && err(&no_dir).contains("--nested arranges the files written by -O"), "{}", err(&no_dir));
     // the same layout as tar member names
@@ -902,14 +917,18 @@ fn tables_where_sql_and_their_lifecycle() {
     fails(&["table", "add", &a, "extra", &p("extra.csv"), "--key", "id"], "--replace or --merge");
     fails(&["table", "add", &a, "Bad-Name", &p("extra.csv")], "invalid table name");
     fails(&["table", "add", &a, "genomes", &p("extra.csv")], "is taken");
-    assert_eq!(text_of(&["table", "export", &a, "extra"]), "accession\tnote\nGCF_000000001.1\tone, two\nGCF_000000002.1\tsay \"hi\"\n");
+    // rows in catalogue order, where GCF_000000002.1 comes first
+    let order = text_of(&["list", &a, "--columns", "accession", "--no-header"]);
+    let at = |acc: &str| order.lines().position(|l| l == acc).unwrap();
+    assert!(at("GCF_000000002.1") < at("GCF_000000001.1"), "{order}");
+    assert_eq!(text_of(&["table", "export", &a, "extra"]), "accession\tnote\nGCF_000000002.1\tsay \"hi\"\nGCF_000000001.1\tone, two\n");
     std::fs::write(d.join("more.tsv"), "accession\tnote\tscore\nGCF_000000002.1\tchanged\t7\nGCF_000000003.1\tnew\t1\n").unwrap();
     ok(&["table", "add", &a, "extra", &p("more.tsv"), "--merge", "-q"]);
-    assert_eq!(text_of(&["table", "export", &a, "extra"]), "accession\tnote\tscore\nGCF_000000001.1\tone, two\t\nGCF_000000002.1\tchanged\t7\nGCF_000000003.1\tnew\t1\n");
+    assert_eq!(sorted(text_of(&["table", "export", &a, "extra"])), ["GCF_000000001.1\tone, two\t", "GCF_000000002.1\tchanged\t7", "GCF_000000003.1\tnew\t1", "accession\tnote\tscore"]);
     ok(&["table", "add", &a, "extra", &p("more.tsv"), "--replace", "--types", "score=real", "-q"]);
     assert_eq!(text_of(&["table", "schema", &a, "extra"]), "column\ttype\tmissing\naccession\ttext\t0\nnote\ttext\t0\nscore\treal\t0\n");
     assert_eq!(text_of(&["list", &a, "--where", "score > 5"]), "GCF_000000002.1\n");
-    assert_eq!(text_of(&["table", "export", &a, "metadata", "--columns", "accession,rep", "--no-header"]).lines().next(), Some("GCF_000000000.1\tt"));
+    assert!(text_of(&["table", "export", &a, "metadata", "--columns", "accession,rep", "--no-header"]).lines().any(|l| l == "GCF_000000000.1\tt"));
     let unused = text_of(&["info", &a]);
     assert!(line(&unused, "catalogues").contains("replaced or dropped tables"), "{unused}");
 
@@ -1121,7 +1140,7 @@ fn table_types_and_rows_of_removed_genomes() {
     assert!(log.contains("column big: numbers such as \"1234567890123456789\""), "{log}");
     let schema = text_of(&["table", "schema", &a, "metadata"]);
     assert!(schema.contains("completeness\ttext") && schema.contains("big\ttext"), "{schema}");
-    assert_eq!(text_of(&["table", "export", &a, "metadata", "--columns", "big", "--no-header"]).lines().next(), Some("1234567890123456789"), "every digit kept");
+    assert!(text_of(&["table", "export", &a, "metadata", "--columns", "big", "--no-header"]).lines().any(|l| l == "1234567890123456789"), "every digit kept");
     // with "unknown" read as missing the column is a number and compares as one
     let again = gcompress(&["table", "add", &a, "metadata", &p("meta.tsv"), "--replace", "--null", "unknown"]);
     assert!(!String::from_utf8_lossy(&again.stderr).contains("column completeness"), "{}", String::from_utf8_lossy(&again.stderr));
@@ -1271,4 +1290,70 @@ fn unreadable_inputs_stop_build_and_append() {
     assert_eq!(std::fs::read(&archive).unwrap(), before);
     // a dry run checks them too, before planning
     fails(&["append", &archive, "-g", &p("more.tsv"), "--dry-run", "-q"], "2 input file(s) cannot be read");
+}
+
+/// Review E10: `accession = x` is answered from an index, in `genomes` (all of it, or the
+/// genomes of `--taxon`) and in a stored table, and gives what a scan gives: under another
+/// collation, with `IN`, with a number or NULL, in a join; and a table's rows are stored in
+/// catalogue order.
+#[test]
+fn sql_accession_index_and_table_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let genomes = write_genomes(d, 0..9, "genomes.tsv");
+    let archive = p("a.gcz");
+    ok(&["build", "-g", &p("genomes.tsv"), "-o", &archive, "-q"]);
+    // the table in reverse order, with a row for a genome the archive does not have
+    let mut table = String::from("accession\tscore\n");
+    for (i, acc) in genomes.keys().enumerate().rev() {
+        table += &format!("{acc}\t{i}\n");
+    }
+    table += "GCF_999999999.1\t99\n";
+    std::fs::write(p("t.tsv"), table).unwrap();
+    ok(&["table", "add", &archive, "t", &p("t.tsv"), "-q"]);
+    let catalogue: Vec<String> = text_of(&["list", &archive, "--columns", "accession", "--no-header"]).lines().map(String::from).collect();
+    let exported: Vec<String> = text_of(&["table", "export", &archive, "t"]).lines().skip(1).map(|l| l.split('\t').next().unwrap().to_string()).collect();
+    assert_eq!(exported, catalogue, "rows in catalogue order");
+    let acc = &catalogue[4];
+    let q = |sql: &str| text_of(&["sql", &archive, sql]);
+    assert_eq!(q(&format!("SELECT accession FROM genomes WHERE accession = '{acc}'")), format!("accession\n{acc}\n"));
+    assert_eq!(q(&format!("SELECT accession FROM genomes WHERE accession = '{}' COLLATE NOCASE", acc.to_lowercase())), format!("accession\n{acc}\n"));
+    assert_eq!(q(&format!("SELECT accession FROM genomes WHERE accession = 'RS_{acc}'")), "accession\n");
+    assert_eq!(q("SELECT count(*) FROM genomes WHERE accession = 5 OR accession = NULL"), "count(*)\n0\n");
+    assert_eq!(q(&format!("SELECT count(*) FROM genomes WHERE accession IN ('{acc}', '{}', 'nope')", catalogue[0])), "count(*)\n2\n");
+    assert_eq!(q(&format!("SELECT score FROM t WHERE accession = '{acc}'")), q(&format!("SELECT score FROM t WHERE accession || '' = '{acc}'")));
+    let joined = q("SELECT g.accession, t.score, g.bases FROM genomes g JOIN t ON t.accession = g.accession ORDER BY 1");
+    let scanned = q("SELECT g.accession, t.score, g.bases FROM genomes g JOIN t ON t.accession || '' = g.accession || '' ORDER BY 1");
+    assert_eq!(joined, scanned);
+    assert_eq!(joined.lines().count(), 10);
+    // SELECT * gives every column of the view, preloaded
+    let star = q(&format!("SELECT * FROM genomes WHERE accession = '{acc}'"));
+    assert!(star.lines().next().unwrap().ends_with("\tscore") && star.lines().count() == 2, "{star}");
+    // the genomes of a taxon: the index of that selection
+    let in_taxon = text_of(&["list", &archive, "--taxon", "s__G1 alpha", "--where", &format!("accession = '{acc}'"), "--columns", "accession", "--no-header"]);
+    let alpha = text_of(&["list", &archive, "--taxon", "s__G1 alpha", "--columns", "accession", "--no-header"]);
+    assert_eq!(in_taxon, if alpha.lines().any(|l| l == acc) { format!("{acc}\n") } else { String::new() });
+    let other = alpha.lines().next().unwrap();
+    assert_eq!(text_of(&["list", &archive, "--taxon", "s__G1 alpha", "--where", &format!("accession = '{other}'"), "--columns", "accession", "--no-header"]), format!("{other}\n"));
+}
+
+/// Review U11: a query's temporary storage is held within the memory budget, and `--timeout`
+/// stops a query that runs on.
+#[test]
+fn sql_time_and_memory_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    write_genomes(d, 0..3, "genomes.tsv");
+    let archive = p("a.gcz");
+    ok(&["build", "-g", &p("genomes.tsv"), "-o", &archive, "-q"]);
+    let endless = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c";
+    let t = std::time::Instant::now();
+    fails(&["sql", &archive, endless, "--timeout", "0.5"], "time limit of 0.5 s");
+    assert!(t.elapsed().as_secs() < 30);
+    let big = "SELECT count(*) FROM (SELECT DISTINCT x FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 1000000) SELECT printf('%040d', x) AS x FROM c))";
+    fails(&["--max-memory", "20M", "sql", &archive, big], "more memory than the budget of 20 MB");
+    assert_eq!(text_of(&["--max-memory", "0", "sql", &archive, big]), "count(*)\n1000000\n");
+    fails(&["sql", &archive, "SELECT 1", "--timeout", "0"], "greater than 0");
 }

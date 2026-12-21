@@ -41,7 +41,7 @@ use xxhash_rust::xxh3::xxh3_64;
 pub const TABLE_MAGIC: &[u8; 4] = b"GCZT";
 const TABLE_VERSION: u8 = 1;
 /// zstd level of the column frames.
-const COLUMN_LEVEL: i32 = 19;
+const COLUMN_LEVEL: i32 = 17;
 /// Columns are encoded on this many threads at most: each holds a column and a zstd context,
 /// so memory grows with threads while time hardly does past this (R232's 1.2 GB table: 3.2 GB
 /// and 44 s on 8 threads, 4.2 GB and 35 s on 16, 7.0 GB and 33 s on 96).
@@ -1371,6 +1371,14 @@ pub fn encode_raw(name: &str, raw: &RawTable, types: &[(String, ColType)], in_ar
 
 /// [`encode_raw`], with `nulls` read as missing values besides [`NULL_SPELLINGS`].
 pub fn encode_raw_with(name: &str, raw: &RawTable, types: &[(String, ColType)], nulls: &[String], in_archive: &(dyn Fn(&str) -> bool + Sync), source: &str) -> Result<(NewTable, ImportReport)> {
+    encode_raw_ranked(name, raw, types, nulls, &|a| in_archive(a).then_some(0), source)
+}
+
+/// [`encode_raw_with`], with the rows stored in the order of `rank`: an accession's place in
+/// the catalogue, `None` for one that is not in the archive. Rows of equal rank keep their
+/// input order. In catalogue order a table compresses better (R232's metadata: 22% smaller)
+/// and a scan joined to the catalogue reads it in order (review E10).
+pub fn encode_raw_ranked(name: &str, raw: &RawTable, types: &[(String, ColType)], nulls: &[String], rank: &(dyn Fn(&str) -> Option<u64> + Sync), source: &str) -> Result<(NewTable, ImportReport)> {
     check_table_name(name)?;
     check_column_names(&raw.names)?;
     let null = |s: &str| is_null(s) || nulls.iter().any(|n| n == s);
@@ -1381,7 +1389,7 @@ pub fn encode_raw_with(name: &str, raw: &RawTable, types: &[(String, ColType)], 
     }
     let mut rep = ImportReport { rows_read: raw.rows, ..Default::default() };
     let mut seen: HashMap<&str, usize> = HashMap::with_capacity(raw.rows);
-    let mut keep: Vec<usize> = Vec::with_capacity(raw.rows);
+    let mut keep: Vec<(u64, usize)> = Vec::with_capacity(raw.rows);
     for r in 0..raw.rows {
         let a = raw.cols[0].get(r);
         if a.is_empty() {
@@ -1392,8 +1400,8 @@ pub fn encode_raw_with(name: &str, raw: &RawTable, types: &[(String, ColType)], 
             bail!("accession {a} appears twice: {} and {}", raw.origin(first), raw.origin(r));
         }
         seen.insert(a, r);
-        if in_archive(a) {
-            keep.push(r);
+        if let Some(k) = rank(a) {
+            keep.push((k, r));
         } else {
             rep.not_in_archive += 1;
         }
@@ -1407,6 +1415,8 @@ pub fn encode_raw_with(name: &str, raw: &RawTable, types: &[(String, ColType)], 
         }
     }
     drop(seen);
+    keep.sort_by_key(|&(k, _)| k);
+    let keep: Vec<usize> = keep.into_iter().map(|(_, r)| r).collect();
     // each column is typed, encoded and compressed in one go, so only a few are held at once
     // each column framed, with a note on its inferred type when that may surprise
     type Framed = ((ColumnInfo, Vec<u8>), Option<String>);

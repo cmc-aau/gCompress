@@ -47,6 +47,10 @@ name = "cli"
 required-features = ["cli", "sql"]
 
 [[test]]
+name = "python"
+required-features = ["cli", "sql"]
+
+[[test]]
 name = "stream"
 required-features = ["cli"]
 

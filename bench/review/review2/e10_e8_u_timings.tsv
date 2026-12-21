@@ -1,0 +1,16 @@
+# Second review E10, E8, U4, U6, U11: before (binary at 180f43d) and after, 96-thread machine, local XFS (/tmp)
+item	test	data	before	after	note
+E10	table add (bac120 + ar53 metadata, 1.19 GB TSV)	archive of R232's 901,340 accessions, tiny genomes	35.0 s, 4.2 GB peak	18.7 s, 3.6 GB peak	rows in catalogue order, zstd 17
+E10	archive size after table add	same	160.4 MB	126.1 MB	the table alone: 138.5 MB -> 109.1 MB (107.5 MB at zstd 19)
+E10	join genomes with metadata on accession, every genome	same	quadratic (review: about 37 h)	1.13 s	same rows, sorted, as table export before
+E10	SELECT * FROM genomes WHERE accession = 'GCF_000005845.2'	r232_reps.gcz	0.40 s	0.27 s
+E10	self-join of genomes on accession	r232_reps.gcz	quadratic	0.65 s
+E10	join of 2,903 genomes with metadata	Helicobacter set	1.43 s	0.02 s	same output
+E8	extract --all -O, flat	200,000 tiny genomes, R232 accessions	22.0 s	8.1 s	identical files
+E8	extract --all -O --nested	same	8.9 s	4.3 s	identical files
+U4	extract -O --nested --skip-existing, 20,000 of 200,000 files missing	same	-	1.24 s
+U4	extract -O --nested --skip-existing, all files there	same	-	0.25 s
+U6	list --list of 100,000 unknown accessions	r232_reps.gcz	100,000 log lines	11 lines, 0.30 s
+U6	list --sql "SELECT genus FROM genomes"	r232_reps.gcz	8.1 s, a line per row	0.74 s, an error
+U11	SELECT count(*) of DISTINCT over 3,000,000 40-byte strings	Helicobacter set	temporary file opened	none opened; 2.3 s, 179 MB	--max-memory 50M: error naming the budget
+U11	endless recursive query, --timeout 2	Helicobacter set	runs until killed	stopped after 2.0 s

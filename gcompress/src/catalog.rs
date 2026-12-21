@@ -580,6 +580,118 @@ impl Catalog {
     }
 }
 
+impl Catalog {
+    /// Taxa close to `query`, which matched no genome, for a "did you mean" (review U6): the
+    /// name in another case or without its rank prefix ("Escherichia coli" for
+    /// "s__Escherichia coli"), names that extend it with a GTDB suffix ("s__Helicobacter
+    /// pylori_C" for "s__Helicobacter pylori") or that it extends, and else names a few edits
+    /// away. A lineage ("d__Bacteria;p__…") is matched as far as it goes and its first rank
+    /// that matches nothing is suggested among the archive's names at that place. At most
+    /// `max`, with how many more there are.
+    pub fn suggest_taxa(&self, query: &str, max: usize) -> (Vec<String>, usize) {
+        let q = query.trim();
+        let comps: Vec<&str> = q.split(';').map(str::trim).collect();
+        // the names at the first rank of the lineage that matches nothing, under its matched prefix
+        let mut prefix = 0;
+        while prefix + 1 < comps.len() && self.taxa.iter().any(|t| taxon_matches(t, &comps[..=prefix].join(";"))) {
+            prefix += 1;
+        }
+        let head = comps[..prefix].join(";");
+        let mut names: Vec<&str> = if comps.len() == 1 {
+            self.taxa.iter().flat_map(|t| t.split(';')).collect()
+        } else {
+            self.taxa.iter().filter(|t| head.is_empty() || taxon_matches(t, &head)).filter_map(|t| t.split(';').nth(prefix)).collect()
+        };
+        names.sort_unstable();
+        names.dedup();
+        let want = comps[prefix];
+        let lower = want.to_lowercase();
+        fn bare(n: &str) -> &str {
+            n.split_once("__").map_or(n, |(_, b)| b)
+        }
+        let mut near: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| {
+                let nl = n.to_lowercase();
+                // a GTDB suffix: "_A", "_C", "_12345"
+                let extends = |long: &str, short: &str| long.strip_prefix(short).and_then(|r| r.strip_prefix('_')).is_some_and(|r| !r.is_empty() && r.chars().all(char::is_alphanumeric));
+                nl == lower || bare(&nl) == lower || extends(&nl, &lower) || extends(bare(&nl), &lower) || extends(&lower, &nl)
+            })
+            .collect();
+        if near.is_empty() {
+            // a few edits away, among names of the same rank when the query gives one
+            let rank = want.split_once("__").map(|(r, _)| r);
+            let pool = names.iter().copied().filter(|n| rank.is_none_or(|r| n.split_once("__").is_some_and(|(nr, _)| nr == r)));
+            let close = crate::table::closest(want, pool);
+            near = close.iter().filter_map(|c| names.iter().copied().find(|n| n == c)).collect();
+        }
+        let more = near.len().saturating_sub(max);
+        let full = |n: &str| if head.is_empty() { n.to_string() } else { format!("{head};{n}") };
+        (near.into_iter().take(max).map(full).collect(), more)
+    }
+
+    /// "No genomes in taxon 'q'", with what it may have meant.
+    pub fn taxon_miss(&self, query: &str) -> String {
+        let (near, more) = self.suggest_taxa(query, 5);
+        format!("no genomes in taxon '{}'{}", query.trim(), did_you_mean(&near, more))
+    }
+
+    /// "Accession not in the archive: a", with what each may have meant; `None` past the
+    /// first [`MISSES_SHOWN`], which a count stands for.
+    pub fn accession_misses(&self, missing: &[String]) -> Vec<String> {
+        let shown: Vec<&str> = missing.iter().take(MISSES_SHOWN).map(String::as_str).collect();
+        let mut out: Vec<String> = shown.iter().zip(self.suggest_accessions(&shown)).map(|(a, near)| format!("accession not in the archive: {a}{}", did_you_mean(&near, 0))).collect();
+        if missing.len() > MISSES_SHOWN {
+            out.push(format!("... and {} more accessions not in the archive", crate::progress::commas((missing.len() - MISSES_SHOWN) as u64)));
+        }
+        out
+    }
+
+    /// Accessions of the archive that `acc` (not in it) may have meant: the same assembly with
+    /// another version, or its GenBank/RefSeq twin (GCA_ for GCF_, or the reverse). One
+    /// list per accession, built from one pass over the catalogue.
+    pub fn suggest_accessions(&self, accs: &[&str]) -> Vec<Vec<String>> {
+        // the assembly's number, without its GCA_/GCF_ and its version
+        fn number(a: &str) -> Option<&str> {
+            let (_, rest) = normalize_accession(a).split_once('_')?;
+            Some(rest.split('.').next().unwrap_or(rest))
+        }
+        let upper: Vec<String> = accs.iter().map(|a| a.trim().to_ascii_uppercase()).collect();
+        let mut wanted: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, a) in upper.iter().enumerate() {
+            if let Some(n) = number(a) {
+                wanted.entry(n).or_default().push(i);
+            }
+        }
+        let mut out = vec![Vec::new(); accs.len()];
+        if wanted.is_empty() {
+            return out;
+        }
+        for g in &self.genomes {
+            for &i in number(&g.accession).and_then(|n| wanted.get(n)).into_iter().flatten() {
+                if out[i].len() < 3 {
+                    out[i].push(g.accession.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// How many accessions not in the archive are named one by one.
+pub const MISSES_SHOWN: usize = 10;
+
+/// "; did you mean a, b or c (and N more)?", or nothing.
+pub fn did_you_mean(near: &[String], more: usize) -> String {
+    let more = if more > 0 { format!(" (and {more} more)") } else { String::new() };
+    match near {
+        [] => String::new(),
+        [one] => format!("; did you mean '{one}'{more}?"),
+        [rest @ .., last] => format!("; did you mean {} or '{last}'{more}?", rest.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ")),
+    }
+}
+
 pub fn taxon_matches(taxonomy: &str, query: &str) -> bool {
     if query.contains(';') {
         taxonomy == query || (taxonomy.starts_with(query) && taxonomy.as_bytes().get(query.len()) == Some(&b';'))
@@ -658,6 +770,23 @@ mod tests {
         assert_eq!(d.genomes_in_taxon("f__F"), vec![0, 1]);
         assert_eq!(d.genomes_in_taxon("d__Bacteria;p__P;c__C;o__O;f__F;g__Escherichia"), vec![0]);
         assert_eq!(d.genomes_in_taxon("d__Bacteria;p__P;c__C;o__O;f__F;g__Esch"), Vec::<u32>::new());
+        // review U6: what a miss may have meant
+        let near = |q: &str| d.suggest_taxa(q, 5).0;
+        assert_eq!(near("Escherichia coli"), ["s__Escherichia coli"]);
+        assert_eq!(near("s__escherichia coli"), ["s__Escherichia coli"]);
+        assert_eq!(near("g__Escherichia_B"), ["g__Escherichia"]);
+        assert_eq!(near("g__Escherichi"), ["g__Escherichia", "g__Escherichia_A"]);
+        assert_eq!(near("Escherichia"), ["g__Escherichia", "g__Escherichia_A"]);
+        assert_eq!(near("d__Bacteria;p__P;c__C;o__O;f__F;g__Esch"), ["d__Bacteria;p__P;c__C;o__O;f__F;g__Escherichia", "d__Bacteria;p__P;c__C;o__O;f__F;g__Escherichia_A"]);
+        assert_eq!(near("d__Bacteria;p__Q"), ["d__Bacteria;p__P"]);
+        assert!(near("s__Zzzzqqq").is_empty());
+        assert_eq!(d.taxon_miss("g__Escherichi"), "no genomes in taxon 'g__Escherichi'; did you mean 'g__Escherichia' or 'g__Escherichia_A'?");
+        assert_eq!(d.suggest_accessions(&["GCF_1", "GCF_1.2", "RS_GCA_1.1", "gca_2.1", "GCF_3.1", "nonsense"]), [vec!["GCF_1.1".to_string()], vec!["GCF_1.1".into()], vec!["GCF_1.1".into()], vec!["GCA_2.1".into()], vec![], vec![]]);
+        let many: Vec<String> = (0..25).map(|i| format!("GCF_{i}.9")).collect();
+        let lines = d.accession_misses(&many);
+        assert_eq!(lines.len(), MISSES_SHOWN + 1);
+        assert_eq!(lines[1], "accession not in the archive: GCF_1.9; did you mean 'GCF_1.1'?");
+        assert_eq!(lines[MISSES_SHOWN], "... and 15 more accessions not in the archive");
         assert_eq!(normalize_accession("RS_GCF_1.1"), "GCF_1.1");
         assert_eq!(nested_dir("GCF_000005845.2").as_deref(), Some("GCF/000/005/845"));
         assert_eq!(nested_dir("GCA_963974225.1").as_deref(), Some("GCA/963/974/225"));

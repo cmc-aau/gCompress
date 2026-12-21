@@ -1,4 +1,5 @@
-//! Temporary files to remove when the process is stopped by Ctrl-C, SIGTERM or SIGHUP.
+//! Temporary files (and directories) to remove when the process is stopped by Ctrl-C, SIGTERM
+//! or SIGHUP.
 //!
 //! [`on_signals`] starts one thread that waits for those signals. When one arrives, that thread
 //! removes the files registered with [`register`] and exits with status 128 + the signal number.
@@ -15,8 +16,8 @@ static PENDING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 #[must_use]
 pub struct TempFile(PathBuf);
 
-/// Register `path` as a temporary file until the returned guard is dropped (after the file is
-/// renamed or removed).
+/// Register `path` as a temporary file, or an empty directory for them, until the returned
+/// guard is dropped (after the file is renamed or removed).
 pub fn register(path: &Path) -> TempFile {
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf());
     TempFile(path.to_path_buf())
@@ -37,11 +38,17 @@ pub fn on_signals() {
     let _ = std::thread::Builder::new().name("gcompress-signals".into()).spawn(move || {
         if let Some(sig) = signals.forever().next() {
             let paths = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
-            for p in &paths {
-                let _ = std::fs::remove_file(p);
+            // the files in a directory sort after it: remove them first
+            let mut files = 0;
+            for p in paths.iter().rev() {
+                if std::fs::remove_file(p).is_ok() {
+                    files += 1;
+                } else {
+                    let _ = std::fs::remove_dir(p);
+                }
             }
-            if !paths.is_empty() {
-                eprintln!("Stopped by signal {sig}; removed {} temporary file{}.", paths.len(), if paths.len() == 1 { "" } else { "s" });
+            if files > 0 {
+                eprintln!("Stopped by signal {sig}; removed {files} temporary file{}.", if files == 1 { "" } else { "s" });
             }
             std::process::exit(128 + sig);
         }

@@ -1,10 +1,13 @@
 """Checks of the gcompress Python module against the command-line tool.
 
-    python tests/test_gcompress.py ARCHIVE GCOMPRESS_BINARY
+    python tests/test_gcompress.py [ARCHIVE GCOMPRESS_BINARY]
 
-ARCHIVE is any gCompress archive; the binary is used to produce the expected output.
+ARCHIVE is any gCompress archive; the binary is used to produce the expected output. Without
+arguments the crate's fixture (tests/data/fixture.gcz) and target/release/gcompress are used.
+`GCOMPRESS_PYTHON=python cargo test --release --test python` runs this from cargo.
 """
 import hashlib
+import os
 import subprocess
 import sys
 
@@ -42,13 +45,34 @@ def main(path, binary):
     assert hashlib.md5(fasta).hexdigest() == entries[at][5]
     assert fasta == cli(binary, "extract", path, "--genome", first, "-c")
     assert ar.get("RS_" + first) == fasta, "GTDB prefixes are accepted"
-    for call in (lambda: ar.get("GCF_999999999.9"), lambda: ar.taxonomy("nope"), lambda: ar.genomes(accessions=["nope"]), lambda: ar.contigs("nope")):
+    for call in (lambda: ar.get("GCF_999999999.9"), lambda: ar.taxonomy("nope"), lambda: ar.genomes(accessions=["nope"]), lambda: ar.contigs("nope"), lambda: ar.accessions(taxon="g__No_such_genus"), lambda: ar.genomes(taxon="s__No such")):
         try:
             call()
         except KeyError:
             pass
         else:
-            raise AssertionError("a missing accession must raise KeyError")
+            raise AssertionError("a missing accession or taxon must raise KeyError")
+    # what a miss may have meant: another version of the accession, the taxon in another case
+    base = first.rsplit(".", 1)[0]
+    try:
+        ar.get(base)
+    except KeyError as e:
+        assert f"did you mean '{first}'" in str(e), e
+    else:
+        raise AssertionError("an accession without its version is not in the archive")
+    try:
+        ar.accessions(taxon=taxonomy.split(";")[-1].lower())
+    except KeyError as e:
+        assert "did you mean" in str(e), e
+    else:
+        if taxonomy.split(";")[-1] != taxonomy.split(";")[-1].lower():
+            raise AssertionError("a taxon in the wrong case matches nothing")
+    try:
+        ar.genomes(accessions=first)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("accessions= must not take one str")
 
     # a taxon: every genome once, each with the MD5 the catalogue records
     species = taxonomy.split(";")[-1]
@@ -62,6 +86,8 @@ def main(path, binary):
     assert seen == set(in_species)
     some = [e[0] for e in entries[:: max(1, len(entries) // 7)]]
     assert sorted(a for a, _, _ in ar.genomes(accessions=some + some[:1])) == sorted(some)
+    assert sorted(a for a, _, _ in ar.genomes(accessions=set(some))) == sorted(some)
+    assert sorted(a for a, _, _ in ar.genomes(accessions=(a for a in some))) == sorted(some)
     it = ar.genomes()  # everything; stop early
     assert next(it)[0] in md5
     del it
@@ -100,7 +126,32 @@ def main(path, binary):
         pass
     else:
         raise AssertionError("a missing file must raise OSError")
+    check_close(path, first)
     print(f"ok: {len(ar)} genomes, {len(in_species)} in {species}, {len(contigs)} contigs in {first}")
+
+
+def check_close(path, first):
+    """`with` and close(): a closed archive refuses every call; an iterator already made runs on."""
+    with gcompress.Archive(path) as ar:
+        assert first in ar
+        it = ar.genomes()
+    assert "closed" in repr(ar)
+    for call in (lambda: len(ar), lambda: ar.get(first), lambda: first in ar, lambda: ar.accessions(), lambda: ar.tables, lambda: ar.sql("SELECT 1")):
+        try:
+            call()
+        except ValueError as e:
+            assert "closed" in str(e), e
+        else:
+            raise AssertionError("a closed archive must raise ValueError")
+    assert sum(1 for _ in it) > 0
+    ar.close()
+    try:
+        with ar:
+            pass
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a closed archive cannot be entered again")
 
 
 def check_genes(ar, path, binary):
@@ -160,6 +211,12 @@ def check_tables(ar, path, binary):
     lines = cli(binary, "sql", path, q).decode().splitlines()
     assert r.columns == lines[0].split("\t") and len(r) == len(lines) - 1
     assert ["\t".join(map(str, row)) for row in zip(*(r[c] for c in r.columns))] == lines[1:]
+    try:
+        ar.sql("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c", timeout=0.2)
+    except ValueError as e:
+        assert "time limit" in str(e), e
+    else:
+        raise AssertionError("a query past its timeout must raise ValueError")
     for bad in ("SELECT nothing FROM genomes", "DELETE FROM genomes", "SELECT 1; SELECT 2"):
         try:
             ar.sql(bad)
@@ -171,4 +228,8 @@ def check_tables(ar, path, binary):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    if len(sys.argv) == 3:
+        main(sys.argv[1], sys.argv[2])
+    else:
+        crate = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+        main(os.path.join(crate, "tests", "data", "fixture.gcz"), os.path.join(crate, "target", "release", "gcompress"))

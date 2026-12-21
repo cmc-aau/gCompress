@@ -49,6 +49,7 @@ gcompress subset gtdb.gcz --taxon g__Escherichia -o esch.gcz   # new archive wit
 gcompress -t 64 extract gtdb.gcz --all -O out/                 # one <accession>.fna per genome
 gcompress extract gtdb.gcz --all --gzip 6 -O out/              # ... as .fna.gz
 gcompress extract gtdb.gcz --all -O out/ --nested              # out/GCF/000/005/845/GCF_000005845.2.fna
+gcompress extract gtdb.gcz --all -O out/ --skip-existing       # resume: only genomes whose files are missing
 gcompress extract gtdb.gcz --taxon g__Escherichia -c > esch.fna
 gcompress extract gtdb.gcz --taxon g__Escherichia -c --gzip 6 > esch.fna.gz   # one gzip member per genome
 gcompress extract gtdb.gcz --taxon g__Escherichia --tar | tar -xf - -C out/   # tar stream, one member per genome
@@ -89,7 +90,11 @@ gcompress completions bash > ~/.local/share/bash-completion/completions/gcompres
 Taxon queries match one rank exactly (`g__Escherichia`, `s__Escherichia coli`) or a `;`-separated
 prefix of the full taxonomy string. Accessions may carry GTDB's `RS_`/`GB_` prefixes.
 A requested accession that is missing, or a taxon with no genomes, gives a warning and exit code 1;
-whatever else was selected is still extracted. List files (`--list`, `--remove`, `--order`) hold
+whatever else was selected is still extracted. The warning says what may have been meant: the
+taxon in another case, with its rank prefix or a GTDB suffix (`s__Helicobacter pylori_C` for
+`s__Helicobacter pylori`), or a few letters away; the accession with another version or as its
+GenBank/RefSeq twin. Ten missing accessions are named, and a count stands for the rest. A `--sql`
+query none of whose first-column values is an accession is an error. List files (`--list`, `--remove`, `--order`) hold
 one accession per line in the first tab-separated column; blank lines and lines starting with `#`
 are skipped. An `append` with nothing to add, remove, reclassify or set leaves the archive untouched.
 
@@ -102,9 +107,20 @@ decoded from its pack and checked first.
 
 `extract -O` puts every file in one directory, which is 901,341 files for all of GTDB R232.
 `--nested` files each genome under directories made from its accession, as on the NCBI genomes
-FTP site (`GCF_000005845.2` goes to `GCF/000/005/845/`), so no directory holds more than a
-thousand assemblies. An accession of any other form stays at the top of the output directory.
-With `--tar`, `--nested` gives the members the same paths, so `tar -x` recreates the layout.
+FTP site (`GCF_000005845.2` goes to `GCF/000/005/845/`), so no directory has more than a
+thousand entries; the last level holds the versions of one assembly. A directory is made when
+its first file is written. An accession of any other form stays at the top of the output
+directory. With `--tar`, `--nested` gives the members the same paths, so `tar -x` recreates the
+layout.
+
+Each file is written under a temporary name in a directory of the writing thread's own
+(`OUT/.gcompress-PID.tmp/`, removed at the end, and on Ctrl-C) and renamed into place when
+complete, so a file with its final name is always whole, and writers do not queue on one
+directory: 200,000 small genomes take 8.1 s into one directory and 4.3 s with `--nested` (22.0
+and 8.9 s with the temporary files beside their final ones). An output directory that already
+has files gets a warning, as files of the same names are replaced. `--skip-existing` keeps
+them instead and extracts only the genomes whose files (all those `--files` asks for) are not
+all there, which resumes a stopped extract; a pack with nothing to write is not decoded.
 
 `append --dry-run` plans the update and stops. It prints one tab-separated line per genome:
 `add` with its taxonomy, the pack it would go to and that pack's reference pack; `restore` with
@@ -180,7 +196,9 @@ gcompress table schema gtdb.gcz [NAME | genomes] [--summary]
   or zstd. Several files are stacked by column name, so GTDB's bacterial and archaeal files
   become one table. One row per genome, keyed by the column `--key` names (default `accession`,
   else the first column); `RS_`/`GB_` prefixes are dropped. Rows for genomes not in the archive
-  are left out with a warning; duplicate keys are an error.
+  are left out with a warning; duplicate keys are an error. Rows are stored in the catalogue's
+  order of genomes, whatever the file's, which makes R232's metadata 22% smaller than in GTDB's
+  order; `table export` writes them in that order.
 - Types are inferred: integer, real, boolean (`t`/`f`, `true`/`false`, `yes`/`no`, ...), date
   (`YYYY-MM-DD`), else text. Empty cells, `none`, `NA` and `N/A` are missing values, and
   `--null VALUE` adds another spelling (e.g. `--null unknown`). `--types col=TYPE` sets a
@@ -225,9 +243,13 @@ gcompress extract gtdb.gcz --tar -c --sql "
 ```
 
 A query can only read: it cannot attach or write a file, change a setting or load an
-extension. Only the columns a query names are read and decoded. On GTDB R232 (901,341 genomes, a
-113-column table of 138.5 MB) a `--where` takes 0.4–0.65 s for the whole command, and a window
-function over every genome 2.5 s. The SQL support can be left out of a build with
+extension. Its sorts and temporary tables are held in memory, within the memory budget
+(`--max-memory`), and `sql --timeout SECONDS` stops one that runs too long. Only the columns a
+query names are read and decoded (all of them, in parallel, for `SELECT *`). `accession = ...`
+is looked up in an index, in `genomes` and in every table, so a join on the accession takes
+about a second over all of R232. On GTDB R232 (901,341 genomes, a 113-column table of 109 MB)
+a `--where` takes 0.4–0.65 s for the whole command, and a window function over every genome
+2.5 s. The SQL support can be left out of a build with
 `cargo build --release --no-default-features` (tables still work; `--where`, `--sql` and `sql`
 do not).
 
@@ -335,7 +357,8 @@ takes about 2.3 bytes per base for a pack of one species and 3.5 for a pooled pa
 2 Gbp pack needs 5 to 7 GB; decoding takes a little over the size of the pack's FASTA text.
 gCompress estimates this for each pack and starts a pack only while the estimates of the packs
 in progress fit in a budget: 80% of the memory available when it starts (the smaller of the
-kernel's `MemAvailable` and the limit of the process's control group), or `--max-memory SIZE`
+kernel's `MemAvailable` and the lowest memory limit of the process's control group and the
+groups above it: a Slurm job's or a systemd unit's limit, cgroup v1 or v2), or `--max-memory SIZE`
 (`64G`, `800M`; `0` for no limit). A pack that exceeds the budget on its own still runs, alone.
 The budget is a plan, not an enforced limit: the estimates are measured averages.
 

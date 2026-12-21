@@ -19,7 +19,7 @@
 
 use gcompress_core::archive::{Archive as Core, GenomeStream, Region};
 use gcompress_core::table::{format_date, Cell, GenomeView, LoadedTable};
-use pyo3::exceptions::{PyIOError, PyKeyError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyIOError, PyKeyError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString, PyTuple};
 use std::collections::HashMap;
@@ -66,40 +66,90 @@ fn pool() -> PyResult<Arc<rayon::ThreadPool>> {
 }
 
 /// Run `f` on the module's thread pool without the interpreter lock (on rayon's global pool if
-/// no thread can be started).
-fn work<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
-    match pool() {
-        Ok(pool) => py.detach(|| pool.install(f)),
-        Err(_) => py.detach(f),
-    }
+/// no thread can be started). A panic, a bug in gCompress, becomes a RuntimeError, which
+/// `except Exception` catches (pyo3's PanicException is not an Exception).
+fn work<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> PyResult<T> {
+    let f = std::panic::AssertUnwindSafe(f);
+    let run = move || std::panic::catch_unwind(f);
+    let r = match pool() {
+        Ok(pool) => py.detach(|| pool.install(run)),
+        Err(_) => py.detach(run),
+    };
+    r.map_err(|p| {
+        let what = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "a panic".into());
+        PyRuntimeError::new_err(format!("internal error in gcompress (please report it): {what}"))
+    })
 }
+
+/// A list of accessions from any iterable of str (a list, a set, a tuple, a pandas column);
+/// a single str is refused, as it would be read as its letters.
+fn accession_list(obj: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+    if obj.is_instance_of::<PyString>() {
+        return Err(PyTypeError::new_err("accessions must be a list or set of accessions, not one str"));
+    }
+    obj.try_iter()?.map(|a| a?.extract::<String>()).collect()
+}
+
+/// A row of `Archive.entries`: accession, taxonomy, FASTA bytes, contigs, bases, MD5.
+type Entry = (String, String, u64, u32, u64, String);
 
 /// A gCompress archive, opened for reading.
 #[pyclass(module = "gcompress")]
 struct Archive {
-    inner: Arc<Core>,
+    /// `None` once closed.
+    inner: Option<Arc<Core>>,
     path: String,
     /// The catalogue joined with the tables, loaded on the first query.
     view: OnceLock<Arc<GenomeView>>,
 }
 
 impl Archive {
+    fn core(&self) -> PyResult<&Arc<Core>> {
+        self.inner.as_ref().ok_or_else(|| PyValueError::new_err(format!("the archive {} is closed", self.path)))
+    }
+
+    /// Genome ids of `taxon`; a KeyError, with what it may have meant, if it has none.
+    fn taxon_ids(&self, taxon: &str) -> PyResult<Vec<u32>> {
+        let c = &self.core()?.catalog;
+        let ids = c.genomes_in_taxon(taxon);
+        if ids.is_empty() {
+            return Err(PyKeyError::new_err(c.taxon_miss(taxon)));
+        }
+        Ok(ids)
+    }
+
+    /// Genome ids of `accessions`; a KeyError naming those not in the archive, with what they
+    /// may have meant.
+    fn accession_ids(&self, accessions: &[String]) -> PyResult<Vec<u32>> {
+        let core = self.core()?;
+        let (ids, missing) = core.resolve_accessions(accessions.iter().map(|s| s.as_str()));
+        if !missing.is_empty() {
+            return Err(PyKeyError::new_err(core.catalog.accession_misses(&missing).join("; ")));
+        }
+        Ok(ids)
+    }
+
     fn id(&self, accession: &str) -> PyResult<u32> {
-        self.inner.lookup(&[accession])[0].ok_or_else(|| PyKeyError::new_err(format!("accession not in archive: {accession}")))
+        let core = self.core()?;
+        core.lookup(&[accession])[0].ok_or_else(|| {
+            let near = core.catalog.suggest_accessions(&[accession]).remove(0);
+            PyKeyError::new_err(format!("accession not in the archive: {accession}{}", gcompress_core::catalog::did_you_mean(&near, 0)))
+        })
     }
 
     fn view(&self, py: Python<'_>) -> PyResult<Arc<GenomeView>> {
         if let Some(v) = self.view.get() {
             return Ok(v.clone());
         }
-        let v = work(py, || GenomeView::new(self.inner.clone())).map_err(runtime)?;
+        let core = self.core()?.clone();
+        let v = work(py, || GenomeView::new(core))?.map_err(runtime)?;
         Ok(self.view.get_or_init(|| Arc::new(v)).clone())
     }
 
     /// The genomes of `ids` (all when `None`) for which the SQL expression `expr` is true.
     fn ids_where(&self, py: Python<'_>, ids: Option<Vec<u32>>, expr: &str) -> PyResult<Vec<u32>> {
         let view = self.view(py)?;
-        let mut found = work(py, || gcompress_core::sql::Sql::open(view, ids).and_then(|s| s.ids_where(expr))).map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+        let mut found = work(py, || gcompress_core::sql::Sql::open(view, ids).and_then(|s| s.ids_where(expr)))?.map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         found.sort_unstable();
         Ok(found)
     }
@@ -150,7 +200,7 @@ impl Table {
     fn column_list(&self, py: Python<'_>, i: usize) -> PyResult<Vec<Py<PyAny>>> {
         match &self.data {
             TableData::Stored(t) => {
-                let c = work(py, || t.column(i)).map_err(runtime)?;
+                let c = work(py, || t.column(i))?.map_err(runtime)?;
                 t.live_rows().iter().map(|&r| cell_to_py(py, c.cell(r as usize))).collect()
             }
             TableData::Result(cols) => cols[i]
@@ -174,7 +224,7 @@ impl Table {
             None => (0..self.names.len()).collect(),
         };
         if let TableData::Stored(t) = &self.data {
-            work(py, || t.preload(&idx)).map_err(runtime)?;
+            work(py, || t.preload(&idx))?.map_err(runtime)?;
         }
         let d = PyDict::new(py);
         for i in idx {
@@ -234,32 +284,59 @@ impl Table {
 #[pymethods]
 impl Archive {
     /// Open `path` (a str or a path-like object). `max_memory` (bytes) limits how many packs are decoded at once by their
-    /// estimated memory; by default a pack is decoded on every thread.
+    /// estimated memory: by default 80% of the memory available to the process (its control
+    /// group's limit, under Slurm or systemd, if lower than the machine's free memory), as on
+    /// the command line; 0 sets no limit.
     #[new]
     #[pyo3(signature = (path, max_memory=None))]
     fn new(py: Python<'_>, path: std::path::PathBuf, max_memory: Option<u64>) -> PyResult<Self> {
         // reading the catalogue runs on the thread pool too
-        let mut ar = work(py, || Core::open(&path)).map_err(|e| PyIOError::new_err(format!("{e:#}")))?;
-        ar.max_memory = max_memory.filter(|&m| m > 0);
-        Ok(Archive { inner: Arc::new(ar), path: path.display().to_string(), view: OnceLock::new() })
+        let mut ar = work(py, || Core::open(&path))?.map_err(|e| PyIOError::new_err(format!("{e:#}")))?;
+        ar.max_memory = match max_memory {
+            None => gcompress_core::sysmem::default_budget(),
+            Some(m) => Some(m).filter(|&m| m > 0),
+        };
+        Ok(Archive { inner: Some(Arc::new(ar)), path: path.display().to_string(), view: OnceLock::new() })
     }
 
-    fn __len__(&self) -> usize {
-        self.inner.catalog.genomes.len()
+    fn __len__(&self) -> PyResult<usize> {
+        Ok(self.core()?.catalog.genomes.len())
     }
 
-    fn __contains__(&self, accession: &str) -> bool {
-        self.inner.lookup(&[accession])[0].is_some()
+    fn __contains__(&self, accession: &str) -> PyResult<bool> {
+        Ok(self.core()?.lookup(&[accession])[0].is_some())
     }
 
     fn __repr__(&self) -> String {
-        format!("gcompress.Archive({:?}, {} genomes)", self.path, self.inner.catalog.genomes.len())
+        match &self.inner {
+            Some(c) => format!("gcompress.Archive({:?}, {} genomes)", self.path, c.catalog.genomes.len()),
+            None => format!("gcompress.Archive({:?}, closed)", self.path),
+        }
+    }
+
+    /// Close the archive: its file and catalogue are let go of (an iterator from `genomes()`
+    /// keeps them until it ends). Any later call raises ValueError. Closing twice is allowed.
+    fn close(&mut self) {
+        self.inner = None;
+        self.view = OnceLock::new();
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
+        slf.core()?;
+        Ok(slf)
+    }
+
+    /// `with gcompress.Archive(path) as ar:` closes the archive at the end of the block.
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&mut self, _args: &Bound<'_, PyTuple>) -> bool {
+        self.close();
+        false
     }
 
     /// Key/value pairs recorded with `build --meta` or `append --meta`.
     #[getter]
-    fn metadata(&self) -> HashMap<String, String> {
-        self.inner.catalog.meta.iter().cloned().collect()
+    fn metadata(&self) -> PyResult<HashMap<String, String>> {
+        Ok(self.core()?.catalog.meta.iter().cloned().collect())
     }
 
     /// Accessions of all genomes, or of those in `taxon` (e.g. "g__Escherichia"), and of
@@ -267,8 +344,8 @@ impl Archive {
     /// catalogue or of the archive's tables, e.g. "checkm2_completeness >= 95").
     #[pyo3(signature = (taxon=None, r#where=None))]
     fn accessions(&self, py: Python<'_>, taxon: Option<&str>, r#where: Option<&str>) -> PyResult<Vec<String>> {
-        let c = &self.inner.catalog;
-        let mut ids: Option<Vec<u32>> = taxon.map(|t| c.genomes_in_taxon(t));
+        let c = &self.core()?.catalog;
+        let mut ids: Option<Vec<u32>> = taxon.map(|t| self.taxon_ids(t)).transpose()?;
         if let Some(w) = r#where {
             ids = Some(self.ids_where(py, ids, w)?);
         }
@@ -280,25 +357,30 @@ impl Archive {
 
     /// Names of the tables of metadata in the archive.
     #[getter]
-    fn tables(&self) -> Vec<String> {
-        self.inner.catalog.tables.iter().map(|t| t.name.clone()).collect()
+    fn tables(&self) -> PyResult<Vec<String>> {
+        Ok(self.core()?.catalog.tables.iter().map(|t| t.name.clone()).collect())
     }
 
     /// A stored table of metadata, by name. Its columns are decoded when first used.
     fn table(&self, py: Python<'_>, name: &str) -> PyResult<Table> {
-        let Some(e) = self.inner.catalog.tables.iter().find(|t| t.name == name) else {
-            return Err(PyKeyError::new_err(format!("no table {name:?} (tables: {})", self.tables().join(", "))));
+        let Some(e) = self.core()?.catalog.tables.iter().find(|t| t.name == name) else {
+            return Err(PyKeyError::new_err(format!("no table {name:?} (tables: {})", self.tables()?.join(", "))));
         };
-        let t = work(py, || LoadedTable::load(&self.inner, e)).map_err(runtime)?;
+        let core = self.core()?;
+        let t = work(py, || LoadedTable::load(core, e))?.map_err(runtime)?;
         Ok(Table { names: t.names(), rows: t.live_rows().len(), label: format!("table {name}"), data: TableData::Stored(Arc::new(t)) })
     }
 
     /// Run an SQL query: `genomes` has a row per genome with the catalogue's columns and every
     /// table's, and each table is there by its own name. Returns a Table of the result.
-    fn sql(&self, py: Python<'_>, query: &str) -> PyResult<Table> {
+    /// `timeout` (seconds) stops a query that runs longer.
+    #[pyo3(signature = (query, timeout=None))]
+    fn sql(&self, py: Python<'_>, query: &str, timeout: Option<f64>) -> PyResult<Table> {
         let view = self.view(py)?;
+        let timeout = timeout.map(|t| if t.is_finite() && t > 0.0 && t < 1e9 { Ok(std::time::Duration::from_secs_f64(t)) } else { Err(PyValueError::new_err("timeout must be a number of seconds greater than 0")) }).transpose()?;
         let (names, cols) = work(py, || -> anyhow::Result<(Vec<String>, Vec<Vec<SqlValue>>)> {
-                let sql = gcompress_core::sql::Sql::open(view, None)?;
+                let mut sql = gcompress_core::sql::Sql::open(view, None)?;
+                sql.set_timeout(timeout);
                 let mut names = Vec::new();
                 let mut cols: Vec<Vec<SqlValue>> = Vec::new();
                 sql.query(
@@ -324,7 +406,7 @@ impl Archive {
                 )?;
                 cols.resize_with(names.len(), Vec::new);
                 Ok((names, cols))
-            })
+            })?
             .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         let rows = cols.first().map_or(0, |c| c.len());
         Ok(Table { names, rows, label: "query result".into(), data: TableData::Result(cols) })
@@ -333,25 +415,26 @@ impl Archive {
     /// One tuple per genome (all, or those in `taxon`): accession, taxonomy, size of the
     /// FASTA file in bytes, number of contigs, number of bases, MD5 of the file (hex).
     #[pyo3(signature = (taxon=None))]
-    fn entries(&self, taxon: Option<&str>) -> Vec<(String, String, u64, u32, u64, String)> {
-        let c = &self.inner.catalog;
+    fn entries(&self, taxon: Option<&str>) -> PyResult<Vec<Entry>> {
+        let c = &self.core()?.catalog;
         let ids: Vec<u32> = match taxon {
-            Some(t) => c.genomes_in_taxon(t),
+            Some(t) => self.taxon_ids(t)?,
             None => (0..c.genomes.len() as u32).collect(),
         };
-        ids.into_iter()
+        Ok(ids
+            .into_iter()
             .map(|id| {
                 let g = &c.genomes[id as usize];
                 let md5: String = g.md5.iter().map(|b| format!("{b:02x}")).collect();
                 (g.accession.clone(), c.taxa[g.taxon as usize].clone(), g.raw_size, g.n_records, g.seq_len, md5)
             })
-            .collect()
+            .collect())
     }
 
     /// Names of the gene sets in the archive.
     #[getter]
-    fn gene_sets(&self) -> Vec<String> {
-        self.inner.catalog.gene_sets.iter().map(|s| s.name.clone()).collect()
+    fn gene_sets(&self) -> PyResult<Vec<String>> {
+        Ok(self.core()?.catalog.gene_sets.iter().map(|s| s.name.clone()).collect())
     }
 
     /// One of a genome's gene files as text, rebuilt from its stored genes and its sequence:
@@ -369,7 +452,8 @@ impl Archive {
             _ => return Err(PyValueError::new_err(format!("kind must be gff, genes or proteins, not {kind:?}"))),
         };
         self.id(accession)?;
-        let f = work(py, || self.inner.gene_files(accession, set, want)).map_err(runtime)?;
+        let core = self.core()?;
+        let f = work(py, || core.gene_files(accession, set, want))?.map_err(runtime)?;
         let text = match kind {
             "gff" => f.gff,
             "genes" => f.fna,
@@ -383,7 +467,7 @@ impl Archive {
     /// where `gene_file` decodes a genome's pack on every call. Genomes without genes in the
     /// set are left out. Every file is held in memory until the call returns.
     #[pyo3(signature = (accessions, kind="proteins", set=None, caller_gc=false))]
-    fn gene_files(&self, py: Python<'_>, accessions: Vec<String>, kind: &str, set: Option<&str>, caller_gc: bool) -> PyResult<HashMap<String, String>> {
+    fn gene_files(&self, py: Python<'_>, accessions: &Bound<'_, PyAny>, kind: &str, set: Option<&str>, caller_gc: bool) -> PyResult<HashMap<String, String>> {
         use gcompress_core::genes::Want;
         let want = match kind {
             "gff" => Want { gff: true, caller_gc, ..Want::NONE },
@@ -391,11 +475,9 @@ impl Archive {
             "proteins" => Want { faa: true, caller_gc, ..Want::NONE },
             _ => return Err(PyValueError::new_err(format!("kind must be gff, genes or proteins, not {kind:?}"))),
         };
-        let (ids, missing) = self.inner.resolve_accessions(accessions.iter().map(|s| s.as_str()));
-        if let Some(m) = missing.first() {
-            return Err(PyKeyError::new_err(format!("accession not in archive: {m}")));
-        }
-        let files = work(py, || self.inner.gene_files_of(&ids, set, want)).map_err(runtime)?;
+        let ids = self.accession_ids(&accession_list(accessions)?)?;
+        let core = self.core()?;
+        let files = work(py, || core.gene_files_of(&ids, set, want))?.map_err(runtime)?;
         files
             .into_iter()
             .map(|(acc, f)| {
@@ -411,14 +493,15 @@ impl Archive {
 
     /// GTDB taxonomy string of a genome.
     fn taxonomy(&self, accession: &str) -> PyResult<String> {
-        let c = &self.inner.catalog;
+        let c = &self.core()?.catalog;
         Ok(c.taxa[c.genomes[self.id(accession)? as usize].taxon as usize].clone())
     }
 
     /// The FASTA file of one genome as bytes, exactly as it was added.
     fn get<'py>(&self, py: Python<'py>, accession: &str) -> PyResult<Bound<'py, PyBytes>> {
         self.id(accession)?;
-        let data = work(py, || self.inner.genome(accession)).map_err(runtime)?;
+        let core = self.core()?;
+        let data = work(py, || core.genome(accession))?.map_err(runtime)?;
         Ok(PyBytes::new(py, &data))
     }
 
@@ -427,36 +510,33 @@ impl Archive {
     /// for which the SQL expression `where` is true. Genomes arrive in no particular order.
     /// With `verify`, each is checked against its MD5.
     #[pyo3(signature = (taxon=None, accessions=None, r#where=None, verify=false))]
-    fn genomes(&self, py: Python<'_>, taxon: Option<&str>, accessions: Option<Vec<String>>, r#where: Option<&str>, verify: bool) -> PyResult<GenomeIter> {
-        let c = &self.inner.catalog;
+    fn genomes(&self, py: Python<'_>, taxon: Option<&str>, accessions: Option<&Bound<'_, PyAny>>, r#where: Option<&str>, verify: bool) -> PyResult<GenomeIter> {
+        let c = &self.core()?.catalog;
         let mut ids: Vec<u32> = Vec::new();
         if taxon.is_none() && accessions.is_none() {
             ids.extend(0..c.genomes.len() as u32);
         }
         if let Some(t) = taxon {
-            ids.extend(c.genomes_in_taxon(t));
+            ids.extend(self.taxon_ids(t)?);
         }
-        if let Some(list) = &accessions {
-            let (found, missing) = self.inner.resolve_accessions(list.iter().map(|s| s.as_str()));
-            if let Some(m) = missing.first() {
-                return Err(PyKeyError::new_err(format!("accession not in archive: {m}")));
-            }
-            ids.extend(found);
+        if let Some(list) = accessions {
+            ids.extend(self.accession_ids(&accession_list(list)?)?);
         }
         ids.sort_unstable();
         ids.dedup();
         if let Some(w) = r#where {
             ids = self.ids_where(py, Some(ids), w)?;
         }
-        let inner = self.inner.clone();
-        let stream = work(py, move || inner.stream(ids, verify));
+        let inner = self.core()?.clone();
+        let stream = work(py, move || inner.stream(ids, verify))?;
         Ok(GenomeIter { stream: Mutex::new(stream) })
     }
 
     /// The contigs of a genome as (name, length, description), without decoding sequence.
     fn contigs(&self, py: Python<'_>, accession: &str) -> PyResult<Vec<(String, u64, String)>> {
-        let g = &self.inner.catalog.genomes[self.id(accession)? as usize];
-        let index = work(py, || self.inner.read_pack_index(g.pack)).map_err(runtime)?;
+        let core = self.core()?;
+        let g = &core.catalog.genomes[self.id(accession)? as usize];
+        let index = work(py, || core.read_pack_index(g.pack))?.map_err(runtime)?;
         let Some(contigs) = index.contigs(g.index as usize).map_err(runtime)? else {
             return Err(PyValueError::new_err(format!("{accession} is stored verbatim (its file is not FASTA) and has no contigs")));
         };
@@ -475,7 +555,8 @@ impl Archive {
             _ => return Err(PyValueError::new_err("give both start and end, or neither")),
         };
         let region = Region { accession: accession.to_string(), contig: contig.to_string(), range };
-        let seq = work(py, || self.inner.fetch_regions(&[region]).remove(0)).map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+        let core = self.core()?;
+        let seq = work(py, || core.fetch_regions(&[region]).remove(0))?.map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         String::from_utf8(seq.seq).map_err(|_| PyValueError::new_err("the sequence is not text"))
     }
 
@@ -498,7 +579,8 @@ impl Archive {
             };
             rs.push(Region { accession: t.get_item(0)?.extract()?, contig: t.get_item(1)?.extract()?, range });
         }
-        let seqs = work(py, || self.inner.fetch_regions(&rs));
+        let core = self.core()?;
+        let seqs = work(py, || core.fetch_regions(&rs))?;
         seqs.into_iter()
             .zip(&rs)
             .map(|(s, r)| {
@@ -523,7 +605,7 @@ impl GenomeIter {
 
     fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<(String, String, Bound<'py, PyBytes>)>> {
         // waiting for the next genome must not hold the interpreter lock
-        let item = work(py, || self.stream.lock().unwrap_or_else(|e| e.into_inner()).next());
+        let item = work(py, || self.stream.lock().unwrap_or_else(|e| e.into_inner()).next())?;
         match item {
             None => Ok(None),
             Some(Err(e)) => Err(runtime(e)),

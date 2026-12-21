@@ -79,6 +79,7 @@ pub mod plan;
 pub mod progress;
 #[cfg(feature = "sql")]
 pub mod sql;
+pub mod sysmem;
 pub mod table;
 pub mod tar;
 pub mod timestamp;

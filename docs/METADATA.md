@@ -137,7 +137,8 @@ then come the present values:
 | text | either the strings' lengths and then their bytes, or, when fewer than a quarter of the values are distinct, a dictionary and the dictionary index of every value |
 | date | as integer: days since 1970-01-01, shown as `YYYY-MM-DD` |
 
-Each column is its own zstd frame (level 19), so a query reads and decodes only the columns it names. Byte
+Each column is its own zstd frame (level 17; 19 until REVIEW.md E10, which took a table's encoding from
+20.5 s to 8.0 s on R232 for 1.5% more bytes), so a query reads and decodes only the columns it names. Byte
 planes put bytes of like entropy together, which zstd compresses better than varints; the decimal form stores
 `54.71225475460901` as an integer rather than as the double nearest to it. On R232's metadata, against the
 probe's 163.6 MB: dictionaries and byte planes gave 146.8 MB, and the decimal reals 138.5 MB (Parquet:
@@ -177,8 +178,11 @@ adds; other accessions pass unchanged), and the column is named `accession`.
 - Genomes with no row are allowed; they read as NULLs.
 - Duplicate keys are an error, naming both lines.
 - A column other than the key may not be named `accession`.
-- Rows are stored in the order of the input. (The draft proposed catalogue order; nothing gained from it was
-  measurable, since a query reads a whole column either way.)
+- Rows are stored in the catalogue's order of genomes (the order of the packs; for `append`, the archive's
+  genomes, then the new ones in the genome table's order). The draft proposed this and the first build stored
+  input order, since a query reads a whole column either way; the second review (REVIEW.md E10) measured
+  catalogue order 22% smaller on R232's metadata (138.5 to 107.5 MB at zstd 19), as neighbouring genomes
+  have similar values.
 
 ### 4.3 Types
 
@@ -408,10 +412,10 @@ every column and so hold the whole table (2.8–3.0 GB); they format and summari
 
 | | Cost |
 |---|---|
-| Archive size | 138.5 MB for R232's GTDB metadata (0.10% of the archive), against 121.5 MB as Parquet |
+| Archive size | 109.1 MB for R232's GTDB metadata (0.08% of the archive), against 121.5 MB as Parquet; 138.5 MB in input order at zstd 19, as first built |
 | Opening an archive, all commands that do not use tables | none: the directory is a few kB of the catalogue |
 | A `--where` query on R232 | 0.2–0.45 s on top of the 0.2 s open; less inside a taxon; 2.5 s for a window function over all genomes |
-| `table add` with R232's metadata (1.19 GB TSV) | 30.5 s, 191 CPU s, 4.4 GB peak memory: about 2 GB holds the text as read, and each of at most 16 threads holds one typed column and a zstd-19 context (on 96 threads it was 33 s and 7.0 GB; on 8, 44 s and 3.2 GB) |
+| `table add` with R232's metadata (1.19 GB TSV) | 18.7 s and 3.6 GB peak since REVIEW.md E10 (zstd 17, rows in catalogue order; 35.0 s and 4.2 GB before, on the same 96-thread machine and archive). As first built: 30.5 s, 191 CPU s, 4.4 GB peak memory: about 2 GB holds the text as read, and each of at most 16 threads holds one typed column and a zstd-19 context (on 96 threads it was 33 s and 7.0 GB; on 8, 44 s and 3.2 GB) |
 | Binary, stripped | 3.9 MB → 6.4 MB |
 | Compiling gCompress | about a minute more (SQLite's C), with the system compiler |
 
@@ -493,7 +497,8 @@ Where the build differs from the draft:
 
 - `table add` refuses an existing name unless `--replace` or `--merge` is given (the draft made `--replace`
   the default).
-- Rows are stored in input order, not catalogue order (§4.2).
+- Rows were stored in input order at first; since REVIEW.md E10 they are in catalogue order, as the draft had
+  it (§4.2).
 - Integers and reals are stored in byte planes, reals as scaled decimals where exact (§4.1): 138.5 MB, not
   the hoped-for "near Parquet's 122 MB".
 - A query reads the table's directory and then only the frames it decodes, each checked by its own xxh3,
