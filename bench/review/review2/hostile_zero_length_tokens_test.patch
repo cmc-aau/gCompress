@@ -1,0 +1,55 @@
+diff --git a/src/gseq/mod.rs b/src/gseq/mod.rs
+index e7b47b7..af84def 100644
+--- a/src/gseq/mod.rs
++++ b/src/gseq/mod.rs
+@@ -1145,6 +1145,50 @@ mod tests {
+         assert_eq!(&with_ref[..4], b"GSQ6");
+     }
+ 
++    /// Review: a stream of zero-length matches that never advance the position.
++    #[test]
++    fn hostile_zero_length_tokens() {
++        let mut seed = 1u64;
++        let s: Vec<u8> = (0..400).map(|_| (rng(&mut seed) % 4) as u8).collect();
++        let p = MatchParams::default();
++        let blocks = Blocks::single();
++        let k: usize = std::env::var("JUMPS").ok().and_then(|x| x.parse().ok()).unwrap_or(1_000_000);
++        let mut tokens = vec![
++            Token { lits: 100, m: Some((Match { rc: false, ref_start: 50, len: 0 }, Kind::Far)) },
++            Token { lits: 0, m: Some((Match { rc: false, ref_start: 40, len: 0 }, Kind::Near(10))) },
++        ];
++        for i in 0..k {
++            // back to the diagonal that is second in the cache
++            tokens.push(Token { lits: 0, m: Some((Match { rc: false, ref_start: if i % 2 == 0 { 50 } else { 40 }, len: 0 }, Kind::Rep(1))) });
++        }
++        tokens.push(Token { lits: 300, m: None });
++        let (coded, _) = encode_symbols(&s, &tokens, &p, &blocks);
++        let mut exc = Writer::new();
++        exc.uvar(0);
++        exc.uvar(0);
++        let exc_z = zstd::bulk::compress(&exc.buf, 19).unwrap();
++        let mut w = Writer::new();
++        w.fixed(MAGIC);
++        w.uvar(400);
++        w.uvar(400);
++        w.uvar(p.min_match as u64);
++        w.uvar(p.min_rep as u64);
++        w.uvar(p.min_near as u64);
++        w.uvar(0);
++        w.uvar(1);
++        w.uvar(400);
++        w.uvar(coded[0].len() as u64);
++        w.uvar(exc_z.len() as u64);
++        w.fixed(&exc_z);
++        w.fixed(&coded[0]);
++        let t = std::time::Instant::now();
++        let dec = decode(&w.buf, 400).unwrap();
++        let secs = t.elapsed().as_secs_f64();
++        let want: Vec<u8> = s.iter().map(|&x| b"ACGT"[x as usize]).collect();
++        assert!(dec == want);
++        eprintln!("HOSTILE: {} zero-length tokens in a stream of {} bytes for 400 residues: decoded in {:.2} s ({:.0} tokens per stream byte)", k + 2, w.buf.len(), secs, (k + 2) as f64 / w.buf.len() as f64);
++    }
++
+     #[test]
+     fn corrupt_input_is_rejected_or_differs() {
+         let mut seed = 7u64;

@@ -267,6 +267,8 @@ fn extend_rc(s: &[u8], q: usize, i: usize, cap: usize) -> usize {
 /// sequence (a random memory access).
 struct Index {
     table: Vec<u64>,
+    /// first entry of bucket 0: chosen so that an eight-slot bucket is one cache line
+    base: usize,
     bits: u32,
     slots: usize,
 }
@@ -278,13 +280,15 @@ impl Index {
         let entries = (n / step.max(1)).max(1);
         let buckets = (entries / slots).max(1 << 12).next_power_of_two();
         let bits = buckets.trailing_zeros();
-        Index { table: vec![EMPTY; buckets * slots], bits, slots }
+        let table = vec![EMPTY; buckets * slots + 8];
+        let base = (64 - table.as_ptr() as usize % 64) % 64 / 8;
+        Index { table, base, bits, slots }
     }
     #[inline]
     fn hash(&self, kmer: u64) -> (usize, u64) {
         let h = kmer.wrapping_add(0x632B_E59B_D9B4_E019).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let h2 = (h ^ (h >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        (((h >> (64 - self.bits)) as usize) * self.slots, h2 >> 32)
+        (self.base + ((h >> (64 - self.bits)) as usize) * self.slots, h2 >> 32)
     }
     #[inline]
     fn insert(&mut self, kmer: u64, pos: u32) {
@@ -327,12 +331,33 @@ fn ident(s: &[u8], dg: Diag, sc: &Scope, i: usize, w: usize) -> usize {
     // fast paths: the whole window's references are valid and contiguous
     if let Some(r0) = dg.ref_in(i as u64, sc) {
         let r0 = r0 as usize;
+        // eight symbols at a time: symbols are 0..=3, so a byte of the XOR is zero where they agree
+        const LOW: u64 = 0x0101_0101_0101_0101;
+        let word = |a: &[u8; 8]| u64::from_le_bytes(*a);
         if !dg.rc {
             if r0 + w <= i && (r0 + w <= sc.anchor_end as usize || r0 >= sc.block_start as usize) {
-                return s[r0..r0 + w].iter().zip(&s[i..i + w]).filter(|(a, b)| a == b).count();
+                let (a, b) = (&s[r0..r0 + w], &s[i..i + w]);
+                let mut diff = 0u32;
+                let ((ca, ra), (cb, rb)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+                for (x, y) in ca.iter().zip(cb) {
+                    let v = word(x) ^ word(y);
+                    diff += ((v | (v >> 1)) & LOW).count_ones();
+                }
+                let tail = ra.iter().zip(rb).filter(|(x, y)| x != y).count();
+                return w - diff as usize - tail;
             }
         } else if r0 + 1 >= w && (r0 < sc.anchor_end as usize || r0 + 1 - w >= sc.block_start as usize) {
-            return (0..w).filter(|&t| s[i + t] == 3 - s[r0 - t]).count();
+            // the reference read downwards and complemented (3 - x == x ^ 3): its chunks are
+            // taken from the top, so the bytes left over are its first ones
+            let (a, b) = (&s[r0 + 1 - w..=r0], &s[i..i + w]);
+            let mut diff = 0u32;
+            let ((ra, ca), (cb, rb)) = (a.as_rchunks::<8>(), b.as_chunks::<8>());
+            for (x, y) in ca.iter().rev().zip(cb) {
+                let v = (word(x).swap_bytes() ^ (3 * LOW)) ^ word(y);
+                diff += ((v | (v >> 1)) & LOW).count_ones();
+            }
+            let tail = ra.iter().rev().zip(rb).filter(|(x, y)| 3 - **x != **y).count();
+            return w - diff as usize - tail;
         }
     }
     let mut m = 0usize;
@@ -430,22 +455,32 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
         if use_own {
             own.clear();
         }
+        let mut seeds: [Diag; 32] = [Diag::default(); 32];
+        // the k-mer AHEAD positions on, rolled like `roll`
+        let mut ahead_roll = 0u64;
+        let mut ahead_pos = usize::MAX;
 
         while i < be {
+            // positions passed since the last visit (many after a match): their buckets are
+            // asked for a batch at a time before anything is written to them
             while next_ins + k <= i {
-                let key = kmer_at(s, next_ins, k) & smask;
-                if use_own {
-                    own.insert(key, next_ins as u32);
-                } else {
-                    idx.insert(key, next_ins as u32);
+                let table = if use_own { &mut own } else { &mut idx };
+                let mut keys = [0u64; 16];
+                let mut m = 0usize;
+                while m < keys.len() && next_ins + m * p.step as usize + k <= i {
+                    keys[m] = kmer_at(s, next_ins + m * p.step as usize, k) & smask;
+                    table.prefetch(keys[m]);
+                    m += 1;
                 }
-                next_ins += p.step as usize;
+                for &key in &keys[..m] {
+                    table.insert(key, next_ins as u32);
+                    next_ins += p.step as usize;
+                }
             }
             let room = be - i;
             // best: (score, cur_start, match, kind)
             let mut best: Option<(i64, usize, Match, Kind)> = None;
             let mut best_rep_len = 0usize;
-            let mut seeds: [Diag; 32] = [Diag::default(); 32];
             let mut n_seeds = 0usize;
             let consider = |best: &mut Option<(i64, usize, Match, Kind)>, cs: usize, m: Match, kind: Kind| {
                 let min = match kind {
@@ -482,7 +517,13 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
                 roll_pos = i;
                 let fwd = roll & smask;
                 if i + k + AHEAD <= be {
-                    let ahead = kmer_at(s, i + AHEAD, k);
+                    if ahead_pos.wrapping_add(1) == i + AHEAD {
+                        ahead_roll = ((ahead_roll << 2) | s[i + AHEAD + k - 1] as u64) & kmask;
+                    } else if ahead_pos != i + AHEAD {
+                        ahead_roll = kmer_at(s, i + AHEAD, k);
+                    }
+                    ahead_pos = i + AHEAD;
+                    let ahead = ahead_roll;
                     idx.prefetch(ahead & smask);
                     idx.prefetch(rc_kmer(ahead, p.k) & smask);
                 }

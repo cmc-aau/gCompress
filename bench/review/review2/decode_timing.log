@@ -1,0 +1,12 @@
+sparse OLD t1 34.98 user 35.49 wall
+sparse NEW t1 26.05 user 26.56 wall
+sparse OLD t1 35.31 user 35.83 wall
+sparse NEW t1 26.01 user 26.53 wall
+sparse OLD t1 35.26 user 35.78 wall
+sparse NEW t1 26.03 user 26.52 wall
+campy OLD t16 113.08 user 11.14 wall 8511752 kB
+campy NEW t16 94.65 user 10.10 wall 7571648 kB
+campy OLD t16 113.75 user 10.37 wall 9389752 kB
+campy NEW t16 96.00 user 8.76 wall 10264476 kB
+campy OLD t16 112.60 user 11.31 wall 8402944 kB
+campy NEW t16 95.80 user 10.32 wall 9711264 kB

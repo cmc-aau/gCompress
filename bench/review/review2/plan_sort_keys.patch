@@ -1,0 +1,35 @@
+--- snap/gcompress/src/plan.rs	2026-12-21 10:38:52.000000000 +1000
++++ agent_cli/proto/gcompress/src/plan.rs	2026-12-21 11:20:41.561294549 +1000
+@@ -200,18 +200,22 @@
+ /// Smaller species are pooled greedily in taxonomy order until `min_pack_bases`.
+ pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>>, opts: &PlanOptions) -> Vec<Vec<usize>> {
+     let mut idx: Vec<usize> = (0..genomes.len()).collect();
+-    let rank = |i: usize| order.and_then(|o| o.get(&genomes[i].accession).copied()).unwrap_or(usize::MAX);
+-    // a species is placed at its first listed genome; species with none listed keep taxonomy order, last
+-    let mut srank: HashMap<&str, usize> = HashMap::new();
+-    for (i, g) in genomes.iter().enumerate() {
+-        let r = srank.entry(g.taxonomy.as_str()).or_insert(usize::MAX);
+-        *r = (*r).min(rank(i));
+-    }
+-    let sr = |i: usize| srank[genomes[i].taxonomy.as_str()];
+     let later = |i: usize| !opts.representatives.contains(crate::catalog::normalize_accession(&genomes[i].accession));
++    // PROTOTYPE: every key is computed once per genome; the sort compares integers and, last, accessions
++    let rank_v: Vec<usize> = genomes.iter().map(|g| order.and_then(|o| o.get(&g.accession).copied()).unwrap_or(usize::MAX)).collect();
++    let mut uniq: Vec<&str> = genomes.iter().map(|g| g.taxonomy.as_str()).collect();
++    uniq.sort_unstable();
++    uniq.dedup();
++    let tid_of: HashMap<&str, u32> = uniq.iter().enumerate().map(|(i, t)| (*t, i as u32)).collect();
++    let tid: Vec<u32> = genomes.iter().map(|g| tid_of[g.taxonomy.as_str()]).collect();
++    let mut srank = vec![usize::MAX; uniq.len()];
++    for i in 0..genomes.len() {
++        let r = &mut srank[tid[i] as usize];
++        *r = (*r).min(rank_v[i]);
++    }
++    let later_v: Vec<bool> = (0..genomes.len()).map(later).collect();
+     idx.sort_by(|&a, &b| {
+-        (sr(a), genomes[a].taxonomy.as_str(), later(a), rank(a), genomes[a].accession.as_str())
+-            .cmp(&(sr(b), genomes[b].taxonomy.as_str(), later(b), rank(b), genomes[b].accession.as_str()))
++        (srank[tid[a] as usize], tid[a], later_v[a], rank_v[a]).cmp(&(srank[tid[b] as usize], tid[b], later_v[b], rank_v[b])).then_with(|| genomes[a].accession.cmp(&genomes[b].accession))
+     });
+ 
+     let mut packs: Vec<Vec<usize>> = Vec::new();

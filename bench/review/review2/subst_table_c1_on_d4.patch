@@ -1,0 +1,97 @@
+diff --git a/src/gseq/lit.rs b/src/gseq/lit.rs
+index 76cc26f..d019fef 100644
+--- a/src/gseq/lit.rs
++++ b/src/gseq/lit.rs
+@@ -68,6 +68,43 @@ pub struct LitModel {
+     flag: Box<[u16; FLAG_CTX]>,
+     /// Recent prediction outcomes (1 = hit), newest in bit 0.
+     pub(super) hits: u32,
++    /// EXPERIMENT: after a miss, the other three bases from a substitution table (16-bit
++    /// probabilities summing to 2^16) by predicted base and `sub_mode - 1` previous bases;
++    /// mode 0 is the current coding from the frequency row.
++    sub: Vec<[u16; 3]>,
++    sub_mode: u32,
++    sub_rate: u32,
++}
++
++#[inline(always)]
++fn sub_update(t: &mut [u16; 3], k: usize, rate: u32) {
++    let mut v = [0u32; 3];
++    let mut total = 0u32;
++    for j in 0..3 {
++        let x = t[j] as u32;
++        v[j] = x - ((x * rate) >> 16);
++        total += v[j];
++    }
++    v[k] = ROW_SUM - (total - v[k]);
++    *t = [v[0] as u16, v[1] as u16, v[2] as u16];
++}
++
++#[inline(always)]
++fn sub_ctx(mode: u32, pr: usize, hist: u64, row: &Row) -> usize {
++    if mode == 5 {
++        // which of the other three the frequency row prefers: their order by probability
++        let o = |j: usize| row[j + (j >= pr) as usize];
++        let rank = (o(0) >= o(1)) as usize | ((o(1) >= o(2)) as usize) << 1 | ((o(0) >= o(2)) as usize) << 2;
++        return (rank << 2) | pr;
++    }
++    let prev = (hist & ((1u64 << (2 * (mode - 1))) - 1)) as usize;
++    (prev << 2) | pr
++}
++
++#[inline(always)]
++fn sub_bounds(t: &[u16; 3]) -> [u32; 2] {
++    let c1 = t[0] as u32 >> 4;
++    [c1, c1 + (t[1] as u32 >> 4)]
+ }
+ 
+ impl Default for LitModel {
+@@ -152,7 +189,11 @@ impl LitModel {
+     pub fn new() -> Self {
+         let rows: Box<[Row; NCTX]> = vec![[(ROW_SUM / 4) as u16; 4]; NCTX].into_boxed_slice().try_into().unwrap();
+         let flag: Box<[u16; FLAG_CTX]> = vec![1u16 << 15; FLAG_CTX].into_boxed_slice().try_into().unwrap();
+-        LitModel { rows, flag, hits: 0 }
++        let env = |k: &str, d: u32| std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d);
++        let sub_mode = env("GC_SUB", 0);
++        // a third each, as 16-bit probabilities
++        let sub = vec![[21846u16, 21845, 21845]; 4 << (2 * sub_mode.saturating_sub(1))];
++        LitModel { rows, flag, hits: 0, sub, sub_mode, sub_rate: env("GC_SUB_RATE", 1024) }
+     }
+ 
+     /// Whether the diagonal predictor is active: it switches itself off after missing 12 of
+@@ -191,8 +232,16 @@ impl LitModel {
+                 c.encode(0, p12);
+             } else {
+                 c.encode(p12, (1 << FREQ_BITS) - p12);
+-                let [b1, b2] = bounds3(&row, pr);
+-                match s - (s > pr) as usize {
++                let k = s - (s > pr) as usize;
++                let [b1, b2] = if self.sub_mode == 0 {
++                    bounds3(&row, pr)
++                } else {
++                    let sc = sub_ctx(self.sub_mode, pr, hist, &row);
++                    let b = sub_bounds(&self.sub[sc]);
++                    sub_update(&mut self.sub[sc], k, self.sub_rate);
++                    b
++                };
++                match k {
+                     0 => c.encode(0, b1),
+                     1 => c.encode(b1, b2 - b1),
+                     _ => c.encode(b2, (1 << FREQ_BITS) - b2),
+@@ -258,11 +307,15 @@ impl LitModel {
+                 if hit {
+                     pr
+                 } else {
+-                    let [b1, b2] = bounds3(&row, pr);
++                    let sc = if self.sub_mode == 0 { 0 } else { sub_ctx(self.sub_mode, pr, hist, &row) };
++                    let [b1, b2] = if self.sub_mode == 0 { bounds3(&row, pr) } else { sub_bounds(&self.sub[sc]) };
+                     let (x, r) = d.target();
+                     let (e1, e2) = (r * b1, r * b2);
+                     let (g1, g2) = (x >= e1, x >= e2);
+                     let k = g1 as usize + g2 as usize;
++                    if self.sub_mode != 0 {
++                        sub_update(&mut self.sub[sc], k, self.sub_rate);
++                    }
+                     let lo = sel(g2, e2, sel(g1, e1, 0));
+                     let hi = sel(g2, d.range, sel(g1, e2, e1));
+                     d.take(lo, hi, false);

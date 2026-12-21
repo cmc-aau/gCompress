@@ -1,0 +1,108 @@
+--- snap/gcompress/src/sql.rs	2026-12-21 10:38:52.000000000 +1000
++++ agent_tables/crate/src/sql.rs	2026-12-21 11:26:44.963284973 +1000
+@@ -32,6 +32,22 @@
+ struct Source {
+     view: Arc<GenomeView>,
+     ids: Option<Vec<u32>>,
++    // PROTOTYPE: accession -> row, per virtual table (index 0: genomes; 1+t: stored table t)
++    index: Vec<std::sync::OnceLock<std::collections::HashMap<String, u32>>>,
++}
++
++impl Source {
++    fn lookup(&self, table: Option<usize>, acc: &str) -> Option<u32> {
++        let slot = table.map_or(0, |t| t + 1);
++        let m = self.index[slot].get_or_init(|| match table {
++            None => self.view.archive.catalog.genomes.iter().enumerate().map(|(i, g)| (g.accession.clone(), i as u32)).collect(),
++            Some(t) => {
++                let keys = self.view.tables[t].column(0).expect("keys");
++                (0..keys.len()).filter_map(|r| if let Cell::Text(a) = keys.cell(r) { Some((a.to_string(), r as u32)) } else { None }).collect()
++            }
++        });
++        m.get(acc).copied()
++    }
+ }
+ 
+ fn set(ctx: &mut Context, c: Cell) -> rusqlite::Result<()> {
+@@ -114,13 +130,23 @@
+             Some(t) => self.src.view.tables[t].rows(),
+             None => self.src.ids.as_ref().map_or(self.src.view.archive.catalog.genomes.len(), |v| v.len()),
+         };
++        // PROTOTYPE: equality on accession (column 0) is a hash lookup
++        let indexed = std::env::var("GCZ_NOINDEX").is_err() && (self.table.is_some() || self.src.ids.is_none());
++        let eq = if indexed { info.constraints().enumerate().find(|(_, c)| c.is_usable() && c.column() == 0 && c.operator() == rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_EQ).map(|(i, _)| i) } else { None };
++        if let Some(i) = eq {
++            info.constraint_usage(i).set_argv_index(1);
++            info.set_idx_num(1);
++            info.set_estimated_cost(10.0);
++            info.set_estimated_rows(1);
++            return Ok(true);
++        }
+         info.set_estimated_cost(rows as f64);
+         info.set_estimated_rows(rows as i64);
+         Ok(true)
+     }
+ 
+     fn open(&self) -> rusqlite::Result<Cursor> {
+-        Ok(Cursor { base: ffi::sqlite3_vtab_cursor::default(), src: self.src.clone(), table: self.table, pos: 0 })
++        Ok(Cursor { base: ffi::sqlite3_vtab_cursor::default(), src: self.src.clone(), table: self.table, pos: 0, end: usize::MAX })
+     }
+ }
+ 
+@@ -134,6 +160,7 @@
+     src: Arc<Source>,
+     table: Option<usize>,
+     pos: usize,
++    end: usize,
+ }
+ 
+ impl Cursor {
+@@ -153,8 +180,18 @@
+ }
+ 
+ unsafe impl VTabCursor for Cursor {
+-    fn filter(&mut self, _idx_num: c_int, _idx_str: Option<&CStr>, _args: &Filters<'_>) -> rusqlite::Result<()> {
++    fn filter(&mut self, idx_num: c_int, _idx_str: Option<&CStr>, args: &Filters<'_>) -> rusqlite::Result<()> {
+         self.pos = 0;
++        self.end = usize::MAX;
++        if idx_num == 1 {
++            match args.get::<Option<String>>(0).ok().flatten().and_then(|a| self.src.lookup(self.table, &a)) {
++                Some(r) => {
++                    self.pos = r as usize;
++                    self.end = r as usize + 1;
++                }
++                None => self.end = 0,
++            }
++        }
+         Ok(())
+     }
+     fn next(&mut self) -> rusqlite::Result<()> {
+@@ -162,7 +199,7 @@
+         Ok(())
+     }
+     fn eof(&self) -> bool {
+-        self.pos >= self.len()
++        self.pos >= self.len().min(self.end)
+     }
+     fn column(&self, ctx: &mut Context, i: c_int) -> rusqlite::Result<()> {
+         let view = &self.src.view;
+@@ -206,7 +243,8 @@
+     pub fn open(view: Arc<GenomeView>, ids: Option<Vec<u32>>) -> Result<Sql> {
+         let conn = Connection::open_in_memory()?;
+         const MODULE: Module<Tab> = Module::read_only_module();
+-        let src = Arc::new(Source { view: view.clone(), ids });
++        let index = (0..=view.tables.len()).map(|_| Default::default()).collect();
++        let src = Arc::new(Source { view: view.clone(), ids, index });
+         conn.create_module(c"gcz", &MODULE, Some(src))?;
+         conn.execute_batch(&format!("CREATE VIRTUAL TABLE {} USING gcz", crate::table::GENOMES))?;
+         for (i, t) in view.tables.iter().enumerate() {
+@@ -236,6 +274,10 @@
+                 cols.extend((1..t.n_columns()).filter(|&i| words.contains(&t.column_name(i).to_lowercase())).map(|i| ViewColumn::Table(ti, i)));
+             }
+         }
++        // PROTOTYPE: `*` names every column
++        if sql.contains('*') && std::env::var("GCZ_NOSTAR").is_err() {
++            cols = self.view.columns.iter().map(|c| c.1).collect();
++        }
+         self.view.preload(&cols)
+     }
+ 

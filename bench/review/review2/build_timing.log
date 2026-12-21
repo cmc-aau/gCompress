@@ -1,0 +1,12 @@
+sparse build OLD t16 352.11 user 4.16 sys 36.47 wall 6787312 kB
+sparse build NEW t16 289.02 user 10.74 sys 29.57 wall 6806764 kB
+sparse build OLD t16 353.30 user 4.90 sys 37.74 wall 6737644 kB
+sparse build NEW t16 287.24 user 8.31 sys 30.15 wall 6738792 kB
+cj400 build OLD 19.66 user 0.58 sys 24.82 wall 1787724 kB
+cj400 build NEW 10.17 user 0.54 sys 10.85 wall 1789904 kB
+cj400 build OLD 19.65 user 0.52 sys 20.37 wall 1787684 kB
+cj400 build NEW 10.23 user 0.51 sys 10.89 wall 1789880 kB
+# codec-bench -t 1 on the 55 genomes of sparse pack 0 (208 MB of FASTA), two runs each
+OLD step 8: bytes=27619712 enc_s=32.70, 32.92 dec_s=3.14, 3.16 peak 981 MB
+NEW step 8: bytes=27619712 enc_s=26.45, 26.41 dec_s=2.34, 2.34 peak 980 MB
+NEW step 4: bytes=27473168 enc_s=31.88, 32.06 dec_s=2.36, 2.37 peak 1245 MB

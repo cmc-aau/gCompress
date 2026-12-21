@@ -267,7 +267,8 @@ fn predict(s: &[u8], cache: &RepCache, pos: usize) -> u8 {
 /// Context history at `pos`, using only symbols of the current block (from `bs`).
 #[inline]
 fn hist_at(s: &[u8], bs: usize, pos: usize) -> u64 {
-    let start = pos.saturating_sub(32).max(bs);
+    // the literal model reads the last six symbols only
+    let start = pos.saturating_sub(6).max(bs);
     let mut h = 0u64;
     for &b in &s[start..pos] {
         h = (h << 2) | b as u64;
@@ -472,8 +473,8 @@ fn decode_symbols(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize, 
                 bail!("corrupt gseq stream: rc match before start");
             }
             let (src, dst) = s.split_at_mut(pos);
-            for (j, d) in dst[..len].iter_mut().enumerate() {
-                *d = 3 - src[r - j];
+            for (d, &b) in dst[..len].iter_mut().zip(src[r + 1 - len..=r].iter().rev()) {
+                *d = 3 - b;
             }
         } else if r + len <= pos {
             s.copy_within(r..r + len, pos);

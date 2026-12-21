@@ -1,0 +1,33 @@
+diff --git a/src/gseq/matcher.rs b/src/gseq/matcher.rs
+index 30f2dfd..6ada68b 100644
+--- a/src/gseq/matcher.rs
++++ b/src/gseq/matcher.rs
+@@ -267,7 +267,7 @@ fn extend_rc(s: &[u8], q: usize, i: usize, cap: usize) -> usize {
+ /// sequence (a random memory access).
+ struct Index {
+     table: Vec<u64>,
+-    bits: u32,
++    buckets: u64,
+     slots: usize,
+ }
+ 
+@@ -276,15 +276,15 @@ const EMPTY: u64 = u64::MAX;
+ impl Index {
+     fn new(n: usize, step: usize, slots: usize) -> Index {
+         let entries = (n / step.max(1)).max(1);
+-        let buckets = (entries / slots).max(1 << 12).next_power_of_two();
+-        let bits = buckets.trailing_zeros();
+-        Index { table: vec![EMPTY; buckets * slots], bits, slots }
++        // any number of buckets, not a power of two: the table is as large as its entries need
++        let buckets = entries.div_ceil(slots).max(1 << 12);
++        Index { table: vec![EMPTY; buckets * slots], buckets: buckets as u64, slots }
+     }
+     #[inline]
+     fn hash(&self, kmer: u64) -> (usize, u64) {
+         let h = kmer.wrapping_add(0x632B_E59B_D9B4_E019).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+         let h2 = (h ^ (h >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+-        (((h >> (64 - self.bits)) as usize) * self.slots, h2 >> 32)
++        ((((h >> 32) * self.buckets) >> 32) as usize * self.slots, h2 >> 32)
+     }
+     #[inline]
+     fn insert(&mut self, kmer: u64, pos: u32) {

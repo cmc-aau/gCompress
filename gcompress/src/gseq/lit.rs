@@ -28,6 +28,9 @@ const ROW_SUM: u32 = 1 << 16;
 const MIN_P: u32 = 32;
 /// Each update moves a row 514/65536 (about 1/127.5) of the way towards the coded base.
 const RATE: u32 = 514;
+// The floor is a fixed point of the decay, and the decay never decreases as `x` grows, so a
+// probability at or above the floor stays there and [`update`] needs no clamp.
+const _: () = assert!(MIN_P - ((MIN_P * RATE) >> 16) == MIN_P);
 /// Hit-flag contexts: the last 12 outcomes x 16 buckets of the predicted base's probability.
 const FLAG_HIST_BITS: u32 = 12;
 const FLAG_CTX: usize = 1 << (FLAG_HIST_BITS + 4);
@@ -80,6 +83,27 @@ impl Default for LitModel {
 /// the floor), and `sym` takes the rest of the 2^16.
 #[inline(always)]
 fn update(row: &mut Row, sym: usize) {
+    // The four 16-bit probabilities in one word, two to a half so that a product has room.
+    // No branch on `sym`, and nothing goes through memory: all four decay, then `sym` gets
+    // what the others leave. A probability of MIN_P or more never decays below MIN_P (it
+    // stops falling at 127), so the floor needs no step of its own (`update_matches_definition`).
+    const M: u64 = 0x0000_FFFF_0000_FFFF;
+    let p = row[0] as u64 | (row[1] as u64) << 16 | (row[2] as u64) << 32 | (row[3] as u64) << 48;
+    let (a, b) = (p & M, (p >> 16) & M);
+    let ya = a - (((a * RATE as u64) >> 16) & M);
+    let yb = b - (((b * RATE as u64) >> 16) & M);
+    let t = ya + yb;
+    let total = (t & 0xFFFF_FFFF) + (t >> 32);
+    let lane = 16 * (sym as u32 & 3);
+    let q = ya | (yb << 16);
+    let q = (q & !(0xFFFFu64 << lane)) | ((ROW_SUM as u64 - total + ((q >> lane) & 0xFFFF)) << lane);
+    *row = [q as u16, (q >> 16) as u16, (q >> 32) as u16, (q >> 48) as u16];
+}
+
+/// The definition of [`update`]: every other base loses 1/127.5 of its probability (down to
+/// the floor), and `sym` takes the rest of the 2^16.
+#[cfg(test)]
+fn update_def(row: &mut Row, sym: usize) {
     let mut others = 0u32;
     for (k, v) in row.iter_mut().enumerate() {
         let x = *v as u32;
@@ -120,6 +144,11 @@ fn bounds3(row: &Row, pred: usize) -> [u32; 2] {
     let other = |j: usize| row[j + (j >= pred) as usize] as u32;
     let fa = (other(0) * scale) >> 16;
     [fa, fa + ((other(1) * scale) >> 16)]
+}
+
+#[inline(always)]
+fn sel(c: bool, a: u32, b: u32) -> u32 {
+    std::hint::select_unpredictable(c, a, b)
 }
 
 impl LitModel {
@@ -186,15 +215,37 @@ impl LitModel {
     /// Decode `n` literals into `s[start..start + n]` and return the history after them: the
     /// arithmetic of [`LitModel::encode`], once per literal with the diagonal prediction of
     /// [`super::predict`].
-    pub fn decode_run(&mut self, d: &mut Decoder, s: &mut [u8], start: usize, n: usize, mut hist: u64, cache: &RepCache) -> u64 {
+    pub fn decode_run(&mut self, dref: &mut Decoder, s: &mut [u8], start: usize, n: usize, mut hist: u64, cache: &RepCache) -> u64 {
         let out = &mut s[..start + n];
+        // the coder's state in locals for the run
+        let mut dloc = *dref;
+        let d = &mut dloc;
         let mut hits = self.hits;
         // set bits among the last 16 outcomes, kept up to date below
         let mut c16 = (hits & 0xFFFF).count_ones();
+        // Where the diagonal names a reference, once for the run instead of once per literal:
+        // positions [p_lo, p_hi) of a stream without anchor blocks (any other scope takes the
+        // general path). Forward, the reference of `pos` is pos - d (d >= 1, pos >= d); reverse
+        // complement, d - pos, which is before `pos` while 2 pos > d and not negative while
+        // pos <= d. `neg` is all ones for a reverse-complement diagonal.
+        let plain = cache.scope == super::matcher::Scope::default();
+        let (dd, neg, p_lo, p_hi) = match (cache.n > 0 && plain, cache.diag[0]) {
+            (true, dg) if dg.rc && dg.d >= 0 => (dg.d as usize, usize::MAX, dg.d as usize / 2 + 1, (dg.d as usize).saturating_add(1)),
+            (true, dg) if !dg.rc && dg.d >= 1 => (dg.d as usize, 0, dg.d as usize, usize::MAX),
+            _ => (0, 0, usize::MAX, 0),
+        };
         for pos in start..start + n {
             let ctx = (hist & (NCTX as u64 - 1)) as usize;
             let row = self.rows[ctx];
-            let pred = if c16 > 4 { super::predict(out, cache, pos) } else { 4 };
+            let pred = if c16 <= 4 {
+                4
+            } else if !plain {
+                super::predict(out, cache, pos)
+            } else if pos >= p_lo && pos < p_hi {
+                out[(pos.wrapping_sub(dd) ^ neg).wrapping_sub(neg)] ^ (neg as u8 & 3)
+            } else {
+                4
+            };
             let sym = if pred < 4 {
                 let pr = pred as usize;
                 let f = &mut self.flag[flag_ctx(hits, &row, pr)];
@@ -213,25 +264,33 @@ impl LitModel {
                     let [b1, b2] = bounds3(&row, pr);
                     let (x, r) = d.target();
                     let (e1, e2) = (r * b1, r * b2);
-                    let k = (x >= e1) as usize + (x >= e2) as usize;
-                    let (lo, hi) = [(0, e1), (e1, e2), (e2, 0)][k];
-                    d.take(lo, hi, k == 2);
+                    let (g1, g2) = (x >= e1, x >= e2);
+                    let k = g1 as usize + g2 as usize;
+                    let lo = sel(g2, e2, sel(g1, e1, 0));
+                    let hi = sel(g2, d.range, sel(g1, e2, e1));
+                    d.take(lo, hi, false);
                     k + (k >= pr) as usize
                 }
             } else {
                 let b = bounds4(&row);
                 let (x, r) = d.target();
                 let e = [r * b[0], r * b[1], r * b[2]];
-                let k = (x >= e[0]) as usize + (x >= e[1]) as usize + (x >= e[2]) as usize;
-                let (lo, hi) = [(0, e[0]), (e[0], e[1]), (e[1], e[2]), (e[2], 0)][k];
-                d.take(lo, hi, k == 3);
+                let (g0, g1, g2) = (x >= e[0], x >= e[1], x >= e[2]);
+                let k = g0 as usize + g1 as usize + g2 as usize;
+                // the last symbol's slice ends where the range does: no branch on the symbol
+                let lo = sel(g2, e[2], sel(g1, e[1], sel(g0, e[0], 0)));
+                let hi = sel(g2, d.range, sel(g1, e[2], sel(g0, e[1], e[0])));
+                d.take(lo, hi, false);
                 k
             };
-            update(&mut self.rows[ctx], sym);
+            let mut r = row;
+            update(&mut r, sym);
+            self.rows[ctx] = r;
             out[pos] = sym as u8;
             hist = (hist << 2) | sym as u64;
         }
         self.hits = hits;
+        *dref = dloc;
         hist
     }
 }
@@ -268,6 +327,23 @@ mod tests {
                 let [b1, b2] = bounds3(&row, pred);
                 assert!(b1 > 0 && b2 > b1 && b2 < 1 << FREQ_BITS, "row {row:?} pred {pred}");
             }
+        }
+    }
+
+    #[test]
+    fn update_matches_definition() {
+        // a probability at or above the floor stays there without the clamp
+        for x in MIN_P..=65535 {
+            assert!(x - ((x * RATE) >> 16) >= MIN_P);
+        }
+        let mut seed = 99u64;
+        let mut row: Row = [16384; 4];
+        for step in 0..3_000_000u32 {
+            let sym = if step % 100_000 < 70_000 { (step / 100_000 % 4) as usize } else { (rng(&mut seed) & 3) as usize };
+            let mut want = row;
+            update_def(&mut want, sym);
+            update(&mut row, sym);
+            assert_eq!(row, want, "step {step}");
         }
     }
 

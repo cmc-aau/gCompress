@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-19 05:57, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-21 08:14, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -34,6 +34,7 @@ reviewed.
 | 4. Queries (7) | 6: Q1–Q5, Q7 | Q6 was measured and dropped |
 | 5. Streaming (5) | S3, S4 (with the format change: 1.5–1.6x on pooled packs), S5; S2 in part | none: R232 is rebuilt with the new literal model ([DESIGN.md](DESIGN.md) §22). S1 is advice on usage, not a change |
 | 6. Features (24) | all 24 | none |
+| 9. Second review (2026-12-21) | E1, E2: decoding about a quarter and encoding about a fifth faster on pooled packs, same format | 29 bugs (B20–B48), 10 speed and memory items (E3–E12), one compression idea, 14 quality-of-life items |
 
 How far the addressed items were taken:
 
@@ -61,6 +62,9 @@ How far the addressed items were taken:
   the catalogue's uninitialised fill, the MD5's pointer loads) was replaced by safe code, for
   2–3% on pooled-pack decoding. Two one-line exceptions remain, a cache prefetch and the call
   into the AVX2 MD5 ([DESIGN.md](DESIGN.md) §19.8).
+- **E1 and E2 from the second review** (§9.2): faster literal decoding and match finding, with
+  the format unchanged. 88 tests pass, clippy is clean, and archives cross-verify both ways with
+  the binary before the change; the R232 archive was not rebuilt or verified again.
 
 ## 1. Summary
 
@@ -338,3 +342,109 @@ The R232 archive is rebuilt with `--representatives` and the new literal model o
 - Fixes: regression tests in `gcompress/tests/` (`roundtrip.rs`, `cli.rs` for the command line,
   `hostile.rs` for bad input and the mutation fuzz); before and after timings in
   [DESIGN.md](DESIGN.md) §14; full-archive verify logs in `bench/review/`.
+
+## 9. Second review (2026-12-21)
+
+Scope: the code at commit 3df2424, about 18,300 lines with tests and the Python binding. Since the first review
+it has gained the single-table literal model, metadata tables with SQL selection, genes stored as coordinates,
+logging and the sectioned catalogue. Six reviewers each read one area and reproduced or measured what they
+reported; the top findings of each area were then run again by hand. Nothing in the repository was changed.
+The evidence labels are those of the top of this file: **confirmed** was run again by hand, **agent** was
+reproduced or measured by a reviewer only, **reading** was not run. Every row is **open** except E1 and E2,
+which are **done**.
+
+Prototype patches, test files and timing logs are in `bench/review/review2/`. The two codec patches
+(`decode_speed_d4.patch`, `encode_speed_e3.patch`) are now in the code, with two clippy fixes.
+
+No way was found to lose or silently change a stored genome in normal use. The sequence codec had no bug: no
+encoder and decoder asymmetry, panic or wrong output in 15,000 structured fuzz cases and the hand-made edge
+cases. The two largest findings are speedups that need no format change (E1, E2).
+
+### 9.1 Bugs
+
+| ID | Finding | Where | Evidence | Effect |
+|---|---|---|---|---|
+| B20 | A removed genome is not restored once genes were added after the removal. The walk back through earlier catalogues steps over packs and table blobs but stops at a gene blob, and `append --prune --genes` always leaves one there. The returning genome is encoded again as new, and its earlier genes stay with the unlisted copy. | `archive.rs:1110` | confirmed: `add` where the same history without `--genes` gives `restore` | undoes B12 for archives with genes; no data lost |
+| B21 | A damaged final footer is read as an interrupted append. `list` shows the state before the last append (40 of 57 genomes) with a warning, and the next `append`, `genes add` or `table add` truncates the file to it. A damaged last catalogue gives `checksum mismatch` with no way back to the previous footer. | `archive.rs:964`, `1027` | confirmed: one flipped bit at EOF−40, then `append --meta` | **data loss**, but only after corruption of 8 particular bytes |
+| B22 | `build`, `subset` and `compact` delete the finished temporary archive when the final rename fails, for example when the output path is a directory. | `archive.rs:204-214` | confirmed | a finished build is lost (3 h 20 min for R232) |
+| B23 | Two builds to the same `-o` share `<out>.tmp`. The first to finish renames the file the other is still writing. A stale `.tmp` is overwritten without `--force`. | `archive.rs:205-217` | agent | wrong archive at the output path |
+| B24 | `list`, `taxa` and `stats --packs` exit 0 when their output cannot be written (full disk, file-size limit): the writer is dropped without a checked flush. | `main.rs:1263`, `1613`, `1939` | confirmed with `/dev/full` | a truncated accession list, silently |
+| B25 | `--all` with `--taxon`, `--genome`, `--list` or `--sql` is ignored; with `--where` added, the other selector is ignored instead. | `main.rs:845-881` | confirmed: 15 genomes, then 34 | wrong selection |
+| B26 | The text of `--where` is pasted into `WHERE (…)`, so it can close the parenthesis and add `UNION` or `LIMIT`. An id outside the catalogue then panics; other ids select genomes outside the filter. | `sql.rs:274`, `280`; `main.rs:1264` | confirmed: `--where "1) UNION SELECT 999999 --"` exits 101 | panic or wrong selection from untrusted filter text |
+| B27 | When the thread behind `Archive::stream` panics, the stream ends as if it were complete. In Python, `list(ar.genomes(…))` returns fewer genomes and raises nothing. | `archive.rs:1600-1612` | confirmed | a truncated result cannot be told from a finished one |
+| B28 | A live `genomes()` iterator blocks pool threads on the consumer. Any other parallel call made inside the loop (a second iterator, `Archive(path)`, `accessions(where=…)`, `sql`) then hangs for good. It needs a selection of more than about three times the thread count. | `archive.rs:1597-1614` | confirmed: killed after 20 s | hang in ordinary Python use; Ctrl-C does nothing |
+| B29 | After `fork` (the default start method of `multiprocessing` before Python 3.14), any parallel call in the child hangs. | Python binding | agent | hang |
+| B30 | One integer beyond 64 bits, or one number of more than 17 digits, turns a whole metadata column into floating point without a warning: `1234567890123456789` comes back as `1.2345678901234568e18`. | `table.rs:377-433` | confirmed | digits lost in metadata |
+| B31 | One stray text value turns a numeric column into text without a warning, and comparisons then go by string: `completeness >= 95` misses 100 and selects `unknown`. | `table.rs:404-433`; `sql.rs:57` | confirmed | wrong selection |
+| B32 | `table add` accepts tables after which every SQL command fails with `vtable constructor failed`: column names that differ only in case, a renamed column that meets an existing name, or more than 1,984 columns in all. | `table.rs:1078`, `1440`; `sql.rs:108` | agent | `--where`, `--sql` and `sql` unusable until the table is dropped |
+| B33 | After `append --remove` or `--prune`, a table keeps the removed genomes' rows. `--sql "SELECT accession FROM table …"` then fails with "not found in the archive", and `table export` still writes them. | `sql.rs:113`; `main.rs:863` | agent (two reviewers) | failed selection on valid use |
+| B34 | `genes add` with a GFF alone accepts genes called on a different sequence: 38 of 40 genomes with one substituted base were accepted. With the gene and protein FASTA also given, the same change is refused. R232's genes were added from GFF alone. | `genes.rs:400`, `538` | agent | wrong gene and protein FASTA, silently |
+| B35 | Translation tables 10, 16 and 24 do not follow Prodigal: wrong residues for 86 of 336 and 31 of 335 proteins, and a valid table-24 file refused. Tables 1–6, 9, 11–15, 21–23 and 25 matched. | `genes.rs:59-102` | agent | wrong output; none of the three is a prokaryote table |
+| B36 | A GFF from Prodigal 2.6.2 or older is accepted, and the proteins are written as 2.6.3 would (3 of 1,822 differed, at 5′-partial genes starting GTG or TTG). | `genes.rs:750` | agent | wrong output for old Prodigal files |
+| B37 | `extract --region` ignores `--files`, `--set` and `--require-genes` and writes genome bases. | `main.rs:1004-1011` | confirmed | confusing |
+| B38 | `genes add` with an empty table creates an empty gene set and moves the catalogue to version 5, which older builds refuse. | `archive.rs:1969-1975` | confirmed | confusing |
+| B39 | `append --genes SET=FILE` looks at the genes table only after the append is written. A missing file, or restored genomes that already have genes, gives exit 1 with the archive already changed. `--dry-run` never looks at `--genes`. | `main.rs:2450-2453` | agent (two reviewers) | failure reported after the change |
+| B40 | Planning allocates one entry per `species bases / --max-pack-bases` and sums sizes with wrapping arithmetic. A bad size column or `--max-pack-bases 1` aborts or exhausts memory. `--min-pack-bases` above `--max-pack-bases` is accepted. | `plan.rs:231-242` | agent | abort |
+| B41 | The pre-flight check stats each input but does not test that it can be read, so an unreadable file fails hours in. A plain FASTA named `.gz` has its size taken from its last four bytes. | `plan.rs:27`, `129` | agent | late failure; wrong plan |
+| B42 | Panics in place of errors: `stats` and `completions` on a closed or full output, a non-UTF-8 argument, and `-t 100000` spawns threads without bound. | `main.rs:1958`, `727`, `708` | confirmed for `stats`; agent | panic |
+| B43 | Problems a pre-flight check would catch are found after the costly step: an existing or missing output path (after the 39-minute input check), `order --tree` and `order -o` (after sketching), a tar member name over 100 bytes (mid-stream). | `main.rs:751-776`, `2274`; `tar.rs:18` | agent | wasted time |
+| B44 | Ctrl-C or SIGTERM leaves temporary files that nothing removes: `<out>.tmp` from `build` (up to 133 GB) and hidden `.NAME.pid.tmp` files from `extract -O`. | `archive.rs:205`; `main.rs:1135` | agent (two reviewers) | disk space |
+| B45 | `append` and `genes add` write the new footer before the appended data is known to be on disk (one sync at the end), and renames do not sync the directory. | `archive.rs:867-880`, `1990` | reading | unusable packs behind a valid footer after power loss; `verify --quick` would find it |
+| B46 | Crafted archives can exhaust memory or CPU without a panic: a table frame that expands to 2 GB per column per thread (14 GB at 8 threads), a gene blob that reserves 16 GiB, and zero-length match tokens (2 minutes of CPU per MB of stream). Debug builds overflow at eight places in the gene and table readers. | `table.rs:50`, `817`; `genes.rs:35`, `1037`, `1126`; `gseq/mod.rs:443` | agent | hardening; each needs valid checksums |
+| B47 | Public library functions panic on out-of-range arguments (`read_pack_bytes`, `decode_pack`, `par_for_each`, `GeneReader::new`, `LoadedTable::column`, `sketch_fasta`, `order_cluster`): the range checks of B16 and B17 are in the command line only. | `archive.rs:1304-1415`, `1640`, `2083`; `order.rs:55`, `227` | agent | panic for Rust and Python callers |
+| B48 | Smaller input cases. An empty genome table builds an empty archive. `taxa -r` accepts any text. A byte-order mark becomes part of the first accession. Duplicate-accession errors give record numbers, not line numbers. A genome stored with CRLF refuses Prodigal's own GFF. A contig with an empty header is refused. A table with no matching accession is stored with 0 rows. CSV with a quote inside an unquoted field is refused. `set_threads()` is ignored after the first `Archive`. `Archive(pathlib.Path)` raises `TypeError`. | several | agent | confusing |
+
+### 9.2 Speed and memory
+
+| ID | Finding | Where | Evidence | Gain |
+|---|---|---|---|---|
+| E1 | **Literal decoding.** The row update compiles to a branch on the base just decoded (one mispredicted branch per symbol), the coder branches on the last symbol, and its state lives in memory. Updating the row packed in one 64-bit word, selecting bounds without a branch and keeping the coder's state in locals gives the same arithmetic, so the format does not change. | `gseq/lit.rs:82-91`, `189-236`; `gseq/coder.rs:153` | confirmed on R232 data with `decode_speed_d4.patch`, every MD5 checked: 12 sparse pooled packs, one thread, 35.2 s to 26.0 s; Campylobacterales, 16 threads, 113 to 95.5 CPU-seconds; one pack's decode alone 3.15 s to 2.34 s. **Done**, with E2 (see below) | **−26% CPU** on pooled packs including MD5 and rendering, −16% on Campylobacterales, −8% on a species pack |
+| E2 | **Encoding.** Index inserts after a match miss the cache one by one, `ident` compares byte by byte, and two values are recomputed at every position. Batched, prefetched inserts into cache-line buckets, a byte-parallel `ident` and a rolling k-mer give the same bytes. | `gseq/matcher.rs:326-347`, `435-448`, `485` | confirmed with `encode_speed_e3.patch`: sparse set at 16 threads 352 to 288 CPU-seconds, every pack the same size and verified by the unpatched binary; 400 *Campylobacter_D jejuni* genomes 19.7 s to 10.2 s, same archive size. **Done**: both patches are in the code; 88 tests pass and clippy is clean. Built with the final binary, the 738-genome pooled set and the 400-genome species pack give the same packs, byte for byte in size, as the binary at 3df2424, which verifies both; the final binary verifies archives made at 3df2424, genes included | **−18% CPU** on pooled packs, **−48%** on a species pack |
+| E3 | **Seed step 4 at today's build time.** With E2, indexing every 4th position costs what every 8th costs now. §3.3 did not adopt it because it made builds 1.3x as long. | as E2 | confirmed on one sparse pack: 32.8 s (today), 26.4 s (E2), 32.0 s (E2 with step 4), 0.53% smaller, encoder memory +27% | about 0.57 GB of R232 (§3.3) for no extra build time |
+| E4 | **The input check.** The NFS server answers about 330 files a second from 8 threads up to 512, so more threads do not help. The check's lookups are reused by the later read, so running it beside the encoding, in pack order on its own small pool, costs nothing extra. | `plan.rs:22-42` | agent, measured on 21,000 cold files; the gain on a whole build is an estimate | the 39 minutes before R232's first pack |
+| E5 | **Genes dominate `verify`.** Campylobacterales with genes: 534 CPU-seconds against 107 for the genomes. `amino()` is the hot spot; a table lookup makes translation 3.7x as fast and all gene work about 1.5x. A GFF-only extract still translates every gene, and `contigs_of` re-parses each rendered FASTA. | `genes.rs:86-102`, `143`; `main.rs:2009` | agent: all three files 3.76 s to 2.58 s, `verify` 3.81 s to 2.56 s, `genes add` 5.38 s to 3.67 s, same 171 files (`genes_amino_table.patch`) | about a third of gene time; more with the other two; `verify --no-genes` for a quick pass |
+| E6 | **Opening during or after an unfinished append** reads the whole tail to find the last footer: 0.5 s per GiB from the page cache, a full read on cold NFS, for every reader while an append runs. | `archive.rs:998` | agent: 4.8 s for 8 GiB, 18 s for 32 GiB | constant time with the old length kept in a side file |
+| E7 | **Point lookups** build the whole genome table (0.13 s and 264 MB, against 0.05 s and 70 MB when only the accession column is searched), parse the gene directory on every open (16–19% of open), and build a map of every genome's genes for one gene query (75 ms). In the library, an accession lookup is a linear scan: 4.4 ms each among 901,341. | `catalog.rs:214`, `407`, `545`; `archive.rs:2083` | agent | about 2x on lookups, 25% on extracting one representative |
+| E8 | **`extract -O`.** `--nested` makes its directories one by one before decoding (24 of 38 s for 901,341 tiny genomes), and the layout puts every genome in a directory of its own, where the help says at most 1,000 per directory. A flat directory takes two operations per file under one lock: 72.5 s against 28.7 s with temporary files in per-thread directories. | `main.rs:1058-1066`, `1134`; `catalog.rs:604` | agent, local XFS; NFS not measured | matters for metadata-bound extracts |
+| E9 | **Planning** hashes taxonomy and accession strings inside the sort comparison. | `plan.rs:201-215` | agent: `build --dry-run` on R232 5.1 s to 2.4 s, with `--order` and `--representatives` 11.7 s to 3.2 s, same plan (`plan_sort_keys.patch`) | 3–8 s per build or append |
+| E10 | **Metadata tables.** Rows are stored in input order; in catalogue order the R232 table is 22% smaller (138.5 MB to 107.5 MB) and scans are faster. No index serves `accession =`, so a join of `genomes` with a table is quadratic: about 37 hours by extrapolation, 2.1 s with a hash index (`sql_accession_index.patch`). `SELECT *` decodes columns one after another (1.6 s, 0.8 s in parallel). zstd 19 takes twice the time of 17 for 0.5%. | `table.rs:44`, `1258`; `sql.rs:112`, `230` | agent | joins become usable; `table add` 31 s to 19 s |
+| E11 | **Encoder memory.** The seed index is rounded up to a power of two (230 MB to 173 MB on a pack of singletons, `index_exact_size_m2.patch`), and every token is held as a 48-byte struct until the pack is parsed (25 MB of an 83 MB peak on a species pack; measured, not built). | `gseq/matcher.rs:74`, `277` | agent | up to 25% of peak encode memory |
+| E12 | **Python.** `get()`, `gene_file()` and `fetch()` decode the pack once per call: 57 genomes of one pack take 42 s one at a time and 1.7 s through `genomes()`. There is no batch call for genes or regions. | `python/src/lib.rs:314`, `387` | agent | about 16x for the genes of a pack |
+
+Tried and found not worth it: fat LTO, one codegen unit and `target-cpu=x86-64-v3` (within ±5%, inside the run-to-run
+spread); largest-pack-first scheduling (no faster, 70% more memory); branch-free renormalisation in the decoder
+(slower); reading part of a pack for a one-genome query (4–6 ms of 230 ms).
+
+### 9.3 Compression
+
+| ID | Finding | Evidence | Gain |
+|---|---|---|---|
+| C1 | After a missed prediction, the base is coded from the order-6 row, which does not know what the predicted base was. In species packs 68–73% of misses are transitions. A small adaptive table of the three other bases, in the context of the predicted base, replaces the row after a miss. It changes the stream format and adds about 2% to decode time. | agent, on 15-genome species packs and pooled test packs (`subst_table_c1_on_d4.patch`); not measured on R232 | species packs −1.3% to −1.9%; pooled packs −0.07% to −0.25% |
+| E3 | Seed step 4, once E2 has paid for it (§9.2). | confirmed on one sparse pack | −0.53% on that pack |
+
+### 9.4 Quality of life
+
+| ID | Finding | Evidence |
+|---|---|---|
+| U1 | **A failed build cannot be resumed or salvaged.** One truncated input ends the build and removes the temporary file. `build --keep-going` could finish the other packs, list the failed genomes and exit 1, leaving `append` to add them. | agent |
+| U2 | **`genes add` discards the whole run for one refused genome**, and says so only at the end: one empty GFF among 901,341 cost 1 h 47 min, then 1 h 27 min on the second try. A `--skip-refused` or check-only mode would avoid it. A missing gene file is reported as genes that "do not fit". | agent, from the project's own logs |
+| U3 | **`gc_cont` in rebuilt Prodigal files** differs from Prodigal's for 26% of genes, by design; with it masked, all 171 files compared were identical. An extract option that applies Prodigal's own rule would allow checks against GTDB's MD5s and stores nothing. | agent |
+| U4 | **`extract -O` overwrites without a word and cannot resume.** `--skip-existing` would skip a pack whose files all exist. | agent |
+| U5 | **`.zst`, `.bz2` and `.xz` inputs are stored as opaque bytes**; the log says only "N genomes stored verbatim". Recognise the magic bytes, decode zstd (already linked) and refuse the others. | agent |
+| U6 | **A miss gives no help.** `s__Helicobacter pylori` (the archive has `pylori_C`) and an accession without its version get "not found" with no suggestion; 100,000 unknown accessions write 100,000 log lines; `--sql` whose first column is not an accession takes 8 s and prints a line per row. | agent |
+| U7 | **`--order` and `--representatives` never say how many accessions matched**; a file of unknown accessions is accepted and ignored. | agent |
+| U8 | **`build --dry-run` stops after planning** and checks no inputs, output path, tables or genes; `append --dry-run` does more. | agent |
+| U9 | **The default memory budget ignores the job's control group**: it reads the root group's limit, so under Slurm or systemd limits it is 80% of the machine. The Python binding has no default budget at all. | reading |
+| U10 | **Metadata.** The NULL spellings are fixed and miss GTDB's own `na` (`ncbi_isolate` is `"na"` 425,305 times). `table add` shows inferred types only at debug level. `table list` and `table describe` do not exist (`table schema` does). Booleans are 0/1 in SQL but `t`/`f` in the summary. Exported reals are normalised (`0.10` becomes `0.1`). | agent |
+| U11 | **SQL limits.** A large sort writes temporary files to `/var/tmp` (1.85 GB in the test), although the README says a query cannot write a file. There is no limit on time or memory: a recursive query runs until killed. | agent |
+| U12 | **Python.** No `with` or `close()`, no batch access to genes, `accessions=` rejects a set, a mistyped taxon returns an empty list, a panic surfaces as `PanicException` (not caught by `except Exception`), and the binding's own test is run by nothing and skips tables and genes. | agent |
+| U13 | **Tests.** Nothing pins the on-disk format: with one literal-model constant changed, all 79 tests pass and the binary cannot read existing archives. A small committed archive with expected MD5s would catch it. No command-line test covers genes. `cargo test --no-default-features` fails. The mutation fuzz does not reach the table and gene column parsers (`fuzz_ext.rs` does, and found the overflows of B46). | agent |
+| U14 | **Documentation.** The README says R232 has not been rebuilt with the current literal model, shows "Format (v2)" and a sample `info` with container v1. `rust-version = "1.100"` is a pin, not a minimum: 1.91 builds it. `<ARCHIVE>` has no description in any help text. `clap`, `clap_complete` and `log4rs` are dependencies of the library and of the Python wheel, though only the binary uses them. `sql.rs` allows `unsafe` for the whole module where three items need it. | agent |
+
+### 9.5 Suggested order
+
+1. E1 and E2 (done): the largest gains, no format change. Then E3, which is a one-line default now that E2 is in.
+2. The bugs that give wrong results or lose work in ordinary use: B20, B22, B24, B25, B26, B27, B28, B30, B31, B33.
+3. The cheap guards: B21 (refuse to truncate behind a structurally valid footer), B32, B38, B39, B40, B42, B43.
+4. U13's format fixture and a genes command-line test, before any further codec change.
+5. E4, E5 and U2, which together take hours off an R232 build with genes and its verify.

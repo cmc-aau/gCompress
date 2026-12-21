@@ -1,0 +1,70 @@
+--- snap/gcompress/src/genes.rs	2026-12-21 10:38:52.000000000 +1000
++++ agent_genes/crate/src/genes.rs.fast	2026-12-21 11:22:24.884271850 +1000
+@@ -93,11 +93,24 @@
+     }
+ }
+ 
++/// Index of a base in TCAG order; 4 for anything else.
++static BASE_IDX: [u8; 256] = {
++    let mut t = [4u8; 256];
++    t[b'T' as usize] = 0;
++    t[b'C' as usize] = 1;
++    t[b'A' as usize] = 2;
++    t[b'G' as usize] = 3;
++    t
++};
++
+ /// The amino acid of a codon (three bases of a gene's own strand); `X` if it has an N.
++#[inline(always)]
+ fn amino(code: &[u8; 64], c: &[u8]) -> u8 {
+-    match (base_index(c[0]), base_index(c[1]), base_index(c[2])) {
+-        (Some(a), Some(b), Some(d)) => code[a * 16 + b * 4 + d],
+-        _ => b'X',
++    let (a, b, d) = (BASE_IDX[c[0] as usize], BASE_IDX[c[1] as usize], BASE_IDX[c[2] as usize]);
++    if (a | b | d) & 4 != 0 {
++        b'X'
++    } else {
++        code[(a as usize) * 16 + (b as usize) * 4 + d as usize]
+     }
+ }
+ 
+@@ -141,16 +154,34 @@
+ /// and of the lines that follow, only the characters from `A` to `z` count, as Prodigal reads
+ /// them.
+ pub fn contigs_of(fasta: &[u8]) -> Vec<Contig> {
++    static VIEW: [u8; 256] = {
++        let mut t = [0u8; 256];
++        let mut i = b'A' as usize;
++        while i <= b'z' as usize {
++            t[i] = b'N';
++            i += 1;
++        }
++        t[b'A' as usize] = b'A'; t[b'C' as usize] = b'C'; t[b'G' as usize] = b'G'; t[b'T' as usize] = b'T';
++        t[b'a' as usize] = b'A'; t[b'c' as usize] = b'C'; t[b'g' as usize] = b'G'; t[b't' as usize] = b'T';
++        t
++    };
+     let mut out: Vec<Contig> = Vec::new();
+-    for line in fasta.split(|&b| b == b'\n') {
++    let mut pos = 0;
++    while pos < fasta.len() {
++        let end = memchr::memchr(b'\n', &fasta[pos..]).map_or(fasta.len(), |i| pos + i);
++        let line = &fasta[pos..end];
++        pos = end + 1;
+         let line = line.strip_suffix(b"\r").unwrap_or(line);
+         if let Some(h) = line.strip_prefix(b">") {
+             out.push(Contig { header: h.to_vec(), seq: Vec::new() });
+         } else if let Some(c) = out.last_mut() {
+-            c.seq.extend(line.iter().filter(|b| (b'A'..=b'z').contains(b)).map(|b| match b.to_ascii_uppercase() {
+-                x @ (b'A' | b'C' | b'G' | b'T') => x,
+-                _ => b'N',
+-            }));
++            c.seq.reserve(line.len());
++            for &b in line {
++                let v = VIEW[b as usize];
++                if v != 0 {
++                    c.seq.push(v);
++                }
++            }
+         }
+     }
+     out

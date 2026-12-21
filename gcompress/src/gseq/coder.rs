@@ -101,6 +101,7 @@ impl BitIo for Encoder {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Decoder<'a> {
     pub(super) low: u32,
     pub(super) range: u32,
