@@ -45,20 +45,20 @@ impl Archive {
         if let Some(v) = self.view.get() {
             return Ok(v.clone());
         }
-        let v = py.allow_threads(|| GenomeView::new(self.inner.clone())).map_err(runtime)?;
+        let v = py.detach(|| GenomeView::new(self.inner.clone())).map_err(runtime)?;
         Ok(self.view.get_or_init(|| Arc::new(v)).clone())
     }
 
     /// The genomes of `ids` (all when `None`) for which the SQL expression `expr` is true.
     fn ids_where(&self, py: Python<'_>, ids: Option<Vec<u32>>, expr: &str) -> PyResult<Vec<u32>> {
         let view = self.view(py)?;
-        let mut found = py.allow_threads(|| gcompress_core::sql::Sql::open(view, ids).and_then(|s| s.ids_where(expr))).map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+        let mut found = py.detach(|| gcompress_core::sql::Sql::open(view, ids).and_then(|s| s.ids_where(expr))).map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         found.sort_unstable();
         Ok(found)
     }
 }
 
-fn cell_to_py(py: Python<'_>, c: Cell) -> PyResult<PyObject> {
+fn cell_to_py(py: Python<'_>, c: Cell) -> PyResult<Py<PyAny>> {
     Ok(match c {
         Cell::Null => py.None(),
         Cell::Int(v) => v.into_pyobject(py)?.into_any().unbind(),
@@ -100,10 +100,10 @@ impl Table {
         self.names.iter().position(|n| n == name).ok_or_else(|| PyKeyError::new_err(format!("no column {name:?} in {}", self.label)))
     }
 
-    fn column_list(&self, py: Python<'_>, i: usize) -> PyResult<Vec<PyObject>> {
+    fn column_list(&self, py: Python<'_>, i: usize) -> PyResult<Vec<Py<PyAny>>> {
         match &self.data {
             TableData::Stored(t) => {
-                let c = py.allow_threads(|| t.column(i)).map_err(runtime)?;
+                let c = py.detach(|| t.column(i)).map_err(runtime)?;
                 (0..self.rows).map(|r| cell_to_py(py, c.cell(r))).collect()
             }
             TableData::Result(cols) => cols[i]
@@ -127,7 +127,7 @@ impl Table {
             None => (0..self.names.len()).collect(),
         };
         if let TableData::Stored(t) = &self.data {
-            py.allow_threads(|| t.preload(&idx)).map_err(runtime)?;
+            py.detach(|| t.preload(&idx)).map_err(runtime)?;
         }
         let d = PyDict::new(py);
         for i in idx {
@@ -154,7 +154,7 @@ impl Table {
     }
 
     /// A column as a list: int, float, bool, str (dates as "YYYY-MM-DD") or None.
-    fn __getitem__(&self, py: Python<'_>, name: &str) -> PyResult<Vec<PyObject>> {
+    fn __getitem__(&self, py: Python<'_>, name: &str) -> PyResult<Vec<Py<PyAny>>> {
         let i = self.position(name)?;
         self.column_list(py, i)
     }
@@ -171,14 +171,14 @@ impl Table {
 
     /// A pandas DataFrame of the columns (all, or those named). Needs pandas.
     #[pyo3(signature = (columns=None))]
-    fn to_pandas(&self, py: Python<'_>, columns: Option<Vec<String>>) -> PyResult<PyObject> {
+    fn to_pandas(&self, py: Python<'_>, columns: Option<Vec<String>>) -> PyResult<Py<PyAny>> {
         let d = self.dict(py, columns)?;
         Ok(py.import("pandas")?.getattr("DataFrame")?.call1((d,))?.unbind())
     }
 
     /// A polars DataFrame of the columns (all, or those named). Needs polars.
     #[pyo3(signature = (columns=None))]
-    fn to_polars(&self, py: Python<'_>, columns: Option<Vec<String>>) -> PyResult<PyObject> {
+    fn to_polars(&self, py: Python<'_>, columns: Option<Vec<String>>) -> PyResult<Py<PyAny>> {
         let d = self.dict(py, columns)?;
         Ok(py.import("polars")?.getattr("DataFrame")?.call1((d,))?.unbind())
     }
@@ -241,7 +241,7 @@ impl Archive {
         let Some(e) = self.inner.catalog.tables.iter().find(|t| t.name == name) else {
             return Err(PyKeyError::new_err(format!("no table {name:?} (tables: {})", self.tables().join(", "))));
         };
-        let t = py.allow_threads(|| LoadedTable::load(&self.inner, e)).map_err(runtime)?;
+        let t = py.detach(|| LoadedTable::load(&self.inner, e)).map_err(runtime)?;
         Ok(Table { names: t.names(), rows: t.rows(), label: format!("table {name}"), data: TableData::Stored(Arc::new(t)) })
     }
 
@@ -250,7 +250,7 @@ impl Archive {
     fn sql(&self, py: Python<'_>, query: &str) -> PyResult<Table> {
         let view = self.view(py)?;
         let (names, cols) = py
-            .allow_threads(|| -> anyhow::Result<(Vec<String>, Vec<Vec<SqlValue>>)> {
+            .detach(|| -> anyhow::Result<(Vec<String>, Vec<Vec<SqlValue>>)> {
                 let sql = gcompress_core::sql::Sql::open(view, None)?;
                 let mut names = Vec::new();
                 let mut cols: Vec<Vec<SqlValue>> = Vec::new();
@@ -321,7 +321,7 @@ impl Archive {
             _ => return Err(PyValueError::new_err(format!("kind must be gff, genes or proteins, not {kind:?}"))),
         };
         self.id(accession)?;
-        let f = py.allow_threads(|| self.inner.gene_files(accession, set, want)).map_err(runtime)?;
+        let f = py.detach(|| self.inner.gene_files(accession, set, want)).map_err(runtime)?;
         let text = match kind {
             "gff" => f.gff,
             "genes" => f.fna,
@@ -339,7 +339,7 @@ impl Archive {
     /// The FASTA file of one genome as bytes, exactly as it was added.
     fn get<'py>(&self, py: Python<'py>, accession: &str) -> PyResult<Bound<'py, PyBytes>> {
         self.id(accession)?;
-        let data = py.allow_threads(|| self.inner.genome(accession)).map_err(runtime)?;
+        let data = py.detach(|| self.inner.genome(accession)).map_err(runtime)?;
         Ok(PyBytes::new(py, &data))
     }
 
@@ -375,7 +375,7 @@ impl Archive {
     /// The contigs of a genome as (name, length, description), without decoding sequence.
     fn contigs(&self, py: Python<'_>, accession: &str) -> PyResult<Vec<(String, u64, String)>> {
         let g = &self.inner.catalog.genomes[self.id(accession)? as usize];
-        let index = py.allow_threads(|| self.inner.read_pack_index(g.pack)).map_err(runtime)?;
+        let index = py.detach(|| self.inner.read_pack_index(g.pack)).map_err(runtime)?;
         let Some(contigs) = index.contigs(g.index as usize).map_err(runtime)? else {
             return Err(PyValueError::new_err(format!("{accession} is stored verbatim (its file is not FASTA) and has no contigs")));
         };
@@ -394,7 +394,7 @@ impl Archive {
             _ => return Err(PyValueError::new_err("give both start and end, or neither")),
         };
         let region = Region { accession: accession.to_string(), contig: contig.to_string(), range };
-        let seq = py.allow_threads(|| self.inner.fetch_regions(&[region]).remove(0)).map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
+        let seq = py.detach(|| self.inner.fetch_regions(&[region]).remove(0)).map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         String::from_utf8(seq.seq).map_err(|_| PyValueError::new_err("the sequence is not text"))
     }
 }
@@ -413,7 +413,7 @@ impl GenomeIter {
 
     fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<(String, String, Bound<'py, PyBytes>)>> {
         // waiting for the next genome must not hold the interpreter lock
-        let item = py.allow_threads(|| self.stream.lock().unwrap_or_else(|e| e.into_inner()).next());
+        let item = py.detach(|| self.stream.lock().unwrap_or_else(|e| e.into_inner()).next());
         match item {
             None => Ok(None),
             Some(Err(e)) => Err(runtime(e)),
