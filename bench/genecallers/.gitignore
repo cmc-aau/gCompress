@@ -1,0 +1,7 @@
+# Inputs, reference files and caller output are fetched or rebuilt by the scripts (out/ is 32 GB)
+/genomes/
+/ref/
+/out/
+/logs/
+/pgap_in/*/genome.fna
+__pycache__/

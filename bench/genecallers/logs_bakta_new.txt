@@ -1,0 +1,5 @@
+bakta GCF_000007345.1 exit 0
+bakta GCF_000300255.2 exit 0
+bakta GCF_000011585.1 exit 0
+bakta GCF_000014965.1 exit 0
+bakta GCF_000010045.1 exit 0

@@ -1,0 +1,5 @@
+prokka GCF_000007345.1 exit 0
+prokka GCF_000300255.2 exit 0
+prokka GCF_000011585.1 exit 0
+prokka GCF_000014965.1 exit 0
+prokka GCF_000010045.1 exit 0

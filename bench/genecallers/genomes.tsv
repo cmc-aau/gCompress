@@ -1,0 +1,16 @@
+accession	organism	domain	transl_table	note
+GCA_000503875.1	Absconditabacterales (SR1) sp000503875	Bacteria	25	complete, 1 contig
+GCA_002761215.1	Gracilibacteria BD1-5 sp002761215	Bacteria	25	complete, 1 contig
+GCF_001272835.1	Mycoplasmoides pneumoniae	Bacteria	4	complete
+GCF_000008305.1	Mesoplasma florum	Bacteria	4	complete
+GCF_000005845.2	Escherichia coli K-12 MG1655	Bacteria	11	complete
+GCF_000009045.1	Bacillus subtilis 168	Bacteria	11	complete, low GC
+GCF_000006765.1	Pseudomonas aeruginosa PAO1	Bacteria	11	complete, 66% GC
+GCA_031258195.1	Bacteroidales JAIRNF01 sp031258195	Bacteria	11	draft MAG, 61 contigs
+GCF_000091665.1	Methanocaldococcus jannaschii DSM 2661	Archaea	11	3 replicons
+GCF_000025685.1	Haloferax volcanii DS2	Archaea	11	5 replicons, 65% GC
+GCF_000007345.1	Methanosarcina acetivorans C2A	Archaea	11	complete; Pyl genes (mtmB/mttB/mtbB, NCBI calls them pseudogenes); 38 ribosomal-slippage CDS parts
+GCF_000300255.2	Candidatus Methanomethylophilus alvi Mx1201	Archaea	11	complete; Pyl genes (Methanomassiliicoccales), NCBI pseudogenes
+GCF_000011585.1	Methanococcus maripaludis S2	Archaea	11	complete; 10 Sec CDS
+GCF_000014965.1	Syntrophobacter fumaroxidans MPOB	Bacteria	11	complete; 34 Sec CDS
+GCF_000010045.1	Desulfitobacterium hafniense Y51	Bacteria	11	complete; Pyl (bacterial), 3 Sec CDS, 12 ribosomal-slippage CDS parts

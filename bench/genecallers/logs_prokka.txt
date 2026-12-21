@@ -1,0 +1,12 @@
+prokka GCA_000503875.1 exit 0
+prokka GCA_002761215.1 exit 0
+prokka GCF_001272835.1 exit 0
+prokka GCF_000008305.1 exit 0
+prokka GCF_000005845.2 exit 0
+prokka GCF_000009045.1 exit 0
+prokka GCF_000006765.1 exit 0
+prokka GCA_031258195.1 exit 0
+prokka GCF_000091665.1 exit 0
+prokka GCF_000025685.1 exit 0
+./run_callers.sh: line 22: syntax error near unexpected token `;;'
+./run_callers.sh: line 22: `.fna --out out/balrog/$acc.gff --temp=$PWD/out/balrog/tmp/ --table $bt ;;'

@@ -1,0 +1,5 @@
+glimmer GCF_000007345.1 ok
+glimmer GCF_000300255.2 ok
+glimmer GCF_000011585.1 ok
+glimmer GCF_000014965.1 ok
+glimmer GCF_000010045.1 ok

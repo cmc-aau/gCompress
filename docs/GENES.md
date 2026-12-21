@@ -1,4 +1,4 @@
-# Genes stored as coordinates (design 2026-12-20, revised and built 2026-12-21)
+# Genes stored as coordinates (design 2026-12-20, revised and built 2026-12-21; §5.5 revised from eleven callers 2026-12-21)
 
 The Prodigal profile is built (step 1 of §8); §11 has what was measured. The generic profile (§5.5) is not. This
 document describes how gCompress can keep the gene calls of a genome (a GFF file) in an
@@ -10,7 +10,7 @@ decisions taken on 2026-12-21.
 
 - A gene is stored as its position on a contig, its strand, and the other fields of its GFF line. Its sequence is
   cut from the genome the archive already holds, and its protein is translated on the fly with the translation
-  table the GFF or the genes table states.
+  table the GFF or the genes table states, with any `transl_except` the GFF gives (selenocysteine as `U`).
 - For GTDB's Prodigal files, gCompress gives back the three files under their GTDB names, `<acc>_protein.gff`,
   `_protein.fna` and `_protein.faa`. They match Prodigal's files except in two deliberate ways:
   - **Gene GC is computed from the gene.** Prodigal's `gc_cont` is wrong on the − strand, and gCompress does not
@@ -230,29 +230,127 @@ If any genome fails, the command stops with an error and writes nothing, so the 
 error lists the first ten genomes and why each failed, and counts the rest, as `build` does for unreadable inputs;
 `--refused FILE` writes them all. None of the 2,300 genomes tested is refused.
 
-### 5.5 Other GFF producers
+### 5.5 Other gene callers: the generic profile
 
-A **generic profile** covers any GFF3 (NCBI PGAP, Bakta, Prokka). It stores:
+Eleven gene callers were run on 15 genomes and their files compared (`bench/genecallers/README.md`, 2026-12-21).
+The genomes cover tables 4, 11 and 25, a 61-contig draft, selenocysteine (Sec, the 21st amino acid, read from UGA),
+pyrrolysine (Pyl, the 22nd, read from UAG) and programmed ribosomal frameshifts. What follows is what that showed
+gCompress must handle.
+
+**Which profile each caller needs.**
+
+| Caller | Profile |
+|---|---|
+| Prodigal | Prodigal |
+| Pyrodigal | Prodigal, with two variants: the source (`pyrodigal_v3.7.1`), and a CDS `ID` of `<contig name>_<n>` where Prodigal writes `<seqnum>_<n>`. Its FASTA headers keep `ID=<seqnum>_<n>`. `seqhdr` holds the first word, already one of §3's two choices. |
+| Prodigal-gv | Prodigal, with a `genetic_code` attribute on each CDS |
+| NCBI and PGAP, Bakta, Prokka, Balrog, FragGeneScan | generic |
+| Glimmer3, MetaGeneAnnotator, GeneMarkS-2 as PGAP runs it | none: they write no GFF (`.predict`, tab text, LST) |
+
+gCompress reads GFF3 only. The three formats without GFF are converted first. `bench/genecallers` has a converter
+for each (`glimmer_to_gff.py`, `mga_to_gff.py`, `gms2_lst_to_gff.py`), and the converted GFF is what comes back.
+
+**What the generic profile stores:**
 
 - seqid as a contig index;
 - start and end as gaps;
-- strand and phase as bits;
+- strand and column 8 as bits;
 - source, type and score as dictionary-coded text;
 - the attributes as key and value columns.
 
-The order of lines, comments and directives is stored too, so the GFF comes back exactly. Gene and protein FASTA
-are built from the CDS features. These FASTA files use a documented header (`>{seqid}_{n} # start # end # strand #
-ID=…`), since these tools write no FASTA of their own to match.
+The order of lines, comments and directives is stored too, and so are lines that are not CDS: gene, exon, tRNA,
+rRNA, ncRNA, CRISPR arrays, repeats, regions, oriC and gaps (PGAP, Bakta, Prokka). So the GFF comes back exactly.
 
-The translation table is the CDS's `transl_table` attribute, or else the genome's table from the genes table. A CDS
-with neither is refused. The same-FASTA check is what such a GFF allows:
+**What the reader must understand.**
 
-- seqids must name the archive's contigs;
-- `##sequence-region` lengths, where given, must match;
-- coordinates must lie within contigs;
-- complete CDSs must end in a stop codon of their table.
+- **The translation table is rarely stated.**
+  - NCBI and PGAP give `transl_table` on every CDS, and the Prodigal family gives it per contig.
+  - Bakta, Prokka, Balrog, FragGeneScan and the three converted formats give none, so for them the genes table
+    must.
+  - A stated table can be wrong: Prodigal-gv stated table 4 for both table-25 genomes. Where the genes table also
+    gives one, the "must agree" rule of §5.4 refuses the genome.
+- **One gene can span several CDS lines.**
+  - NCBI and PGAP write a gene with a programmed frameshift as several CDS lines with one `ID` and
+    `exception=ribosomal slippage`. PGAP did this for 32 of the 34 such genes here.
+  - CDS lines are grouped by `ID`, in file order, and the protein is the translation of the joined parts.
+- **`transl_except` is applied when translating.**
+  - NCBI, PGAP and Bakta write `transl_except=(pos:…,aa:Sec)`, and gCompress translates that codon as `U`. Pyl
+    would be `O`.
+  - PGAP gave all 61 Sec codons; Bakta gave 4. Every other caller ends the gene at the UGA, or misses the short
+    part before it.
+  - No caller states a Pyl codon: PGAP writes the eight Pyl genes as pseudo CDS.
+- **Pseudo CDS have no protein.** `pseudo=true` (NCBI, PGAP: 905 lines here) and Bakta's `pseudo=True` are kept in
+  the GFF and in the gene FASTA, which PGAP's `annot_cds_from_genomic.fna` also does, but not in the protein FASTA.
+  - A pseudo CDS may hold an internal stop.
+  - It is not held to the stop-codon check.
+- **Partial genes are marked five ways, or not at all.**
+  - Prodigal writes `partial=xy`.
+  - NCBI writes `partial=true` with `start_range` or `end_range`.
+  - GeneMarkS-2 writes `<` or `>`, and MetaGeneAnnotator complete flags.
+  - Bakta keeps edge genes only with `--partial`, and marks them `pseudo=True`, like real pseudogenes.
+  - Prokka runs Prodigal with closed ends, so it calls no partial genes. Balrog and FragGeneScan mark none.
+  - gCompress therefore derives the flag: a CDS that reaches a contig end with no start codon (or no stop codon)
+    at that end is partial, whatever the attributes say. The attributes still come back as written.
+- **Column 8 is not always the phase.** FragGeneScan writes its reading frame there: all 48,572 of its CDS are
+  whole codons, yet 0, 1 and 2 each fill a third. So column 8 is used as the phase only for a CDS that is partial
+  at its 5' end. A complete CDS is read from its start codon, and the later lines of a joined gene continue the
+  earlier ones. In NCBI's and PGAP's files a non-zero phase appears only on a CDS partial at its 5' end, on a later
+  line of a joined gene, or on a pseudo CDS, so this rule loses nothing there.
+- **A CDS can cross the origin.** NCBI writes an end beyond the contig's length on a circular replicon (3 CDS
+  here); the gene is the contig's tail followed by its head. Glimmer writes start > stop, which its converter
+  turns into the same form.
+- **`##FASTA` trailers** (Bakta, Prokka) hold the genome itself. gCompress does not store the trailer. It checks it
+  base for base against the archived genome, a stronger same-FASTA check than coordinates allow. It stores the
+  line width and writes the trailer back from the genome.
 
-This profile is not prototyped; it is the second step (§8).
+**Gene and protein FASTA.** PGAP, Bakta, Prokka and FragGeneScan write their own, and their headers can be rebuilt
+from the GFF:
+
+| Caller | Header | Line width | Holds |
+|---|---|---|---|
+| PGAP | `>lcl|<seqid>_cds_<locus_tag>_<n> [gene=…] [locus_tag=…] [protein=…] [protein_id=…] [location=…] [gbkey=CDS]`; proteins `_prot_` | 70 | CDS, pseudo CDS in the gene file |
+| Bakta | `>locus_tag product` | one line | CDS and other features in `.ffn`, Sec as `U` in `.faa` |
+| Prokka | `>locus_tag product` | 60 | CDS and RNA genes in `.ffn` |
+| FragGeneScan | `>ID` | one line | CDS |
+
+Each of these is a small header template per caller, recorded with the gene set. Callers that write no FASTA
+(Balrog, and the three converted formats) get the Prodigal-style header `>{seqid}_{n} # start # end # strand #
+ID=…`.
+
+Proteins translated from the GFF and the genome, with the rules above, against the callers' own files:
+
+| Caller | Proteins | Identical by plain translation | The rest |
+|---|---|---|---|
+| Prokka | 44,181 | all | |
+| Bakta | 44,204 | 44,200 | 4 Sec proteins, identical once `transl_except` is applied |
+| PGAP | 43,376 | 43,203 | 173, each explained by one rule below |
+| FragGeneScan | 48,572 | 44,412 | all in table-4 and table-25 genomes |
+
+PGAP's 173 differences:
+
+- 108 are CDS lines of a joined frameshifted gene;
+- 59 are Sec CDS with `transl_except`;
+- 6 have an incomplete codon at a contig edge. NCBI translates such a codon when its first two bases fix the amino
+  acid (`GC?` → A), and gCompress must do the same.
+
+FragGeneScan knows only the standard code. In table-4 and table-25 genomes its genes end at UGA, which is not a
+stop there, so the check below refuses those genomes: their genes were called with the wrong code.
+
+As for the Prodigal profile (§4), when the genes table names the caller's FASTA files, gCompress compares them with
+the files it rebuilds and refuses the genome on any difference.
+
+**The same-FASTA check** is what such a GFF allows:
+
+- seqids name the archive's contigs, by the first word of each FASTA header (every caller uses that);
+- `##sequence-region` lengths, where given, match;
+- coordinates lie within contigs, apart from the origin-crossing end above;
+- a complete CDS ends in a stop codon of its table, except a pseudo CDS and a CDS line that is not the last part
+  of its gene;
+- a `##FASTA` trailer equals the genome.
+
+The CDS's `transl_table` gives its table, or else the genes table. A CDS with neither is refused.
+
+This profile is not built. It is step 2 of §8.
 
 ## 6. Commands
 
@@ -358,7 +456,8 @@ GFF-only query skip the genome. That is worth it only if GFF-only queries become
      `extract --files`, `info`, `verify`, `subset` and `compact`.
    - R232: add the genes to the current archive, `bench/m5/r232_reps.gcz`, with `genes add` and no rebuild.
      Scores are left out, as by default. Record sizes and times in DESIGN.md.
-2. **Generic profile** (§5.5), with NCBI PGAP's GFF as the test case.
+2. **Generic profile** (§5.5). Tests: the 15 genomes and eleven callers of `bench/genecallers`, with NCBI PGAP's
+   GFF first.
 3. **Coder tuning** for the score columns, if they come into use.
 
 Tests:
@@ -398,6 +497,9 @@ Samples:
 
 - 300 genomes drawn from `genome_dirs.tsv` with seed 7 (`sample300.txt`, 991,137 genes);
 - 2,000 more with seed 11 (`sample2000.txt`, 6,425,862 genes).
+
+The generic profile (§5.5) rests on `bench/genecallers/`: eleven callers on 15 genomes chosen for tables 4, 11
+and 25, a draft, Sec, Pyl and frameshifts. Its `README.md` has the findings and `compare.md` the full counts.
 
 All 2,300 run Prodigal in single mode: 2,285 on table 11, 14 on table 4 and one on table 25. Every contig's Model
 Data line states its table. 554 genomes have ambiguous codons (46,135 protein lines with `X`), and 8% of genes are
