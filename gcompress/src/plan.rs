@@ -26,28 +26,38 @@ pub fn check_inputs(genomes: &[InputGenome]) -> Result<()> {
     let bad: Vec<String> = genomes
         .par_iter()
         .filter_map(|g| {
-            let r = match std::fs::metadata(&g.path) {
-                Ok(m) if m.is_file() => {
-                    // opened and its first bytes read: a file without read permission, or on
-                    // a disk that fails, is found now
-                    // a file whose compression gCompress does not read is found now, too
-                    let mut head = [0u8; 6];
-                    match std::fs::File::open(&g.path).and_then(|f| std::os::unix::fs::FileExt::read_at(&f, &mut head, 0)) {
-                        Ok(n) => match crate::archive::input_compression(&head[..n]) {
-                            crate::archive::InputCompression::Unsupported(what) => Some(format!("{}: {} is {what}-compressed; gCompress reads plain, gzip and zstd files", g.accession, g.path)),
-                            _ => None,
-                        },
-                        Err(e) => Some(format!("{}: {}: {e}", g.accession, g.path)),
-                    }
-                }
-                Ok(_) => Some(format!("{}: {} is not a file", g.accession, g.path)),
-                Err(e) => Some(format!("{}: {}: {e}", g.accession, g.path)),
-            };
+            let r = check_input(g);
             progress.inc(1);
             r
         })
         .collect();
     drop(progress);
+    unreadable_inputs(&bad)
+}
+
+/// Why the input file of `g` cannot be read, if it cannot: it is missing, not a file, cannot
+/// be opened or read (no permission, a failing disk), or is compressed in a way gCompress does
+/// not read.
+pub fn check_input(g: &InputGenome) -> Option<String> {
+    match std::fs::metadata(&g.path) {
+        Ok(m) if m.is_file() => {
+            let mut head = [0u8; 6];
+            match std::fs::File::open(&g.path).and_then(|f| std::os::unix::fs::FileExt::read_at(&f, &mut head, 0)) {
+                Ok(n) => match crate::archive::input_compression(&head[..n]) {
+                    crate::archive::InputCompression::Unsupported(what) => Some(format!("{}: {} is {what}-compressed; gCompress reads plain, gzip and zstd files", g.accession, g.path)),
+                    _ => None,
+                },
+                Err(e) => Some(format!("{}: {}: {e}", g.accession, g.path)),
+            }
+        }
+        Ok(_) => Some(format!("{}: {} is not a file", g.accession, g.path)),
+        Err(e) => Some(format!("{}: {}: {e}", g.accession, g.path)),
+    }
+}
+
+/// The error for the input files `bad` (reasons from [`check_input`]); nothing when it is
+/// empty. Lists ten.
+pub fn unreadable_inputs(bad: &[String]) -> Result<()> {
     if !bad.is_empty() {
         let more = if bad.len() > 10 { format!("\n  ... and {} more", bad.len() - 10) } else { String::new() };
         bail!("{} input file(s) cannot be read:\n  {}{}", bad.len(), bad[..bad.len().min(10)].join("\n  "), more);

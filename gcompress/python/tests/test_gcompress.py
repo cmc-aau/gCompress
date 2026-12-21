@@ -25,11 +25,21 @@ def main(path, binary):
     assert repr(ar).startswith("gcompress.Archive(")
     assert isinstance(ar.metadata, dict)
 
-    first, taxonomy = entries[0][0], entries[0][1]
+    # a genome with contigs (one stored verbatim has none), for the contig and region checks
+    at = next((i for i, e in enumerate(entries) if e[3] > 0), 0)
+    first, taxonomy = entries[at][0], entries[at][1]
+    verbatim = [e[0] for e in entries if e[3] == 0]
+    if verbatim:
+        try:
+            ar.contigs(verbatim[0])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a genome stored verbatim has no contigs")
     assert first in ar and "GCF_999999999.9" not in ar
     assert ar.taxonomy(first) == taxonomy
     fasta = ar.get(first)
-    assert hashlib.md5(fasta).hexdigest() == entries[0][5]
+    assert hashlib.md5(fasta).hexdigest() == entries[at][5]
     assert fasta == cli(binary, "extract", path, "--genome", first, "-c")
     assert ar.get("RS_" + first) == fasta, "GTDB prefixes are accepted"
     for call in (lambda: ar.get("GCF_999999999.9"), lambda: ar.taxonomy("nope"), lambda: ar.genomes(accessions=["nope"]), lambda: ar.contigs("nope")):
@@ -73,6 +83,16 @@ def main(path, binary):
             pass
         else:
             raise AssertionError("a bad region must raise ValueError")
+    # many regions at once: as one at a time, in order
+    assert ar.fetch_regions([(first, name, a, b), (first, name)]) == [whole[a - 1 : b], whole]
+    for bad in ([(first, name, 0, 5)], [(first, name, 5)], [(first, "no such contig")]):
+        try:
+            ar.fetch_regions(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a bad region must raise ValueError")
+    check_genes(ar, path, binary)
     check_tables(ar, path, binary)
     try:
         gcompress.Archive(path + ".missing")
@@ -81,6 +101,26 @@ def main(path, binary):
     else:
         raise AssertionError("a missing file must raise OSError")
     print(f"ok: {len(ar)} genomes, {len(in_species)} in {species}, {len(contigs)} contigs in {first}")
+
+
+def check_genes(ar, path, binary):
+    """The batch gene call gives what the single one and the command line give."""
+    for gene_set in ar.gene_sets:
+        accs = ar.accessions()[:40]
+        batch = ar.gene_files(accs, "gff", set=gene_set)
+        assert batch, f"no genes among the first genomes of set {gene_set}"
+        for acc in list(batch)[:5]:
+            assert batch[acc] == ar.gene_file(acc, "gff", set=gene_set)
+            out = cli(binary, "extract", path, "--genome", acc, "--set", gene_set, "--files", "gff", "-c", "-q").decode()
+            assert batch[acc] == out
+        caller = ar.gene_files(list(batch)[:5], "gff", set=gene_set, caller_gc=True)
+        assert set(caller) == set(list(batch)[:5])
+    try:
+        ar.gene_files(["no such accession"])
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("a missing accession must raise KeyError")
 
 
 def check_tables(ar, path, binary):

@@ -21,7 +21,7 @@ use gcompress_core::archive::{Archive as Core, GenomeStream, Region};
 use gcompress_core::table::{format_date, Cell, GenomeView, LoadedTable};
 use pyo3::exceptions::{PyIOError, PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyString};
+use pyo3::types::{PyBytes, PyDict, PyString, PyTuple};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -85,7 +85,7 @@ struct Archive {
 
 impl Archive {
     fn id(&self, accession: &str) -> PyResult<u32> {
-        self.inner.catalog.lookup(&[accession])[0].ok_or_else(|| PyKeyError::new_err(format!("accession not in archive: {accession}")))
+        self.inner.lookup(&[accession])[0].ok_or_else(|| PyKeyError::new_err(format!("accession not in archive: {accession}")))
     }
 
     fn view(&self, py: Python<'_>) -> PyResult<Arc<GenomeView>> {
@@ -249,7 +249,7 @@ impl Archive {
     }
 
     fn __contains__(&self, accession: &str) -> bool {
-        self.inner.catalog.lookup(&[accession])[0].is_some()
+        self.inner.lookup(&[accession])[0].is_some()
     }
 
     fn __repr__(&self) -> String {
@@ -378,6 +378,37 @@ impl Archive {
         String::from_utf8(text).map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
+    /// Gene files of many genomes at once, as a dict from accession to text: `kind`, `set` and
+    /// `caller_gc` as for `gene_file`. Each pack is decoded once, and the packs in parallel,
+    /// where `gene_file` decodes a genome's pack on every call. Genomes without genes in the
+    /// set are left out. Every file is held in memory until the call returns.
+    #[pyo3(signature = (accessions, kind="proteins", set=None, caller_gc=false))]
+    fn gene_files(&self, py: Python<'_>, accessions: Vec<String>, kind: &str, set: Option<&str>, caller_gc: bool) -> PyResult<HashMap<String, String>> {
+        use gcompress_core::genes::Want;
+        let want = match kind {
+            "gff" => Want { gff: true, caller_gc, ..Want::NONE },
+            "genes" => Want { fna: true, caller_gc, ..Want::NONE },
+            "proteins" => Want { faa: true, caller_gc, ..Want::NONE },
+            _ => return Err(PyValueError::new_err(format!("kind must be gff, genes or proteins, not {kind:?}"))),
+        };
+        let (ids, missing) = self.inner.resolve_accessions(accessions.iter().map(|s| s.as_str()));
+        if let Some(m) = missing.first() {
+            return Err(PyKeyError::new_err(format!("accession not in archive: {m}")));
+        }
+        let files = work(py, || self.inner.gene_files_of(&ids, set, want)).map_err(runtime)?;
+        files
+            .into_iter()
+            .map(|(acc, f)| {
+                let text = match kind {
+                    "gff" => f.gff,
+                    "genes" => f.fna,
+                    _ => f.faa,
+                };
+                Ok((acc, String::from_utf8(text).map_err(|e| PyValueError::new_err(e.to_string()))?))
+            })
+            .collect()
+    }
+
     /// GTDB taxonomy string of a genome.
     fn taxonomy(&self, accession: &str) -> PyResult<String> {
         let c = &self.inner.catalog;
@@ -446,6 +477,35 @@ impl Archive {
         let region = Region { accession: accession.to_string(), contig: contig.to_string(), range };
         let seq = work(py, || self.inner.fetch_regions(&[region]).remove(0)).map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         String::from_utf8(seq.seq).map_err(|_| PyValueError::new_err("the sequence is not text"))
+    }
+
+    /// Many sequences at once, as for `fetch`: `regions` is a list of (accession, contig) or
+    /// (accession, contig, start, end) tuples, and the result a list of strings in the same
+    /// order. Each pack is decoded once, and the packs in parallel.
+    fn fetch_regions(&self, py: Python<'_>, regions: Vec<Bound<'_, PyTuple>>) -> PyResult<Vec<String>> {
+        let mut rs = Vec::with_capacity(regions.len());
+        for t in &regions {
+            let range = match t.len() {
+                2 => None,
+                4 => {
+                    let (a, b): (u64, u64) = (t.get_item(2)?.extract()?, t.get_item(3)?.extract()?);
+                    if a < 1 || a > b {
+                        return Err(PyValueError::new_err("positions start at 1 and start must not exceed end"));
+                    }
+                    Some((a, b))
+                }
+                _ => return Err(PyValueError::new_err("a region is (accession, contig) or (accession, contig, start, end)")),
+            };
+            rs.push(Region { accession: t.get_item(0)?.extract()?, contig: t.get_item(1)?.extract()?, range });
+        }
+        let seqs = work(py, || self.inner.fetch_regions(&rs));
+        seqs.into_iter()
+            .zip(&rs)
+            .map(|(s, r)| {
+                let s = s.map_err(|e| PyValueError::new_err(format!("{} {}: {e:#}", r.accession, r.contig)))?;
+                String::from_utf8(s.seq).map_err(|_| PyValueError::new_err("the sequence is not text"))
+            })
+            .collect()
     }
 }
 

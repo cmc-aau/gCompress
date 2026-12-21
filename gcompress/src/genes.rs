@@ -1562,8 +1562,14 @@ impl GeneSet {
 
     /// Where the genes of each genome are: (pack, index) to (blob, slot, genes).
     pub fn locate(&self) -> HashMap<(u32, u32), (usize, u32, u32)> {
-        let mut m = HashMap::with_capacity(self.n_genomes() as usize);
-        for (bi, b) in self.blobs.iter().enumerate() {
+        self.locate_in(|_| true)
+    }
+
+    /// [`GeneSet::locate`] for the genomes of the packs for which `pack` is true.
+    pub fn locate_in(&self, pack: impl Fn(u32) -> bool) -> HashMap<(u32, u32), (usize, u32, u32)> {
+        let mut m = HashMap::new();
+        for (bi, b) in self.blobs.iter().enumerate().filter(|(_, b)| pack(b.pack)) {
+            m.reserve(b.live.len());
             for l in &b.live {
                 m.insert((b.pack, l.index), (bi, l.slot, l.genes));
             }

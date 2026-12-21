@@ -1241,3 +1241,34 @@ fn prodigal_genes_add_extract_replace_and_drop() {
     assert!(!text_of(&["info", &archive]).contains("prodigal:"));
     fails(&["extract", &archive, "--all", "--files", "gff", "-c", "--require-genes", "-q"], "gene");
 }
+
+/// Review E4: the input files are checked while the packs are encoded. A missing file and a
+/// file gCompress does not read stop `build` and `append`, the error lists both, and nothing is
+/// written: no archive, no temporary file, the archive appended to unchanged.
+#[test]
+fn unreadable_inputs_stop_build_and_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    write_genomes(d, 0..12, "genomes.tsv");
+    // genome 3 is missing, genome 8 is bzip2
+    std::fs::remove_file(p("GCF_000000003.1.fna")).unwrap();
+    std::fs::write(p("GCF_000000008.1.fna"), b"BZh91AY&SY not really bzip2").unwrap();
+    let archive = p("a.gcz");
+    let out = gcompress(&["build", "-g", &p("genomes.tsv"), "-o", &archive, "--min-pack-bases", "50000", "-t", "2"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("2 input file(s) cannot be read"), "{err}");
+    assert!(err.contains("GCF_000000003.1") && err.contains("GCF_000000008.1: ") && err.contains("bzip2-compressed"), "{err}");
+    assert!(!Path::new(&archive).exists() && !Path::new(&p("a.gcz.tmp")).exists());
+    // the same files appended to an archive of the others
+    let table = std::fs::read_to_string(p("genomes.tsv")).unwrap();
+    let (good, bad): (Vec<&str>, Vec<&str>) = table.lines().partition(|l| !l.starts_with("GCF_000000003.1") && !l.starts_with("GCF_000000008.1"));
+    std::fs::write(p("good.tsv"), good[..6].join("\n") + "\n").unwrap();
+    ok(&["build", "-g", &p("good.tsv"), "-o", &archive, "-q"]);
+    let before = std::fs::read(&archive).unwrap();
+    std::fs::write(p("more.tsv"), [&good[6..], &bad[..]].concat().join("\n") + "\n").unwrap();
+    fails(&["append", &archive, "-g", &p("more.tsv"), "-q"], "2 input file(s) cannot be read");
+    assert_eq!(std::fs::read(&archive).unwrap(), before);
+    // a dry run checks them too, before planning
+    fails(&["append", &archive, "-g", &p("more.tsv"), "--dry-run", "-q"], "2 input file(s) cannot be read");
+}

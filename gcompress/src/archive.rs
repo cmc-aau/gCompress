@@ -391,6 +391,10 @@ pub(crate) fn write_catalog<W: Write>(w: &mut W, pos: u64, catalog: &Catalog) ->
     Ok(pos + cat.len() as u64 + FOOTER_LEN)
 }
 
+/// Threads that check the input files while packs are encoded: a file server answers lookups
+/// from 8 threads as fast as from 512 (review E4).
+const INPUT_CHECK_THREADS: usize = 8;
+
 /// Encode `packs` in parallel and write them (in completion order) from offset `pos`.
 /// Pack ids in the returned entries start at `pack_base`. Returns pack entries (indexed by
 /// pack id - pack_base), genome entries, and the end offset.
@@ -409,15 +413,45 @@ fn write_packs<W: Write>(
     let start = Instant::now();
     let abort = AtomicBool::new(false);
     let done_bases = AtomicU64::new(0);
+    // the input check (review E4): every input file is looked up, opened and its first bytes
+    // read, in pack order, by threads of its own that run ahead of the encoders. The file
+    // server's lookups are what take the time, and the encoders then find them cached. A file
+    // that cannot be read stops the encoding; the others are still checked, so that the error
+    // lists them all.
+    let check_order: Vec<usize> = packs.iter().flatten().copied().collect();
+    let check_next = std::sync::atomic::AtomicUsize::new(0);
+    let check_stop = AtomicBool::new(false);
+    let check_bad: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(Vec::new());
     let threads = rayon::current_num_threads();
     let (tx, rx) = sync_channel::<Result<PackResult>>(threads.max(1));
     let mut pack_entries: Vec<Option<PackEntry>> = vec![None; packs.len()];
     let mut genome_entries: Vec<GenomeEntry> = Vec::with_capacity(packs.iter().map(|p| p.len()).sum());
     let base_raw = summary.raw_bytes;
 
-    std::thread::scope(|s| -> Result<()> {
+    let encoded = std::thread::scope(|s| -> Result<()> {
         let abort = &abort;
         let done_bases = &done_bases;
+        for _ in 0..INPUT_CHECK_THREADS {
+            let (order, next, stop, bad) = (&check_order, &check_next, &check_stop, &check_bad);
+            s.spawn(move || loop {
+                let found = !bad.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                // a failed encoder ends the check, unless the check has found a bad file
+                if stop.load(Ordering::Relaxed) || (abort.load(Ordering::Relaxed) && !found) {
+                    return;
+                }
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&gi) = order.get(i) else { return };
+                if let Some(why) = crate::plan::check_input(&genomes[gi]) {
+                    let mut b = bad.lock().unwrap_or_else(|e| e.into_inner());
+                    if b.is_empty() {
+                        log::warn!("{why}. Encoding stops; the other input files are still checked.");
+                    }
+                    b.push((gi, why));
+                    abort.store(true, Ordering::Relaxed);
+                }
+            });
+        }
+        let check_stop = &check_stop;
         s.spawn(move || {
             let items: Vec<(usize, &Vec<usize>)> = packs.iter().enumerate().collect();
             let cost = |&(pack_id, members): &(usize, &Vec<usize>)| {
@@ -474,6 +508,10 @@ fn write_packs<W: Write>(
                 let _ = tx.send(r);
                 Ok(())
             });
+            // every file has been read by now, unless the encoding stopped
+            if !abort.load(Ordering::Relaxed) {
+                check_stop.store(true, Ordering::Relaxed);
+            }
         });
 
         let pos0 = pos;
@@ -537,7 +575,16 @@ fn write_packs<W: Write>(
         }
         guard.1 = true;
         Ok(())
-    })?;
+    });
+    let mut bad = check_bad.into_inner().unwrap_or_else(|e| e.into_inner());
+    if !bad.is_empty() {
+        bad.sort_unstable();
+        crate::plan::unreadable_inputs(&bad.into_iter().map(|(_, why)| why).collect::<Vec<_>>())?;
+    }
+    encoded?;
+    if opts.verbose && check_next.load(Ordering::Relaxed) >= check_order.len() {
+        log::debug!("All {} input files were checked beside the encoding.", check_order.len());
+    }
 
     let packs_final: Vec<PackEntry> = pack_entries
         .into_iter()
@@ -1021,7 +1068,18 @@ pub struct Archive {
     /// estimated memory of the packs being decoded stays within it. `None` (the default)
     /// decodes a pack on every thread.
     pub max_memory: Option<u64>,
+    /// Accession lookups made so far, and the index built once there have been enough of them
+    /// (see [`Archive::lookup`]).
+    lookups: AtomicU64,
+    accession_index: std::sync::OnceLock<HashMap<u64, u32>>,
 }
+
+/// Threads that parse the catalogue when an archive is opened.
+const CATALOG_THREADS: usize = 8;
+
+/// Accession lookups answered by scanning the genome table before [`Archive::lookup`] builds an
+/// index: a scan of R232's 901,341 accessions takes about 4 ms, the index about ten times that.
+const LOOKUPS_BEFORE_INDEX: u64 = 16;
 
 /// A genome from [`Archive::stream`].
 pub struct Genome {
@@ -1240,7 +1298,13 @@ impl Archive {
             }
             None => find_last_footer(&file, real_len)?.context("archive footer missing (incomplete write?)")?,
         };
-        let catalog = Catalog::from_stored(&cat)?;
+        // on a few threads: on many, starting them and their memory costs more than the
+        // parallel parse saves (R232's representatives: 0.12 s on 8 threads, 0.18 s on 96)
+        let threads = rayon::current_num_threads().min(CATALOG_THREADS);
+        let catalog = match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+            Ok(pool) => pool.install(|| Catalog::from_stored(&cat))?,
+            Err(_) => Catalog::from_stored(&cat)?,
+        };
         // every pack lies between the superblock and the catalogue, so a pack's length is safe
         // to allocate and read
         let packs_end = foot - cat.len() as u64;
@@ -1256,7 +1320,7 @@ impl Archive {
         let mut ver = [0u8; 4];
         file.read_exact_at(&mut ver, foot + 32)?;
         let format_version = u32::from_le_bytes(ver);
-        Ok(Archive { file, catalog, file_len, trailing_bytes: real_len - file_len, catalog_bytes: cat.len() as u64, format_version, max_memory: None })
+        Ok(Archive { file, catalog, file_len, trailing_bytes: real_len - file_len, catalog_bytes: cat.len() as u64, format_version, max_memory: None, lookups: AtomicU64::new(0), accession_index: Default::default() })
     }
 
     /// The subset of `genomes` whose accessions are not yet in the archive.
@@ -1416,7 +1480,7 @@ impl Archive {
     /// The gene files of one genome from gene set `set` (the only one when `None`).
     pub fn gene_files(&self, accession: &str, set: Option<&str>, want: genes::Want) -> Result<genes::Files> {
         let si = self.gene_set(set)?;
-        let Some(id) = self.catalog.lookup(&[accession])[0] else { bail!("accession not in archive: {accession}") };
+        let Some(id) = self.lookup(&[accession])[0] else { bail!("accession not in archive: {accession}") };
         let g = &self.catalog.genomes[id as usize];
         let r = GeneReader::new(self, si, &[id])?;
         if !r.has(g) {
@@ -1424,6 +1488,23 @@ impl Archive {
         }
         let fasta = self.genome(accession)?;
         r.files(g, &fasta, want, false)?.context("genes not found")
+    }
+
+    /// The gene files of the genomes `ids` in gene set `set`, each pack decoded once and the
+    /// packs in parallel: (accession, files) for every genome that has genes in the set, in no
+    /// particular order. All of them are held in memory.
+    pub fn gene_files_of(&self, ids: &[u32], set: Option<&str>, want: genes::Want) -> Result<Vec<(String, genes::Files)>> {
+        let si = self.gene_set(set)?;
+        let r = GeneReader::new(self, si, ids)?;
+        let with: Vec<u32> = ids.iter().copied().filter(|&id| self.catalog.genomes.get(id as usize).is_some_and(|g| r.has(g))).collect();
+        let out = std::sync::Mutex::new(Vec::with_capacity(with.len()));
+        self.par_for_each(&with, false, |g, fasta| {
+            if let Some(f) = r.files(g, fasta, want, false)? {
+                out.lock().unwrap_or_else(|e| e.into_inner()).push((g.accession.clone(), f));
+            }
+            Ok(())
+        })?;
+        Ok(out.into_inner().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Read every gene blob and check its checksum; with `decode`, parse it too. Returns the
@@ -1520,7 +1601,7 @@ impl Archive {
     /// Regions in one pack share one decode, which reads no more of the pack's sequence than
     /// the last of them needs.
     pub fn fetch_regions(&self, regions: &[Region]) -> Vec<Result<RegionSeq>> {
-        let ids = self.catalog.lookup(&regions.iter().map(|r| r.accession.as_str()).collect::<Vec<_>>());
+        let ids = self.lookup(&regions.iter().map(|r| r.accession.as_str()).collect::<Vec<_>>());
         let mut out: Vec<Option<Result<RegionSeq>>> = regions.iter().map(|_| None).collect();
         // pack -> (region, genome index in the pack)
         let mut by_pack: BTreeMap<u32, Vec<(usize, usize)>> = BTreeMap::new();
@@ -1762,7 +1843,7 @@ impl Archive {
 
     /// The FASTA file of one genome, as given to `build`.
     pub fn genome(&self, accession: &str) -> Result<Vec<u8>> {
-        let Some(id) = self.catalog.lookup(&[accession])[0] else { bail!("accession not in archive: {accession}") };
+        let Some(id) = self.lookup(&[accession])[0] else { bail!("accession not in archive: {accession}") };
         let out = std::sync::Mutex::new(Vec::new());
         self.par_for_each(&[id], false, |_, buf| {
             *out.lock().unwrap() = std::mem::take(buf);
@@ -1827,11 +1908,43 @@ impl Archive {
         GenomeStream { rx, complete, ended: false }
     }
 
-    /// Resolve accessions (RS_/GB_ prefixes allowed) to genome ids.
+    /// The genome ids of `accessions` (as [`Catalog::lookup`]; RS_/GB_ prefixes allowed). The first lookups scan the
+    /// genome table; once there have been [`LOOKUPS_BEFORE_INDEX`], an index of the accessions
+    /// is built and answers the rest.
+    pub fn lookup(&self, accessions: &[&str]) -> Vec<Option<u32>> {
+        let index = match self.accession_index.get() {
+            Some(index) => index,
+            None if self.lookups.fetch_add(accessions.len() as u64, Ordering::Relaxed) + (accessions.len() as u64) < LOOKUPS_BEFORE_INDEX => {
+                return self.catalog.lookup(accessions);
+            }
+            None => self.accession_index.get_or_init(|| {
+                let mut m = HashMap::with_capacity(self.catalog.genomes.len());
+                for (id, g) in self.catalog.genomes.iter().enumerate() {
+                    m.insert(xxh3_64(g.accession.as_bytes()), id as u32);
+                }
+                m
+            }),
+        };
+        accessions
+            .iter()
+            .map(|a| {
+                let a = crate::catalog::normalize_accession(a);
+                match index.get(&xxh3_64(a.as_bytes())) {
+                    Some(&id) if self.catalog.genomes[id as usize].accession == a => Some(id),
+                    // two accessions with the same hash (the index holds one of them), or none
+                    Some(_) => self.catalog.lookup(&[a])[0],
+                    None => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Resolve accessions (RS_/GB_ prefixes allowed) to genome ids: the ids found, and the
+    /// accessions not in the archive.
     pub fn resolve_accessions<'a>(&self, accs: impl Iterator<Item = &'a str>) -> (Vec<u32>, Vec<String>) {
         let accs: Vec<&str> = accs.map(crate::catalog::normalize_accession).filter(|a| !a.is_empty()).collect();
         let (mut found, mut missing) = (Vec::new(), Vec::new());
-        for (a, id) in accs.iter().zip(self.catalog.lookup(&accs)) {
+        for (a, id) in accs.iter().zip(self.lookup(&accs)) {
             match id {
                 Some(i) => found.push(i),
                 None => missing.push(a.to_string()),
@@ -2385,10 +2498,14 @@ pub struct GeneReader<'a> {
 
 impl<'a> GeneReader<'a> {
     /// A reader for the genes of set `set` (an index into the catalogue's gene sets) of the
-    /// genomes `ids`.
+    /// genomes `ids`. It knows the genes of those genomes' packs only.
     pub fn new(ar: &'a Archive, set: usize, ids: &[u32]) -> Result<GeneReader<'a>> {
         let gs = ar.catalog.gene_sets.get(set).with_context(|| format!("no gene set {set}: the archive has {}", ar.catalog.gene_sets.len()))?;
-        let located = gs.locate();
+        let mut packs = vec![false; ar.catalog.packs.len()];
+        for &id in ids {
+            packs[ar.genome_entry(id)?.pack as usize] = true;
+        }
+        let located = gs.locate_in(|p| packs.get(p as usize).copied().unwrap_or(false));
         let mut uses: HashMap<usize, usize> = HashMap::new();
         for &id in ids {
             let g = ar.genome_entry(id)?;

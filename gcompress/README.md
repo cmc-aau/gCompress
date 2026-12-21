@@ -130,8 +130,8 @@ Messages go to stderr as timestamped log lines, in the style of gDecorate:
 Commands that can run for long (`build`, `append`, `extract`, `verify`, `subset`, `compact`,
 `order`, `repair`) start with the version, the command line and the number of threads, and end with
 the time taken. `list`, `taxa`, `info` and `stats` log only warnings and errors. Long steps show a
-progress bar when stderr is a terminal: checking that every input file can be read, encoding
-packs, verifying, extracting, copying packs, sketching genomes. When stderr is not a terminal (a
+progress bar when stderr is a terminal: checking that every input file can be read (`append
+--dry-run`), encoding packs, verifying, extracting, copying packs, sketching genomes. When stderr is not a terminal (a
 build logged to a file), the same steps write a progress line every 30 seconds instead, with
 the elapsed and remaining time. `-q`/`--quiet`, before or after the command, logs only warnings
 and errors and shows no progress.
@@ -461,8 +461,11 @@ is kept in the catalogue. Packs and the catalogue carry xxh3 checksums.
 Safety of the files themselves:
 
 * `build` writes to `<output>.tmp` and renames it when complete, refuses to replace an existing
-  archive without `--force`, and checks that the output can be written and that every input
-  file can be read before it starts. A failed build leaves no partial archive and never damages
+  archive without `--force`, and checks that the output can be written before it starts. Every
+  input file is checked (found, opened, its first bytes read) by eight threads that go through
+  the files in pack order ahead of the encoders, so the check costs no time of its own: a file
+  that cannot be read stops the encoding, the other files are still checked, and the error lists
+  them all. `append` does the same. A failed build leaves no partial archive and never damages
   an earlier one. The `.tmp` is locked while it is written, so a second build to the same
   output fails at once; one left by a build that was stopped is replaced only with `--force`.
   `subset` and `compact` work the same way.
@@ -490,7 +493,7 @@ Safety of the files themselves:
   4.29 Gbp. Genome sizes come from the fourth column of the table, else from the file size, else
   for gzip from the length in its trailer (zstd: estimated from the file size).
 * Genome files may be plain, gzip or zstd, recognised by their first bytes whatever their names.
-  The input check refuses bzip2 and xz files before anything is encoded.
+  The input check refuses bzip2 and xz files.
 * gCompress's own code is safe Rust (`#![deny(unsafe_code)]`) except two marked lines: a cache
   prefetch, which stable Rust offers only as `unsafe`, and the call into the AVX2 MD5 once the
   CPU is known to have AVX2 (`docs/DESIGN.md` §19.8).

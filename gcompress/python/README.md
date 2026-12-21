@@ -33,6 +33,21 @@ ar.taxonomy("GCF_000005845.2")
 ar.contigs("GCF_000005845.2")              # [(name, length, description), ...]; no sequence is decoded
 ar.fetch("GCF_000005845.2", "NC_000913.3", 1001, 2000)   # str; positions from 1, both ends included
 ar.fetch("GCF_000005845.2", "NC_000913.3")               # the whole contig
+ar.fetch_regions([("GCF_000005845.2", "NC_000913.3", 1001, 2000), ("GCF_000006945.2", "NC_003197.2")])
+                                           # [str, ...] in the same order; each pack decoded once
+```
+
+`get`, `gene_file` and `fetch` decode the genome's pack on every call, which can take seconds
+for a genome late in a large pack. For several genomes, the batch calls decode each pack once:
+`genomes(accessions=[...])`, `gene_files` and `fetch_regions`.
+
+Genes (`gcompress genes add`), rebuilt from the stored genes and the genome:
+
+```python
+ar.gene_sets                               # ["prodigal"]
+ar.gene_file("GCF_000005845.2", "proteins")        # str: "gff", "genes" or "proteins"; set="..." picks a set
+ar.gene_file("GCF_000005845.2", "gff", caller_gc=True)   # gc_cont as Prodigal wrote it (its files byte for byte)
+ar.gene_files(ar.accessions(taxon="g__Escherichia"), "proteins")   # {accession: str}; without genes, left out
 ```
 
 Tables of per-genome metadata (`gcompress table add`, `build --table`) and SQL over them, as on

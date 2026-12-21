@@ -862,8 +862,6 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
         Some((set, file)) => Some(read_genes_arg(set, file, a.gene_scores, &|acc| known.contains(acc), None)?),
         None => None,
     };
-    info!("Checking that every input file can be read.");
-    check_inputs(&genomes)?;
     let seq_codec = if a.seq_codec == "zstd" { SeqCodec::Zstd } else { SeqCodec::Gseq };
     if seq_codec == SeqCodec::Gseq {
         check_pack_sizes(&genomes, &packs, &[])?;
@@ -2545,10 +2543,6 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     };
     let (fresh, skipped) = ar.new_genomes(all);
     let fresh: Vec<_> = fresh.into_iter().filter(|g| !removed.contains(gcompress::catalog::normalize_accession(&g.accession))).collect();
-    if !fresh.is_empty() {
-        info!("Checking that the {} new input files can be read.", commas(fresh.len() as u64));
-    }
-    check_inputs(&fresh)?;
     // a genome that an earlier append removed is still in its pack: if the input has the same
     // content it is listed again and not encoded a second time
     let (restore, fresh) = ar.restorable(fresh)?;
@@ -2609,6 +2603,11 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         }
     };
     if a.dry_run {
+        // a real append checks the input files while it encodes
+        if !fresh.is_empty() {
+            info!("Checking that the {} new input files can be read.", commas(fresh.len() as u64));
+        }
+        check_inputs(&fresh)?;
         let s = preview_append(&a.archive, &fresh, &packs, &refs, &aopts)?;
         warn_not_found(&s);
         let mut out = std::io::BufWriter::new(std::io::stdout().lock());
