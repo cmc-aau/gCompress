@@ -283,8 +283,10 @@ struct PackWork<'a, 's, F, D> {
     /// The genomes of the packs decoded so far, the oldest first, and how many tasks work
     /// through them.
     queue: std::sync::Mutex<(std::collections::VecDeque<Batch<'s>>, usize)>,
-    /// Buffers to render into, used again.
-    spare: std::sync::Mutex<Vec<Vec<Vec<u8>>>>,
+    /// Buffers to render into, used again: a set for each thread of the pool, which keeps them.
+    /// Growing a buffer that another thread allocated waits for the allocator's lock on that
+    /// thread's memory.
+    spare: Vec<std::sync::Mutex<Vec<Vec<u8>>>>,
 }
 
 impl<'s, F, D> PackWork<'_, 's, F, D>
@@ -357,7 +359,8 @@ where
 
     /// Take genomes from the queue until it is empty.
     fn work_through(&self) {
-        let mut bufs = self.spare.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default();
+        let spare = rayon::current_thread_index().and_then(|i| self.spare.get(i));
+        let mut bufs = spare.map(|s| std::mem::take(&mut *s.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default();
         loop {
             let next = {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -370,7 +373,9 @@ where
                 self.gate.note(self.ar.render_batch(&b.pack, b.ids, self.verify, &mut bufs, self.damaged, self.f));
             }
         }
-        self.spare.lock().unwrap_or_else(|e| e.into_inner()).push(bufs);
+        if let Some(s) = spare {
+            *s.lock().unwrap_or_else(|e| e.into_inner()) = bufs;
+        }
     }
 }
 
@@ -2537,7 +2542,7 @@ impl Archive {
         };
         if par {
             let gate = Gate::new(budget.unwrap_or(u64::MAX));
-            let work = PackWork { ar: self, verify, batch, prepare, lanes: lanes as usize, queue: Default::default(), damaged, f, gate: &gate, spare: Default::default() };
+            let work = PackWork { ar: self, verify, batch, prepare, lanes: lanes as usize, queue: Default::default(), damaged, f, gate: &gate, spare: (0..threads).map(|_| Default::default()).collect() };
             rayon::in_place_scope(|s| {
                 for group in &groups {
                     let Some(pass) = gate.enter(cost(group)) else { return };

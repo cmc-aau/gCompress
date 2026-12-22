@@ -237,6 +237,13 @@ fn seq_id<'a>(source: &str, c: usize, contig: &'a Contig) -> std::borrow::Cow<'a
     }
 }
 
+/// The bytes between a header of `fasta` and the next one: room for a sequence that then never
+/// has to grow.
+pub(crate) fn record_room(fasta: &[u8], header: &[u8]) -> usize {
+    let from = (header.as_ptr() as usize + header.len()).saturating_sub(fasta.as_ptr() as usize).min(fasta.len());
+    memchr::memchr(b'>', &fasta[from..]).unwrap_or(fasta.len() - from)
+}
+
 /// The contigs of a FASTA file, as a gene caller reads them: a header line starts a record,
 /// and of the lines that follow, only the characters from `A` to `z` count, as Prodigal reads
 /// them.
@@ -257,7 +264,7 @@ pub fn contigs_of(fasta: &[u8]) -> Vec<Contig> {
     }) {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if let Some(h) = line.strip_prefix(b">") {
-            out.push(Contig { header: h.to_vec(), seq: Vec::new() });
+            out.push(Contig { header: h.to_vec(), seq: Vec::with_capacity(record_room(fasta, h)) });
         } else if let Some(c) = out.last_mut() {
             let from = c.seq.len();
             c.seq.extend(line.iter().map(|&b| view(b)));
@@ -439,9 +446,11 @@ fn stop_end(seq: &[u8], s: u64, code: &[u8; 64]) -> Option<u64> {
 
 /// The right ends of the candidate start codons of a minus-strand gene whose left end is `s`:
 /// in-frame ATG, GTG and TTG from the codon after the stop (from the first codon when the 3' end
-/// runs off the contig) up to the next in-frame stop or the contig's end, nearest first.
-fn start_candidates(seq: &[u8], s: u64, left_partial: bool, code: &[u8; 64]) -> Vec<u64> {
-    let mut out = Vec::new();
+/// runs off the contig) up to the next in-frame stop or the contig's end, nearest first. They
+/// replace what `out` holds, which is used again for every gene: a list of its own for each of
+/// R232's 3 billion genes had the threads waiting for the allocator.
+fn start_candidates(seq: &[u8], s: u64, left_partial: bool, code: &[u8; 64], out: &mut Vec<u64>) {
+    out.clear();
     let mut i = s as usize - 1 + if left_partial { 0 } else { 3 };
     while i + 3 <= seq.len() {
         let k = minus_codon_index(seq, i);
@@ -453,12 +462,11 @@ fn start_candidates(seq: &[u8], s: u64, left_partial: bool, code: &[u8; 64]) -> 
         }
         i += 3;
     }
-    out
 }
 
 /// How a gene's right end is stored: derived by rule, or as the index of its start codon among
 /// the candidates, counted from the far end (minus-strand genes with a complete 5' end).
-fn right_end_index(seq: &[u8], g: &Gene, code: &[u8; 64]) -> Result<Option<u32>> {
+fn right_end_index(seq: &[u8], g: &Gene, code: &[u8; 64], c: &mut Vec<u64>) -> Result<Option<u32>> {
     let len = seq.len() as u64;
     if g.minus && g.partial & LEFT == 0 && amino(code, &minus_codon(seq, g.start as usize - 1)) != b'*' {
         bail!("does not end in a stop codon");
@@ -476,7 +484,7 @@ fn right_end_index(seq: &[u8], g: &Gene, code: &[u8; 64]) -> Result<Option<u32>>
             None => bail!("has no in-frame stop codon"),
         };
     }
-    let c = start_candidates(seq, g.start, g.partial & LEFT != 0, code);
+    start_candidates(seq, g.start, g.partial & LEFT != 0, code, c);
     match c.iter().position(|&e| e == g.end) {
         Some(i) => Ok(Some((c.len() - 1 - i) as u32)),
         None => bail!("does not start at an in-frame start codon after its stop codon"),
@@ -484,8 +492,8 @@ fn right_end_index(seq: &[u8], g: &Gene, code: &[u8; 64]) -> Result<Option<u32>>
 }
 
 /// The right end of a gene from its stored form; `k` is the start index for a minus-strand
-/// gene with a complete 5' end.
-fn right_end(seq: &[u8], start: u64, minus: bool, partial: u8, k: Option<u64>, code: &[u8; 64]) -> Result<u64> {
+/// gene with a complete 5' end, and `c` a list to work in.
+fn right_end(seq: &[u8], start: u64, minus: bool, partial: u8, k: Option<u64>, code: &[u8; 64], c: &mut Vec<u64>) -> Result<u64> {
     let len = seq.len() as u64;
     if partial & RIGHT != 0 {
         return Ok(edge_end(len, start));
@@ -493,7 +501,7 @@ fn right_end(seq: &[u8], start: u64, minus: bool, partial: u8, k: Option<u64>, c
     if !minus {
         return stop_end(seq, start, code).context("corrupt gene blob: a gene has no stop codon");
     }
-    let c = start_candidates(seq, start, partial & LEFT != 0, code);
+    start_candidates(seq, start, partial & LEFT != 0, code, c);
     let k = k.context("corrupt gene blob: start index missing")? as usize;
     if k >= c.len() {
         bail!("corrupt gene blob: start index out of range");
@@ -501,13 +509,14 @@ fn right_end(seq: &[u8], start: u64, minus: bool, partial: u8, k: Option<u64>, c
     Ok(c[c.len() - 1 - k])
 }
 
-/// The bases of a gene, on its own strand.
-fn gene_bases(seq: &[u8], g: &Gene) -> Vec<u8> {
+/// The bases of a gene, on its own strand, in place of what `out` holds.
+fn gene_bases(seq: &[u8], g: &Gene, out: &mut Vec<u8>) {
+    out.clear();
     let b = &seq[g.start as usize - 1..g.end as usize];
     if g.minus {
-        b.iter().rev().map(|&x| complement(x)).collect()
+        out.extend(b.iter().rev().map(|&x| complement(x)));
     } else {
-        b.to_vec()
+        out.extend_from_slice(b);
     }
 }
 
@@ -556,6 +565,7 @@ pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) 
     expected.extend_from_slice(version_line.as_bytes());
     expected.push(b'\n');
     let mut gene_gcs: Vec<String> = Vec::new();
+    let mut candidates = Vec::new();
     let mut seqhdrs: Vec<&str> = Vec::new();
     // where the Sequence Data line of each contig goes in `expected`, once the header choice is known
     let mut marks: Vec<usize> = Vec::new();
@@ -707,7 +717,7 @@ pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) 
             bail!("line {n}: gene length {} is not a multiple of 3", e - s + 1);
         }
         let gene = Gene { start: s, end: e, minus, partial, rbs: rbs_id };
-        right_end_index(&contig.seq, &gene, code).with_context(|| {
+        right_end_index(&contig.seq, &gene, code, &mut candidates).with_context(|| {
             let why = prodigal_table_bug(cur_table).map_or(String::new(), |b| format!(" ({b}; gCompress follows NCBI)"));
             format!("line {n}: the gene at {s}..{e} ({}) does not fit the genome's sequence{why}", f[6])
         })?;
@@ -930,13 +940,25 @@ pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> 
     }
     let tables = g.contig_tables()?;
     let mut f = Files::default();
+    // room for about all of each file
+    let bases = g.genes.iter().fold(0usize, |n, x| n.saturating_add((x.end.saturating_sub(x.start) + 1) as usize)).min(contigs.iter().map(|c| c.seq.len()).sum::<usize>() * 2);
+    let n = g.genes.len();
+    if want.gff {
+        f.gff.reserve(n * if g.scores.is_some() { 260 } else { 170 } + 200 * contigs.len());
+    }
+    if want.fna {
+        f.fna.reserve(bases + bases / 70 + 200 * n);
+    }
+    if want.faa {
+        f.faa.reserve(bases / 3 + bases / 180 + 200 * n);
+    }
     if want.gff {
         f.gff.extend_from_slice(g.version_line.as_bytes());
         f.gff.push(b'\n');
     }
     let mut gi = 0usize;
     let mut attrs: Vec<u8> = Vec::with_capacity(256);
-    let mut protein: Vec<u8> = Vec::new();
+    let (mut protein, mut head, mut on_strand) = (Vec::new(), Vec::new(), Vec::new());
     for (c, contig) in contigs.iter().enumerate() {
         if want.gff {
             if c > 0 && g.version_per_contig {
@@ -1003,7 +1025,7 @@ pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> 
             if !(want.fna || want.faa) {
                 continue;
             }
-            let mut head = Vec::with_capacity(name.len() + attrs.len() + 48);
+            head.clear();
             head.push(b'>');
             head.extend_from_slice(name);
             let _ = write!(head, "_{k} # {} # {} # {} # ID={}_{k}", gene.start, gene.end, if gene.minus { "-1" } else { "1" }, c + 1);
@@ -1011,7 +1033,8 @@ pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> 
             head.push(b'\n');
             if want.fna {
                 f.fna.extend_from_slice(&head);
-                wrap(&mut f.fna, &gene_bases(&contig.seq, gene), 70);
+                gene_bases(&contig.seq, gene, &mut on_strand);
+                wrap(&mut f.fna, &on_strand, 70);
             }
             if want.faa {
                 f.faa.extend_from_slice(&head);
@@ -1104,11 +1127,12 @@ impl<'a> BlobGenome<'a> {
             bail!("the genes are of a genome with {} contigs; this one has {}", genes.contig_genes.len(), contigs.len());
         }
         let mut b = BlobGenome { index, genes, hash, start_k: Vec::new(), start_types: Vec::new() };
+        let mut candidates = Vec::new();
         let mut gi = 0;
         for (c, contig) in contigs.iter().enumerate() {
             let code = stop_code(tables[c]).context("unknown translation table")?;
             for gene in genes.genes.get(gi..gi + genes.contig_genes[c] as usize).context("gene counts do not add up")? {
-                if let Some(k) = right_end_index(&contig.seq, gene, code)? {
+                if let Some(k) = right_end_index(&contig.seq, gene, code, &mut candidates)? {
                     b.start_k.push(k);
                 }
                 if genes.scores.is_some() {
@@ -1433,6 +1457,7 @@ impl Blob {
         let (mut gi, mut ki) = (gi, ki);
         let mut rtab: HashMap<u32, i64> = HashMap::new();
         let mut ttab: HashMap<[u8; 4], i64> = HashMap::new();
+        let mut candidates = Vec::new();
         for (cn, contig) in contigs.iter().enumerate() {
             let code = stop_code(tables[cn]).with_context(|| format!("translation table {} is not one gCompress knows", tables[cn]))?;
             let len = contig.seq.len() as i64;
@@ -1450,7 +1475,7 @@ impl Blob {
                 } else {
                     None
                 };
-                let end = right_end(&contig.seq, start as u64, minus, partial, k, code)?;
+                let end = right_end(&contig.seq, start as u64, minus, partial, k, code, &mut candidates)?;
                 if end < start as u64 {
                     bail!("corrupt gene blob: gene shorter than a codon");
                 }

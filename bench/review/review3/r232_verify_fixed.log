@@ -1,0 +1,14 @@
+[2026-12-22 18:38:16] INFO: gcompress v0.1.0
+[2026-12-22 18:38:16] INFO: /tmp/claude-1146/-srv-projects1-donovan-gtdb-compression/0967a5de-1bf7-4c2d-bcf5-05993d75fdc0/scratchpad/w/verify3.bin verify bench/m5/r232_reps.gcz -t 64
+[2026-12-22 18:38:16] INFO: Using 64 threads.
+[2026-12-22 18:38:21] INFO: Gene blobs: 8,946 (2.87 GB) match their checksums and the gene set directory.
+[2026-12-22 18:38:21] INFO: Decoding 901,341 genomes and checking their MD5s.
+[2026-12-22 18:52:47] INFO: OK: 901,341 genomes, 3284.063 GB in 870.28 s (3774 MB/s).
+[2026-12-22 18:52:47] INFO: OK: the genes of 901,340 genomes rebuilt and matching their checksums.
+[2026-12-22 18:52:47] INFO: Execution time: 870.28 seconds
+[2026-12-22 18:52:47] INFO: Done.
+	User time (seconds): 34439.46
+	System time (seconds): 2813.01
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 14:31.36
+	Maximum resident set size (kbytes): 30309512
+	Voluntary context switches: 7730381

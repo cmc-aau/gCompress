@@ -106,7 +106,7 @@ pub fn raw_contigs(fasta: &[u8]) -> Vec<RawContig> {
         if let Some(h) = line.strip_prefix(b">") {
             let h = h.strip_suffix(b"\r").unwrap_or(h);
             let end = h.iter().position(|&b| b == b' ' || b == b'\t').unwrap_or(h.len());
-            out.push(RawContig { name: h[..end].to_vec(), seq: Vec::new(), header: h.to_vec() });
+            out.push(RawContig { name: h[..end].to_vec(), seq: Vec::with_capacity(genes::record_room(fasta, h)), header: h.to_vec() });
         } else if let Some(c) = out.last_mut() {
             c.seq.extend(line.iter().filter(|b| b.is_ascii_alphabetic()).map(|b| b.to_ascii_uppercase()));
         }

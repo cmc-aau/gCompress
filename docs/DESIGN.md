@@ -1919,18 +1919,28 @@ keeps until a pack is done, and how much it needs while it works on a genome.
 | the same on 1 thread | 92 s, 2.7 GB | 88 s, 1.3 GB |
 | `genes add` (Prodigal), 305 genomes in 32 packs, 32 threads | 10 s, 46 GB | 11 s, 12 GB |
 
-**On all of R232 this is a regression in time.** `verify -t 64` with genes passed (the MD5s of 901,341 genomes, the
-gene files of 901,340; `bench/review/review3/r232_verify_e17.log`), but took 29 min 11 s with 32 GB peak, against
-16 min 58 s with 85 GB before E17. User time is about the same (37,700 against 35,500 s); system time is 42,300
-against 4,500 s, with 410 million thread switches. It is the code and not the machine: in the first 60 s on the same
-archive the build before E17 checked 45,151 genomes and this one 20,567.
+**All of R232, and the allocator.** `verify -t 64` with genes (the MD5s of 901,341 genomes, the gene files of 901,340):
 
-- The samples above did not show it: they are mostly *E. coli*. On 40 packs of one species and 40 pooled packs, taken at
-  random, `verify` is 19% and 17% slower.
-- E17 assumed that work on genes far outweighs decoding. In one pack of each kind, decoding is 24% of `verify` for a
-  single species, and 59% for a pooled pack.
-- Why the whole archive loses much more than the samples is not known yet; the system time points at threads without
-  work. Not fixed.
+| | Time | Peak memory | User, system CPU | Thread switches |
+|---|---|---|---|---|
+| Before E17 (`r232_verify.log`) | 16 min 58 s | 85 GB | 35,500 s, 4,500 s | not recorded |
+| E17 as first committed (`r232_verify_e17.log`) | 29 min 11 s | 32 GB | 37,700 s, 42,300 s | 411 million |
+| E17 with the fix below (`r232_verify_fixed.log`) | 14 min 31 s | 30 GB | 34,400 s, 2,800 s | 8 million |
+
+E17 first made this much slower, which the samples in the table above, mostly *E. coli*, did not show. In stacks taken
+while it ran, most threads were in the lock of glibc's allocator. To rebuild a gene on the minus strand, its possible
+start codons were listed in a new `Vec`, which grew with `realloc`; R232 has 3 billion genes. `realloc` locks the
+arena that a block came from, whichever thread has the block. Since E17 a pack's memory is freed by another thread
+than the one that allocated it, so each thread's cache of small blocks filled with blocks of other threads' arenas,
+and the threads waited for each other.
+
+- The list of start codons, and the buffers for a gene's bases, header and protein, are now used again for every gene.
+- Each thread keeps its own buffers for FASTA. They were taken from a common pool, with the same effect.
+- Gene files and contigs get their full size at the start, and do not grow.
+
+On every 24th pack of R232 (139 GB of FASTA) this takes 37–38 s and 20 GB, against 46 s and 56 GB with the scheduling
+from before E17; on its first 260 packs, 41–43 s and 20 GB against 49 s and 79 GB. More open packs than 4 + threads/10 did
+not help: 16 and 24 at 64 threads took as long, with 28 and 38–47 GB.
 
 A full `genes add` of R232 was not run again.
 
