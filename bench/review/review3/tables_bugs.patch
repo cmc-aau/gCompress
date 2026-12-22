@@ -1,0 +1,178 @@
+diff -ru a/gcompress/src/main.rs b/gcompress/src/main.rs
+--- a/gcompress/src/main.rs	2026-12-22 09:56:37.882814533 +1000
++++ b/gcompress/src/main.rs	2026-12-22 09:56:37.886814534 +1000
+@@ -1873,11 +1873,27 @@
+     } else {
+         a.columns.iter().map(|c| t.position(c.trim()).ok_or_else(|| unknown_column(c, &gcompress::table::closest(c, t.names().iter().map(|s| s.as_str()))))).collect::<Result<_>>()?
+     };
++    if let Some(o) = &a.output {
++        // creating the file would empty the archive
++        use std::os::unix::fs::MetadataExt;
++        if let (Ok(x), Ok(y)) = (std::fs::metadata(o), std::fs::metadata(&a.archive)) {
++            if (x.dev(), x.ino()) == (y.dev(), y.ino()) {
++                bail!("the output {} is the archive itself", o.display());
++            }
++        }
++    }
+     t.preload(&idx)?;
+     let cols: Vec<&gcompress::table::Column> = idx.iter().map(|&i| t.column(i)).collect::<Result<_>>()?;
+     let mut out = output(a.output.as_ref())?;
+     if !a.no_header {
+-        writeln!(out, "{}", idx.iter().map(|&i| t.column_name(i)).collect::<Vec<_>>().join("\t"))?;
++        let mut head = String::new();
++        for (k, &i) in idx.iter().enumerate() {
++            if k > 0 {
++                head.push('\t');
++            }
++            push_tsv(&mut head, t.column_name(i));
++        }
++        writeln!(out, "{head}")?;
+     }
+     // rows are formatted in parallel, a batch of chunks at a time, and written in order; the
+     // rows of genomes an append removed are left out
+diff -ru a/gcompress/src/sql.rs b/gcompress/src/sql.rs
+--- a/gcompress/src/sql.rs	2026-12-22 09:56:37.883814533 +1000
++++ b/gcompress/src/sql.rs	2026-12-22 09:56:37.886814534 +1000
+@@ -342,9 +342,15 @@
+         // limit is SQLite's, for the whole process; the archive's data is not counted in it
+         conn.pragma_update(None, "temp_store", "MEMORY")?;
+         let memory = view.archive.max_memory;
+-        if let Some(m) = memory {
+-            conn.query_row(&format!("PRAGMA hard_heap_limit = {m}"), [], |_| Ok(()))?;
+-        }
++        // (the pragma can only lower the limit, for good, so one small budget would bind every
++        // later connection of the process)
++        #[allow(unsafe_code)]
++        unsafe {
++            ffi::sqlite3_hard_heap_limit64(memory.map_or(0, |m| i64::try_from(m).unwrap_or(i64::MAX)))
++        };
++        // "name" is a column and nothing else: by default SQLite reads a misspelt "column" as text,
++        // and the comparison is then true (or false) for every genome
++        conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML, false)?;
+         // lock down: nothing a query does may reach a file or change the connection
+         conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+         conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+@@ -387,10 +393,15 @@
+     fn explain(&self, e: rusqlite::Error, sql: &str) -> anyhow::Error {
+         let msg = e.to_string();
+         if let Some(rest) = msg.strip_prefix("no such column: ") {
+-            let name = rest.split_whitespace().next().unwrap_or(rest);
++            // SQLite adds a hint after a name in double quotes: they are for names, not text
++            let (name, quoted) = match rest.strip_prefix('"').and_then(|r| r.split_once('"')) {
++                Some((n, _)) => (n, true),
++                None => (rest.split_whitespace().next().unwrap_or(rest), false),
++            };
+             let near = self.view.closest(name.rsplit('.').next().unwrap_or(name));
++            let quotes = if quoted { "; text goes in single quotes, e.g. 'Denmark'" } else { "" };
+             let hint = if near.is_empty() { String::new() } else { format!("; did you mean {}?", near.join(", ")) };
+-            return anyhow!("no such column: {name}{hint} (`gcompress table schema ARCHIVE genomes` lists the columns)\n  in: {sql}");
++            return anyhow!("no such column: {name}{hint}{quotes} (`gcompress table schema ARCHIVE genomes` lists the columns)\n  in: {sql}");
+         }
+         if msg.contains("not authorized") {
+             return anyhow!("{msg}: queries may only read (SELECT)");
+@@ -436,7 +447,9 @@
+     /// The genomes of `genomes` (those the connection was opened with) for which `expr` is true.
+     pub fn ids_where(&self, expr: &str) -> Result<Vec<u32>> {
+         check_expression(expr)?;
+-        let sql = format!("SELECT rowid FROM {} WHERE ({expr})", crate::table::GENOMES);
++        // a table's column named `rowid` hides SQLite's; one of the other two names is then free
++        let rowid = ["rowid", "_rowid_", "oid"].into_iter().find(|n| self.view.find(n).is_none()).ok_or_else(|| anyhow!("tables have columns named rowid, _rowid_ and oid: rename one to use --where"))?;
++        let sql = format!("SELECT {rowid} FROM {} WHERE ({expr})", crate::table::GENOMES);
+         let n = self.view.archive.catalog.genomes.len();
+         let mut ids = Vec::new();
+         self.query(
+diff -ru a/gcompress/src/table.rs b/gcompress/src/table.rs
+--- a/gcompress/src/table.rs	2026-12-22 09:56:37.883814533 +1000
++++ b/gcompress/src/table.rs	2026-12-22 09:56:37.886814534 +1000
+@@ -57,7 +57,7 @@
+ /// past it when read.
+ fn column_bound(ty: ColType, rows: usize) -> u64 {
+     let per_row: u64 = if ty == ColType::Text { 16 << 10 } else { 32 };
+-    (1u64 << 20).saturating_add((rows as u64).saturating_mul(per_row)).min(MAX_COLUMN_BYTES)
++    (64u64 << 20).saturating_add((rows as u64).saturating_mul(per_row)).min(MAX_COLUMN_BYTES)
+ }
+ /// Cells read as a missing value (NULL), as written here.
+ pub const NULL_SPELLINGS: [&str; 5] = ["", "NA", "N/A", "na", "n/a"];
+@@ -412,8 +412,8 @@
+         return None;
+     }
+     let b = s.trim_start_matches(['-', '+']).as_bytes();
+-    if b.len() > 1 && b[0] == b'0' && b[1].is_ascii_digit() {
+-        return None;
++    if (b.len() > 1 && b[0] == b'0' && b[1].is_ascii_digit()) || s.starts_with('+') {
++        return None; // an identifier or a telephone number, not a quantity
+     }
+     s.parse::<f64>().ok().filter(|v| v.is_finite())
+ }
+@@ -1171,16 +1171,25 @@
+     // CSV (RFC 4180): fields in double quotes may hold commas, quotes (doubled) and line
+     // breaks. A quote opens a quoted field only at the start of a field: elsewhere, as in
+     // `5" long`, it is part of the value.
++    let first = *line;
+     loop {
+         let text = std::str::from_utf8(buf).map_err(|_| anyhow!("line {line} is not UTF-8"))?;
+         let text = text.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t)).unwrap_or(text);
+         if split_csv(text, fields) {
+             return Ok(true);
+         }
+-        if r.read_until(b'\n', buf)? == 0 {
+-            bail!("line {line}: a quoted field is not closed");
++        // the field ends in a line with a quote; splitting the record again at every line would
++        // take time quadratic in its length
++        loop {
++            let from = buf.len();
++            if r.read_until(b'\n', buf)? == 0 {
++                bail!("the record of line {first}: a quoted field is not closed");
++            }
++            *line += 1;
++            if buf[from..].contains(&b'"') {
++                break;
++            }
+         }
+-        *line += 1;
+     }
+ }
+ 
+@@ -1341,6 +1350,7 @@
+     /// `newer` with a new key added, and the columns of both. Both have the key in column 0.
+     pub fn merge(self, newer: RawTable) -> RawTable {
+         let replaced: HashSet<&str> = (0..newer.rows).map(|r| newer.cols[0].get(r)).collect();
++        let old_row: HashMap<&str, usize> = (0..self.rows).map(|r| (self.cols[0].get(r), r)).collect();
+         let mut out = RawTable { files: newer.files.clone(), ..Default::default() };
+         let mut names = newer.names.clone();
+         for n in &self.names {
+@@ -1359,8 +1369,14 @@
+             out.origin.push((u32::MAX, r as u64 + 1));
+         }
+         for r in 0..newer.rows {
+-            for (c, p) in out.cols.iter_mut().zip(&new_pos) {
+-                c.push(p.map_or("", |p| newer.cols[p].get(r)));
++            // a column the new file lacks keeps the genome's old value
++            let old = old_row.get(newer.cols[0].get(r));
++            for ((c, p), q) in out.cols.iter_mut().zip(&new_pos).zip(&old_pos) {
++                c.push(match (p, q, old) {
++                    (Some(p), _, _) => newer.cols[*p].get(r),
++                    (None, Some(q), Some(&o)) => self.cols[*q].get(o),
++                    _ => "",
++                });
+             }
+             out.origin.push(newer.origin[r]);
+         }
+@@ -1995,7 +2011,7 @@
+         let e = encode_raw("meta", &t, &[("country".into(), ColType::Integer)], &known, "").err().unwrap();
+         assert!(format!("{e:#}").contains("\"Denmark\" is not an integer"), "{e:#}");
+ 
+-        // merge: new rows replace old ones by key, columns are the union
++        // merge: new values replace old ones by key; a column the new file lacks keeps its old values
+         let old = RawTable::from_columns(&s.names(), &cols);
+         let mut newer = raw("accession\tcomp\tnew\nGCF_3.1\t70\tz\nGCF_4.1\t1\tw\n", false);
+         newer.set_key(None).unwrap();
+@@ -2005,7 +2021,7 @@
+         assert_eq!(texts(&c3[0]), ["GCF_1.1", "GCA_2.1", "GCF_3.1", "GCF_4.1"]);
+         assert_eq!(texts(&c3[1]), ["99.5", "50", "70", "1"]);
+         let country = nt3.entry.columns.iter().position(|c| c.name == "country").unwrap();
+-        assert_eq!(texts(&c3[country]), ["Denmark", "Denmark", "", ""]);
++        assert_eq!(texts(&c3[country]), ["Denmark", "Denmark", "Spain", ""]);
+ 
+         // filtering
+         let keep: HashSet<&str> = ["GCF_1.1", "GCF_3.1"].into_iter().collect();

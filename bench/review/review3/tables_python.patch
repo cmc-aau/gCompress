@@ -1,0 +1,68 @@
+--- a/gcompress/python/src/lib.rs
++++ b/gcompress/python/src/lib.rs
+@@ -201,6 +201,22 @@
+         match &self.data {
+             TableData::Stored(t) => {
+                 let c = work(py, || t.column(i))?.map_err(runtime)?;
++                // one str per distinct value, shared by its rows
++                if let gcompress_core::table::Values::Text(strings, idx) = &c.values {
++                    let mut made: Vec<Option<Py<PyAny>>> = (0..strings.len()).map(|_| None).collect();
++                    return Ok(t
++                        .live_rows()
++                        .iter()
++                        .map(|&r| r as usize)
++                        .map(|r| {
++                            if c.is_null(r) {
++                                return py.None();
++                            }
++                            let k = idx[r] as usize;
++                            made[k].get_or_insert_with(|| PyString::new(py, strings.get(k)).into_any().unbind()).clone_ref(py)
++                        })
++                        .collect());
++                }
+                 t.live_rows().iter().map(|&r| cell_to_py(py, c.cell(r as usize))).collect()
+             }
+             TableData::Result(cols) => cols[i]
+@@ -408,6 +424,14 @@
+                 Ok((names, cols))
+             })?
+             .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
++        // `a.accession, b.accession`: a dict or a data frame would keep only the last
++        let mut names = names;
++        for i in 1..names.len() {
++            if names[..i].contains(&names[i]) {
++                let k = (2..).find(|k| !names.contains(&format!("{}_{k}", names[i]))).unwrap_or(2);
++                names[i] = format!("{}_{k}", names[i]);
++            }
++        }
+         let rows = cols.first().map_or(0, |c| c.len());
+         Ok(Table { names, rows, label: "query result".into(), data: TableData::Result(cols) })
+     }
+@@ -529,7 +553,7 @@
+         }
+         let inner = self.core()?.clone();
+         let stream = work(py, move || inner.stream(ids, verify))?;
+-        Ok(GenomeIter { stream: Mutex::new(stream) })
++        Ok(GenomeIter { stream: Mutex::new(stream), pid: std::process::id() })
+     }
+ 
+     /// The contigs of a genome as (name, length, description), without decoding sequence.
+@@ -595,6 +619,8 @@
+ #[pyclass(module = "gcompress")]
+ struct GenomeIter {
+     stream: Mutex<GenomeStream>,
++    /// The process whose threads decode it.
++    pid: u32,
+ }
+ 
+ #[pymethods]
+@@ -604,6 +630,9 @@
+     }
+ 
+     fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<(String, String, Bound<'py, PyBytes>)>> {
++        if self.pid != std::process::id() {
++            return Err(PyRuntimeError::new_err("this genome iterator was made before the process forked; call genomes() in the child"));
++        }
+         // waiting for the next genome must not hold the interpreter lock
+         let item = work(py, || self.stream.lock().unwrap_or_else(|e| e.into_inner()).next())?;
+         match item {

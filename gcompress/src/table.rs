@@ -57,7 +57,7 @@ const MAX_COLUMN_BYTES: u64 = 1 << 31;
 /// past it when read.
 fn column_bound(ty: ColType, rows: usize) -> u64 {
     let per_row: u64 = if ty == ColType::Text { 16 << 10 } else { 32 };
-    (1u64 << 20).saturating_add((rows as u64).saturating_mul(per_row)).min(MAX_COLUMN_BYTES)
+    (64u64 << 20).saturating_add((rows as u64).saturating_mul(per_row)).min(MAX_COLUMN_BYTES)
 }
 /// Cells read as a missing value (NULL), as written here.
 pub const NULL_SPELLINGS: [&str; 5] = ["", "NA", "N/A", "na", "n/a"];
@@ -106,6 +106,14 @@ impl ColType {
             c if (16..16 + BOOL_SPELLINGS.len() as u8).contains(&c) => ColType::Boolean(c - 16),
             _ => bail!("unknown column type {c}"),
         })
+    }
+
+    /// How a boolean column writes true and false.
+    pub fn spellings(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            ColType::Boolean(k) => BOOL_SPELLINGS.get(k as usize).copied(),
+            _ => None,
+        }
     }
 
     pub fn name(self) -> &'static str {
@@ -412,8 +420,8 @@ fn parse_real(s: &str) -> Option<f64> {
         return None;
     }
     let b = s.trim_start_matches(['-', '+']).as_bytes();
-    if b.len() > 1 && b[0] == b'0' && b[1].is_ascii_digit() {
-        return None;
+    if (b.len() > 1 && b[0] == b'0' && b[1].is_ascii_digit()) || s.starts_with('+') {
+        return None; // an identifier or a telephone number, not a quantity
     }
     s.parse::<f64>().ok().filter(|v| v.is_finite())
 }
@@ -484,7 +492,7 @@ fn infer_noted(cells: &[&str], null: &dyn Fn(&str) -> bool) -> (ColType, Option<
             any = true;
             int = int && parse_int(s).is_some();
             real = real && (int || parse_real(s).is_some());
-            if real && inexact.is_none() && !exact_as_real(s) {
+            if real && inexact.is_none() && !(int && s.len() <= 15) && !exact_as_real(s) {
                 inexact = Some(s);
             }
             date = date && parse_date(s).is_some();
@@ -512,6 +520,9 @@ fn infer_noted(cells: &[&str], null: &dyn Fn(&str) -> bool) -> (ColType, Option<
             _ => ColType::Text,
         }
     };
+    if ty == ColType::Real {
+        return (ty, respelt(cells, null));
+    }
     if ty != ColType::Text {
         return (ty, None);
     }
@@ -537,6 +548,28 @@ fn infer_noted(cells: &[&str], null: &dyn Fn(&str) -> bool) -> (ColType, Option<
         if top.len() > 3 { ", ..." } else { "" }
     );
     (ty, Some(note))
+}
+
+/// A note for a column of numbers that look like versions or identifiers, whose spelling a
+/// number does not keep: `1.10` next to `1.9` (programs that write numbers end them in zeros
+/// only when all have the same decimals, or in `.0`), and `1E5`.
+fn respelt(cells: &[&str], null: &dyn Fn(&str) -> bool) -> Option<String> {
+    let mut mixed = false;
+    let (mut width, mut zero, mut exponent) = (None, None, None);
+    for s in cells.iter().copied().filter(|s| !null(s)) {
+        let d = plain_decimals(s);
+        mixed |= *width.get_or_insert(d) != d;
+        if zero.is_none() && d.is_some_and(|d| d >= 2) && s.ends_with('0') {
+            zero = Some(s);
+        }
+        if exponent.is_none() && s.split_once(['e', 'E']).is_some_and(|(a, b)| [a, b].iter().all(|x| !x.is_empty() && x.bytes().all(|c| c.is_ascii_digit()))) {
+            exponent = Some(s);
+        }
+    }
+    let s = zero.filter(|_| mixed).or(exponent)?;
+    let mut out = String::new();
+    write_real(s.parse().ok()?, &mut out);
+    Some(format!("the values are stored as numbers, so {s:?} is written back as {out}; if they are versions or identifiers, add the table again with `table add --replace --types COLUMN=text`"))
 }
 
 /// Parse the cells of a column as `ty`. `rows` gives the input row of each cell, for errors.
@@ -1128,15 +1161,65 @@ pub struct RawTable {
     pub files: Vec<String>,
 }
 
+/// A decompressor on a thread of its own, read here a block at a time, so inflating and parsing
+/// overlap. Dropping it stops the thread.
+struct Ahead {
+    rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Ahead {
+    fn new(mut r: impl Read + Send + 'static) -> Result<Ahead> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        std::thread::Builder::new().name("gcompress-inflate".into()).spawn(move || loop {
+            let mut b = Vec::with_capacity(1 << 20);
+            let item = r.by_ref().take(1 << 20).read_to_end(&mut b).map(|_| b);
+            let last = item.as_ref().map_or(true, |b| b.is_empty());
+            if tx.send(item).is_err() || last {
+                break;
+            }
+        })?;
+        Ok(Ahead { rx, buf: Vec::new(), pos: 0 })
+    }
+}
+
+impl Read for Ahead {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let b = self.fill_buf()?;
+        let n = b.len().min(out.len());
+        out[..n].copy_from_slice(&b[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for Ahead {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.pos == self.buf.len() {
+            // an empty block is the end; after it, or an error, the channel is closed
+            self.buf = match self.rx.recv() {
+                Ok(b) => b?,
+                Err(_) => Vec::new(),
+            };
+            self.pos = 0;
+        }
+        Ok(&self.buf[self.pos..])
+    }
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
+    }
+}
+
 fn open_text(path: &Path) -> Result<Box<dyn BufRead>> {
     let mut f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut magic = [0u8; 4];
     let n = f.read(&mut magic)?;
     let head = std::io::Cursor::new(magic[..n].to_vec()).chain(f);
     Ok(if n >= 2 && magic[..2] == [0x1f, 0x8b] {
-        Box::new(BufReader::with_capacity(1 << 20, flate2::read::MultiGzDecoder::new(head)))
+        Box::new(Ahead::new(flate2::read::MultiGzDecoder::new(head))?)
     } else if n == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
-        Box::new(BufReader::with_capacity(1 << 20, zstd::stream::read::Decoder::new(head)?))
+        Box::new(Ahead::new(zstd::stream::read::Decoder::new(head)?)?)
     } else {
         Box::new(BufReader::with_capacity(1 << 20, head))
     })
@@ -1171,16 +1254,25 @@ fn read_record(r: &mut dyn BufRead, csv: bool, line: &mut u64, buf: &mut Vec<u8>
     // CSV (RFC 4180): fields in double quotes may hold commas, quotes (doubled) and line
     // breaks. A quote opens a quoted field only at the start of a field: elsewhere, as in
     // `5" long`, it is part of the value.
+    let first = *line;
     loop {
         let text = std::str::from_utf8(buf).map_err(|_| anyhow!("line {line} is not UTF-8"))?;
         let text = text.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t)).unwrap_or(text);
         if split_csv(text, fields) {
             return Ok(true);
         }
-        if r.read_until(b'\n', buf)? == 0 {
-            bail!("line {line}: a quoted field is not closed");
+        // the field ends in a line with a quote; splitting the record again at every line would
+        // take time quadratic in its length
+        loop {
+            let from = buf.len();
+            if r.read_until(b'\n', buf)? == 0 {
+                bail!("the record of line {first}: a quoted field is not closed");
+            }
+            *line += 1;
+            if buf[from..].contains(&b'"') {
+                break;
+            }
         }
-        *line += 1;
     }
 }
 
@@ -1321,6 +1413,27 @@ impl RawTable {
     }
 
     /// A table decoded from an archive, back as text (for `table add --merge`).
+    pub fn from_loaded(t: &LoadedTable) -> Result<RawTable> {
+        let (names, rows) = (t.names(), t.rows());
+        let cols: Vec<RawColumn> = (0..names.len())
+            .into_par_iter()
+            .with_max_len(1)
+            .map(|i| {
+                let c = t.decode_column(i)?;
+                let (mut raw, mut s) = (RawColumn::default(), String::new());
+                for r in 0..rows {
+                    s.clear();
+                    c.write_text(r, &mut s);
+                    raw.push(&s);
+                }
+                raw.data.shrink_to_fit();
+                Ok(raw)
+            })
+            .collect::<Result<_>>()?;
+        Ok(RawTable { names, rows, cols, files: vec!["the archive".into()], origin: (0..rows).map(|r| (0, r as u64 + 1)).collect() })
+    }
+
+    /// As [`Self::from_loaded`], from columns already decoded.
     pub fn from_columns(names: &[String], cols: &[Column]) -> RawTable {
         let rows = cols.first().map_or(0, |c| c.len());
         let mut t = RawTable { names: names.to_vec(), rows, files: vec!["the archive".into()], origin: (0..rows).map(|r| (0, r as u64 + 1)).collect(), ..Default::default() };
@@ -1341,6 +1454,7 @@ impl RawTable {
     /// `newer` with a new key added, and the columns of both. Both have the key in column 0.
     pub fn merge(self, newer: RawTable) -> RawTable {
         let replaced: HashSet<&str> = (0..newer.rows).map(|r| newer.cols[0].get(r)).collect();
+        let old_row: HashMap<&str, usize> = (0..self.rows).map(|r| (self.cols[0].get(r), r)).collect();
         let mut out = RawTable { files: newer.files.clone(), ..Default::default() };
         let mut names = newer.names.clone();
         for n in &self.names {
@@ -1359,8 +1473,14 @@ impl RawTable {
             out.origin.push((u32::MAX, r as u64 + 1));
         }
         for r in 0..newer.rows {
-            for (c, p) in out.cols.iter_mut().zip(&new_pos) {
-                c.push(p.map_or("", |p| newer.cols[p].get(r)));
+            // a column the new file lacks keeps the genome's old value
+            let old = old_row.get(newer.cols[0].get(r));
+            for ((c, p), q) in out.cols.iter_mut().zip(&new_pos).zip(&old_pos) {
+                c.push(match (p, q, old) {
+                    (Some(p), _, _) => newer.cols[*p].get(r),
+                    (None, Some(q), Some(&o)) => self.cols[*q].get(o),
+                    _ => "",
+                });
             }
             out.origin.push(newer.origin[r]);
         }
@@ -1511,6 +1631,24 @@ impl LoadedTable {
             bail!("table {}: the blob does not match the catalogue", entry.name);
         }
         let keys = stored.decode(0).with_context(|| format!("table {}", entry.name))?;
+        // rows are stored in catalogue order (review E10): walk both together, and fall back to a
+        // hash map when a key is not where that order puts it (tables of earlier builds)
+        let in_order = || -> Option<Vec<u32>> {
+            let mut out = vec![u32::MAX; ar.catalog.genomes.len()];
+            let mut r = 0;
+            for (g, o) in ar.catalog.genomes.iter().zip(&mut out) {
+                if r < stored.rows && matches!(keys.cell(r), Cell::Text(a) if a == g.accession) {
+                    *o = r as u32;
+                    r += 1;
+                }
+            }
+            (r == stored.rows).then_some(out)
+        };
+        if let Some(genome_row) = in_order() {
+            let live = (0..stored.rows as u32).collect();
+            let cols = (0..stored.n_columns()).map(|i| if i == 0 { OnceLock::from(Ok(keys.clone())) } else { OnceLock::new() }).collect();
+            return Ok(LoadedTable { entry: entry.clone(), stored, cols, genome_row, live });
+        }
         // keys are unique and normalised when the table is added; any other key matches no genome
         let row_of: HashMap<&str, u32, FastHash> = {
             let mut m = HashMap::with_capacity_and_hasher(stored.rows, FastHash);
@@ -1558,6 +1696,12 @@ impl LoadedTable {
     pub fn column(&self, i: usize) -> Result<&Column> {
         let cell = self.cols.get(i).with_context(|| format!("table {} has no column {i}: it has {}", self.entry.name, self.cols.len()))?;
         cell.get_or_init(|| self.stored.decode(i).map_err(|e| format!("table {}: {e:#}", self.entry.name))).as_ref().map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Column `i`, decoded for this call only: for work that needs each column once and must not
+    /// hold the whole table.
+    pub fn decode_column(&self, i: usize) -> Result<Column> {
+        self.stored.decode(i).with_context(|| format!("table {}", self.entry.name))
     }
 
     /// Decode the columns `idx` in parallel (they are otherwise decoded one at a time, as
@@ -1623,7 +1767,12 @@ pub struct GenomeView {
     /// Genes per genome of each gene set, by (pack, index), worked out when first asked for.
     #[allow(clippy::type_complexity)]
     gene_counts: Vec<std::sync::OnceLock<HashMap<(u32, u32), u32>>>,
+    /// Per rank (in the order of [`RANKS`]) and taxon, where the rank's name is in the taxonomy
+    /// string: a scan over a rank would otherwise split the string for every genome.
+    ranks: [OnceLock<Vec<(u32, u32)>>; 7],
 }
+
+const RANKS: [char; 7] = ['d', 'p', 'c', 'o', 'f', 'g', 's'];
 
 /// The most columns SQLite holds in a table (`SQLITE_MAX_COLUMN`): a stored table and the
 /// `genomes` view must keep within it.
@@ -1698,13 +1847,13 @@ impl GenomeView {
         let tables: Vec<LoadedTable> = archive.catalog.tables.par_iter().map(|e| LoadedTable::load(&archive, e)).collect::<Result<_>>()?;
         let columns = view_columns(&archive.catalog.tables, &archive.catalog.gene_sets);
         let gene_counts = archive.catalog.gene_sets.iter().map(|_| Default::default()).collect();
-        Ok(GenomeView { archive, tables, columns, gene_counts })
+        Ok(GenomeView { archive, tables, columns, gene_counts, ranks: Default::default() })
     }
 
     /// The catalogue's columns only; no table is read.
     pub fn catalog_only(archive: Arc<Archive>) -> GenomeView {
         let columns = view_columns(&[], &[]);
-        GenomeView { archive, tables: Vec::new(), columns, gene_counts: Vec::new() }
+        GenomeView { archive, tables: Vec::new(), columns, gene_counts: Vec::new(), ranks: Default::default() }
     }
 
     /// The value of column `col` for genome `id` as text, as `list` writes it (nothing when
@@ -1754,7 +1903,26 @@ impl GenomeView {
                 CatColumn::Verbatim => Cell::Bool(g.raw_mode),
                 CatColumn::Taxonomy => Cell::Text(&cat.taxa[g.taxon as usize]),
                 // the name without its "g__" prefix; empty when the taxonomy lacks the rank
-                CatColumn::Rank(r) => Cell::Text(rank_of(&cat.taxa[g.taxon as usize], r)),
+                CatColumn::Rank(r) => {
+                    let taxon = &cat.taxa[g.taxon as usize];
+                    match RANKS.iter().position(|&x| x == r) {
+                        Some(k) => {
+                            let spans = self.ranks[k].get_or_init(|| {
+                                cat.taxa
+                                    .iter()
+                                    .map(|t| {
+                                        let name = rank_of(t, r);
+                                        let at = if name.is_empty() { 0 } else { name.as_ptr() as usize - t.as_ptr() as usize };
+                                        (at as u32, (at + name.len()) as u32)
+                                    })
+                                    .collect()
+                            });
+                            let (a, b) = spans[g.taxon as usize];
+                            Cell::Text(&taxon[a as usize..b as usize])
+                        }
+                        None => Cell::Text(rank_of(taxon, r)),
+                    }
+                }
                 CatColumn::Genes(s) => {
                     let counts = self.gene_counts[s].get_or_init(|| cat.gene_sets[s].locate().into_iter().map(|(k, v)| (k, v.2)).collect());
                     match counts.get(&(g.pack, g.index)) {
@@ -1995,7 +2163,7 @@ mod tests {
         let e = encode_raw("meta", &t, &[("country".into(), ColType::Integer)], &known, "").err().unwrap();
         assert!(format!("{e:#}").contains("\"Denmark\" is not an integer"), "{e:#}");
 
-        // merge: new rows replace old ones by key, columns are the union
+        // merge: new values replace old ones by key; a column the new file lacks keeps its old values
         let old = RawTable::from_columns(&s.names(), &cols);
         let mut newer = raw("accession\tcomp\tnew\nGCF_3.1\t70\tz\nGCF_4.1\t1\tw\n", false);
         newer.set_key(None).unwrap();
@@ -2005,7 +2173,7 @@ mod tests {
         assert_eq!(texts(&c3[0]), ["GCF_1.1", "GCA_2.1", "GCF_3.1", "GCF_4.1"]);
         assert_eq!(texts(&c3[1]), ["99.5", "50", "70", "1"]);
         let country = nt3.entry.columns.iter().position(|c| c.name == "country").unwrap();
-        assert_eq!(texts(&c3[country]), ["Denmark", "Denmark", "", ""]);
+        assert_eq!(texts(&c3[country]), ["Denmark", "Denmark", "Spain", ""]);
 
         // filtering
         let keep: HashSet<&str> = ["GCF_1.1", "GCF_3.1"].into_iter().collect();

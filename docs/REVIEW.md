@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-21 15:23, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-21 19:12, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -35,6 +35,7 @@ reviewed.
 | 5. Streaming (5) | S3, S4 (with the format change: 1.5–1.6x on pooled packs), S5; S2 in part | none: R232 is rebuilt with the new literal model ([DESIGN.md](DESIGN.md) §22). S1 is advice on usage, not a change |
 | 6. Features (24) | all 24 | none |
 | 9. Second review (2026-12-21) | E1, E2: decoding about a quarter and encoding about a fifth faster on pooled packs, same format. E3 and C1 were measured and not adopted. All 29 bugs, B20–B48, are fixed. E4–E12 and U1–U14 are done (R232 plans 2.5–3.8x faster, build memory 12–32% lower, point lookups a quarter faster with 40% less memory) | none |
+| 10. Third review (2026-12-22) | all 24 bugs, B49–B72, and the smaller ones of §10.1; E13–E16, E19 and E20 (pooled packs encode about 16% faster, gzip output at nearly the speed of plain); U18 | E17 and E18 (memory for genes); U15–U17, U19 and U20 |
 
 How far the addressed items were taken:
 
@@ -495,3 +496,135 @@ spread); largest-pack-first scheduling (no faster, 70% more memory); branch-free
 6. E10 (usable joins, smaller tables), then U9, U11, U6, U12, E8 and U4 (all done).
 7. E6, the rest of E7 and E11, U1, U8 and U10 (all done). C1 was measured on the current codec and not adopted: about
    0.2% on a random sample of R232 for a format change and 2–4% more decode CPU time.
+
+## 10. Third review (2026-12-22)
+
+Scope: the code at commit 971893d, with all of the second review's changes in it. Four reviewers each took one
+area (container and changes in place; genes and GFF; tables, SQL and Python; command line, planning and FASTA
+input and output), and the codec, streaming and point lookups were reviewed directly. The most serious findings were then
+run again by hand on an unmodified build. The evidence labels are those of the top of this file. "Prototype"
+names the review's patch; they were all applied the same day, with the corrections in [DESIGN.md](DESIGN.md) §25, and
+the last words of each row say where it stands.
+
+Patches, tests and scripts are in `bench/review/review3/`. Applied together to a scratch copy (`container_all`,
+`genes`, `gff`, `tables_bugs`, `tables_speed`, `cli_all`, `e13_encoder_prefetch`, in that order; the first five and
+the last with `-p2` inside `gcompress/`, `cli_all` with `-p1` inside `gcompress/src/`), they build and pass every
+existing test and the new `fuzz_gff.rs`. The unmodified binary reads the archives they write. `tables_python.patch`
+was tested separately.
+
+Three findings lose stored genomes or a whole archive (B49–B51) and two more can leave one that
+cannot be read (B52, B54). Each needs an uncommon combination of commands, but none gives a warning. The sequence codec again
+had no bug: 18,000 structured fuzz cases with overflow checks came back exactly, partial decodes included.
+
+### 10.1 Bugs
+
+| ID | Finding | Where | Evidence | Fix |
+|---|---|---|---|---|
+| B49 | **An old `.appending` file rolls the archive back.** The side file (E6) is believed if it names any complete footer, an older one included, and the next change cuts the file there. It is left behind by a killed append, and is not found again when the archive is reached by another path (a symlink) or cannot be replaced (a directory the user may not write). | `archive.rs:1246`, `1268` | confirmed: an append through `link.gcz` was killed, two appends through `real.gcz` succeeded (30 genomes), and a third was interrupted; `repair link.gcz` left 10 genomes. agent: the unwritable directory, where two later appends exit 0 and two earlier ones are gone | writers and `repair` find the footer by scanning; the side file sits beside the resolved path; a stale one that cannot be removed stops the change. Prototype: `container_all.patch`. **Fixed**, as proposed: test `a_stale_side_file_loses_nothing` |
+| B50 | **An output file can overwrite its own input.** `table export A.gcz T -o A.gcz` replaces the archive with a TSV and exits 0. `order -g G -o G` replaces the genome table, and `order -o` and `genes add --refused` write over any file. | `main.rs:1659`, `1868`, `2717`, `1752` | confirmed for `table export` (158 MB became 83 kB); agent for `order`; reading for `--refused` | refuse an output with the device and inode of an input. Prototype: `pipes_and_outputs.patch`, `tables_bugs.patch`. **Fixed**: `order` and `table export` refuse one of their inputs and any gCompress archive, and `genes add --refused` replaces only an earlier list of its own, checked before the genes are read (tests `tables_third_review`, `outputs_booleans_and_options_third_review`) |
+| B51 | **`build --force` replaces an archive that is being appended to.** Both commands exit 0 and the appended genomes are gone. `subset` and `compact --force` share the code. | `archive.rs:295` | agent; reading for `subset` and `compact` | hold the existing output's lock until the rename. Prototype: `container_all.patch`. **Fixed**, and the path is checked again once locked: `tests/locks.rs`, for `build`, `subset` and `compact` |
+| B52 | **`build --keep-going --table` writes an archive whose table cannot be read.** Rows of the genomes left out stay in the table; when that makes more rows than genomes, `verify`, `sql`, `compact` and `table export` fail. | `archive.rs:367` | confirmed: 6 genomes, one missing, a 6-row table: "table claims 6 rows, more than the archive has genomes" | keep only the rows of stored genomes. Prototype: `container_all.patch`. **Fixed**: test `left_out_and_restored_genomes_with_tables_and_genes` |
+| B53 | **`extract --tar` panics for about 1 stream in 20.** The end of the stream can need 10,752 zero bytes and the buffer holds 10,240. | `main.rs:1338`, `1353` | confirmed: 5 of 60 single-genome streams exit 101 with no end marker | one constant. Prototype: `container_all.patch`. **Fixed**: test `tar_streams_of_every_length` |
+| B54 | **Changes are planned on a state read before the lock and not checked against it afterwards.** Two overlapping `table add --merge` runs both succeed and one column is lost. If the archive is replaced by a compacted copy while `append` plans, the result cannot be opened or repaired. | `main.rs:1819`, `2744`; `archive.rs:1052` | confirmed for the lost column; agent for the unreadable archive | carry the end and catalogue checksum planned on, and refuse a mismatch; validate `refs`. Prototype: `container_all.patch`. **Fixed**: `tests/locks.rs` |
+| B55 | **`--list <(...)` and `--regions <(...)` select nothing.** The point-lookup path (E7) reads the file once and the selection reads it again; a pipe is empty the second time. "Extracting 0 genomes", exit 0. `--genome ""` and an empty list also succeed with nothing. | `main.rs:680`, `1209` | confirmed: 0 files from a pipe, 3 from the same list in a file | read a list once; an empty selection is an error. Prototype: `pipes_and_outputs.patch`. **Fixed**: test `lists_from_pipes_and_tables` |
+| B56 | **A misspelt column in double quotes selects every genome.** SQLite reads an unknown `"name"` as text, and text sorts after every number. The README asks for quotes around `"order"`. | `sql.rs:349` | confirmed: with a column `compp`, `"comp" >= 95` returns all 60 genomes | switch that SQLite behaviour off. `country = "Denmark"` then becomes an error that says to use single quotes. Prototype: `tables_bugs.patch`. **Fixed**: test `tables_third_review` |
+| B57 | **`table add --merge` blanks the columns the new file does not have**, for every genome in the file, without a warning. The help says "the columns of both are kept". | `table.rs:1361` | confirmed: adding one column emptied the three others in all 60 rows | keep the old value where the file has no such column. This changes documented behaviour, and a unit test pins it. Prototype: `tables_bugs.patch`. **Fixed**; the help, README and METADATA.md say what `--merge` keeps. An empty cell in the new file still replaces the old value |
+| B58 | **A wrong translation table is accepted by the `gff` and `ncbi` profiles** and the proteins come out full of stops, without a warning. Only the last codon is checked. | `gff.rs:1292` | confirmed: Bakta GFFs of four genomes that use tables 4 and 25, given 11: 3,022 of 3,621 proteins have a stop inside. With the right tables, none of about 219,000 CDS does (agent) | refuse a genome where 5 or more CDS, and over 5% of them, have one. Prototype: `gff.patch`. **Fixed**: test `gff_files_third_review`; the files of eight callers for 15 genomes give the same genes as before |
+| B59 | **A CDS across the origin given as two lines is joined in the wrong order**: the gene and protein extracted are wrong, and nothing is said unless FASTA files are given. The one-line form (end beyond the contig) is right. | `gff.rs:543`, `1312` | confirmed: lines 305..349 and 1..51 give tail before head, no warning | refused with a pointer to the one-line form; joining it correctly needs a new style bit. Prototype: `gff.patch`. **Fixed** by refusing it (same test); joining the two lines correctly is not done |
+| B60 | **Comparing a boolean with its own spelling selects wrongly.** GTDB's file and `table export` show `t` and `f`, but `gtdb_representative = 't'` finds nothing and `!= 't'` finds everything. | `sql.rs:75` | confirmed: 0 and 60 of 60, where 20 are true | refuse or warn. No prototype. **Fixed**: refused, with the two values to write instead (`= 1` or `= 0`), for any comparison with text, `IN (…)` and `CASE … WHEN`, in `--where`, `sql` and Python. `= 'yes'` on the catalogue's `verbatim` is too. A name that the query gives to something of its own (`AS`) is left alone |
+| B61 | A table column called `rowid` makes `--where` return other genomes. | `sql.rs:439` | confirmed | use a name that is not a column. Prototype: `tables_bugs.patch`. **Fixed**: test `tables_third_review` |
+| B62 | gCompress refuses its own extracted Prodigal GFF: "expected attribute conf". The README's advice to extract and build anew therefore loses the genes of a set without scores. | `genes.rs:646` | confirmed on 5 genomes | accept a file without scores when the set keeps none. Prototype: `genes.patch`. **Fixed**: test `gff_files_third_review` |
+| B63 | Feature lines without exactly 9 columns are kept as comments: a trailing tab on each line gives "Stored 0 genes", exit 0. | `gff.rs:1154` | confirmed | refuse such a line. Prototype: `gff.patch`. **Fixed**: same test |
+| B64 | `order` overflows its stack, or takes quadratic time, on a "species" of unrelated genomes: it peels off one outlier per level. R232's own species are not affected (12 s). | `order.rs:258` | confirmed: 3,000 random genomes take 59 s, and abort with `--sketch 5 --leaf-max 2` | peel in a loop, then halve. 3.3 s for the same set, same order for 2,903 Helicobacter. Prototype: `order_depth.patch`. **Fixed**: unit test with 20,000 unrelated genomes |
+| B65 | `pzstd` files are stored as opaque bytes (0 contigs), and `extract` writes compressed data into the `.fna`: they start with a skippable frame, which U5 does not recognise. | `archive.rs:83` | confirmed | accept those magic bytes. Prototype: `lists_and_pzstd.patch`. **Fixed**: test `pzstd_input_and_gzip_output` |
+| B66 | An unclosed quote in a CSV takes quadratic time, and the error names the last line rather than the one at fault. | `table.rs:1174` | confirmed: 10,000 lines 1.7 s, 20,000 lines 6.7 s | split again only when a line has a quote. Prototype: `tables_bugs.patch`. **Fixed**: test `tables_third_review` |
+| B67 | `append --genes` stops after the genomes are committed when a restored genome already has its genes (rest of B39). | `main.rs:2790` | agent | skip those rows. Prototype: `container_all.patch`. **Fixed**: test `left_out_and_restored_genomes_with_tables_and_genes` |
+| B68 | Python: the smallest `max_memory` of any archive limits every later query in the process, even after `close()` (rest of U11). | `sql.rs:346` | agent | set the limit by the C call on each open. Prototype: `tables_bugs.patch`. **Fixed**: checked in `python/tests/test_gcompress.py` |
+| B69 | A small hostile gene set can demand unbounded memory: 1.27 kB of genes took 26 GB to add. | `gff.rs:563`, `genes.rs:932` | agent | cap a genome's summed gene bases. No prototype. **Fixed**: refused beyond 16 times the genome's bases (plus 1 MB), when genes are added and when they are read. 400 genes that each cover a 2 Mbp genome took 4.2 GB and 11 s, and are refused in 0.05 s with 16 MB |
+| B70 | Overflow in five places of the generic gene column parser, in debug builds only (rest of B46). | `gff.rs:1848-1871`, `genes.rs:371` | agent, found by `fuzz_gff.rs` | Prototype: `genes.patch`, `gff.patch`; add the fuzz test. **Fixed**: `tests/fuzz_gff.rs`, and `fuzz_columns` at 2,000 iterations, pass with overflow checks |
+| B71 | `subset` can fail on a valid table: one long text value passes in a table of 40 rows and not in one of 1. | `table.rs:58`, `755` | agent | raise the bound's floor. Prototype: `tables_bugs.patch`. **Fixed**: test `tables_third_review` |
+| B72 | A header row in a list counts as a missing accession, so a list cut from GTDB's metadata, or from `list --long`, ends with exit 1. | `plan.rs:206` | confirmed | skip a first `accession`. Prototype: `lists_and_pzstd.patch`. **Fixed**: test `lists_from_pipes_and_tables` |
+
+Smaller ones, all agent. All are fixed, or said where a user meets them:
+
+- `1.10` and `1E5` are still stored as numbers, since a column of numbers is worth more than its spelling; `table
+  add` now warns of a column that looks like versions or identifiers and names `--types COLUMN=text`. None of the
+  113 columns of GTDB's metadata gets the warning.
+- `--null` with `-O`, `-c` or `--tar`, and `--region` with `--skip-existing` or `--caller-gc`, are errors.
+- SIGTERM and Ctrl-C leave nothing of an `extract` (4 of 4 runs); only SIGKILL does, which no program can catch, and
+  the README says so. A file that a thread was about to make when the signal came is now removed too.
+- The order of a tar stream does vary; the comment was wrong, and is corrected.
+- Genes that share an ID and are each complete, from start to stop codon, are refused. A gene or protein FASTA whose
+  sequences are mostly not those of the genes gets a warning that names the genome. Neither is triggered by the files of
+  ten gene callers for 15 genomes, or by NCBI's GFF files of 200 Helicobacter.
+- An ID used again on another contig or strand of a genome is named as the reason when its genes are refused, and `extract
+  -c` warns that gene names may repeat between genomes unless `--tag-headers` is given.
+- In Python, Ctrl-C stops a query, and `close()` works while other threads are in calls, which then finish.
+
+As they were found:
+
+- **Changes in place.** A reader can fail with "failed to fill whole buffer" while a writer cuts the file back.
+  With `--keep-going`, refused genes stop the command before `.failed.tsv` is written, and a later clean build
+  leaves an old one. A file-size limit (`ulimit -f`) kills the process and leaves `<out>.tmp`.
+  All are in `container_all.patch`.
+- **Tables.** Type inference respells some values, though the README says it never does: `+61412345678` loses its
+  plus, `1.10` in a column of versions becomes `1.1`, and `1E5` becomes `100000`. Column names with a tab break
+  the header of `table export` and `table schema`.
+- **Python.** `to_dict()` drops one of two columns with the same name; a `genomes()` iterator continued after
+  `fork` hangs; `close()` fails while another thread is in a call; Ctrl-C does not stop a query.
+- **Command line.** `extract --null -O DIR` writes nothing and exits 0 (confirmed). `--region` ignores
+  `--skip-existing` and `--caller-gc`. A killed `extract` leaves an empty `.gcompress-PID.tmp` directory. The
+  order of genomes in a tar stream varies between runs, though a comment says it does not.
+- **Genes.** A CRLF GFF is refused with a misleading message. Two complete genes that share an ID become one. A
+  FASTA that does not match the genome is stored as corrections, with a line at INFO level only.
+
+### 10.2 Speed and memory
+
+| ID | Finding | Where | Evidence | Gain |
+|---|---|---|---|---|
+| E13 | **Match finding.** Reverse-complement matches are extended a byte at a time, and the first comparison at a candidate waits for memory. Comparing 8 bases at a time, and prefetching the candidates' sequence 8 positions ahead, gives the same bytes. | `gseq/matcher.rs` | confirmed: two pooled packs on one thread, 44.6 to 37.3 s and 30.6 to 25.7 s; a species pack 13.8 to 13.6 s; 150 genomes on 6 threads 103 to 89 CPU-seconds, archives of equal size; the output of 18,000 fuzz cases is identical | about 16% of encoding on pooled packs, next to nothing on species packs. No format change. Prototype: `e13_encoder_prefetch.patch`. **Done**: 298 genomes of pooled packs rebuilt at 12 threads in 32.3 s and 174 CPU-seconds, against 38.6 s and 203 |
+| E14 | **`extract --gzip` spends nearly all its time in zlib's match search, which does not pay on DNA.** An encoder that uses Huffman codes and only looks for runs is faster and its files are smaller. | `main.rs:1375`, `1402` | confirmed on 593 genomes (2.5 GB), `--tar --gzip 6`, 12 threads: 18.0–18.8 s to 3.8 s, 739 to 716 MB, against 3.7 s without gzip; every genome's MD5 matches after `gzip -d`. agent: 4.8 GB of Helicobacter 82 to 7.3 s | gzip output at almost the speed of plain output. About 300 lines, no new dependency. Prototype: `dna_gzip.patch`. **Done**, with one change. The encoder takes no matches between headers, so genomes in thousands of short contigs came out up to 21% larger than with zlib: a genome whose headers are more than 2% of the file (about 0.4% of R232, estimated) is left to zlib. The rest of 197 genomes were 2–12% smaller than at level 6. 298 genomes of pooled packs: 10.8 to 4.8 s, 3.5% smaller |
+| E15 | **Every small change recompresses the whole catalogue** at zstd level 19. Sections that did not change can be copied. | `catalog.rs:91`, `archive.rs:316` | agent, with R232's catalogue: `table add` 5.4 to 2.2 s (24 to 2 CPU-seconds), `append` of one genome 4.4 to 1.7 s | Prototype: `container_all.patch`. **Done**; run again with R232's catalogue in a stand-in file: `table add` 6.2 to 2.2 s, 30 to 2 CPU-seconds, the same listing |
+| E16 | **Rendering genes** copies every gene even for GFF only, reads contigs a byte at a time, and the `gff` and `ncbi` profiles do not use E5's table. | `genes.rs:224`, `932`; `gff.rs:371` | confirmed with all patches together, 2,903 Helicobacter at 12 threads: `verify` 45 to 40 CPU-seconds (12.3 to 10.6 s), proteins 41 to 34 CPU-seconds (10.4 to 8.5 s) | Prototype: `genes.patch`, `gff.patch`. **Done**; the gene files of 2,903 Helicobacter are the same bytes |
+| E17 | **The 129 GB for a genus's proteins** ([DESIGN.md](DESIGN.md) §24) is one decoded pack of up to 2 GB for each of 64 threads, not the genes. | `archive.rs:2125-2188` | agent: 24 packs of proteins at 12 threads take 34.7 s and 24.6 GB, or 46.4 s and 4.6 GB with `--max-memory 6G` | start fewer packs and render each in parallel. Until then, `--max-memory` should be named beside the figure. **Open** |
+| E18 | **`genes add` memory for the `ncbi` and `gff` profiles** grows with the pack and is not in the budget: every genome is held as parsed lines. | `archive.rs:2351-2364`, `2428` | agent: 40 *E. coli* at one thread take 845 MB for PGAP files, 223 MB for Prodigal; about 6 GB a thread for a full pack is an extrapolation | share the repeated strings, and count it. No prototype. **Open** |
+| E19 | **`append --order` is quadratic in the new genomes of a species.** | `archive.rs:946` | agent: 40,000 genomes 19 to 0.03 s, same plans in 3,000 random cases | Prototype: `container_all.patch`. **Done** |
+| E20 | **Tables.** `table add` inflates and parses on one thread, `--merge` holds both tables, `schema --summary` keeps every column, and Python makes one string per cell. | `table.rs`, `sql.rs`, `python/src/lib.rs` | agent, 901,341 rows: `table add` 20.0 to 16–18 s, `--merge` 23–25 to 17.7 s, `--summary` 2.0 to 1.3 GB; a Python text column 56 to 6 ms | Prototype: `tables_speed.patch`, `tables_python.patch`. **Done** |
+
+**Point lookups on R232** take 0.1–2 s. The slow ones, and the ones that use 0.9–1.6 GB, are genomes near the end
+of a large pack: everything before them in the pack has to be decoded (checked on three: they start 0.85, 1.07
+and 1.58 Gb into their packs). This is what `--anchors` avoids, at a cost in size ([DESIGN.md](DESIGN.md) §12.3); it is not a fault.
+
+### 10.3 Quality of life
+
+| ID | Finding | Evidence |
+|---|---|---|
+| U15 | **One damaged pack hides the rest.** `verify` names only the first bad pack, and `extract --all -O` stops there, losing intact packs that were in progress. `verify` could list every bad pack with its genomes, and `extract --keep-going` could skip them. | confirmed for `verify --quick`, with packs 1 and 5 of 12 damaged; agent for `extract`. **Open** |
+| U16 | **`append -g` with an empty taxonomy column erases the stored taxonomy** of the genomes in it; the log says only "N reclassified". Keep the stored one when the field is empty, and warn when most genomes change. | confirmed on 3 of 60 genomes. **Open** |
+| U17 | **Representatives cannot be selected** in an archive built with `--representatives` unless it has a metadata table: the flag is not stored. One bit per genome would give `--representatives` for selections and a column. | agent. **Open** |
+| U18 | **`list` prints nothing if one accession is missing**, while `extract` writes what it found. | confirmed. Prototype: `lists_and_pzstd.patch`. **Done**; nothing is printed when nothing was found |
+| U19 | **Selections that find nothing.** `species = 's__Helicobacter pylori'` gives no hint that columns have no prefix, while `--taxon` needs one. An empty `--where` exits 0 and an empty `--taxon` exits 1. | agent; the exit code was seen again by hand. **Open** |
+| U20 | **Smaller requests.** `taxa` takes no selection and refuses `-r species`; `--genome A,B` is refused although `--columns` and `--files` take commas; CRLF genomes are reported as "not FASTA"; `info` prints the builder's absolute paths, which a published archive would show. | agent. **Open** |
+
+### 10.4 Checked and found sound
+
+- **Changes in place.** A random test against a model (`model.py`) ran about 15,100 steps with 6,200 kills, with
+  readers alongside, and found no lost, wrong or unreadable state. It covers one path and one writer, so not
+  B49, B51 or B54. An archive cut at any of 15,566 points opens as the state before the change.
+- **Genomes.** 38 odd FASTA files came back byte for byte through every codec and output form. Truncated and
+  corrupt gzip and zstd are refused.
+- **Genes.** No accepted GFF came back with different bytes; 30,000 damaged gene blobs gave no panic.
+- **Tables.** All 901,341 x 113 cells of R232's metadata agree with GTDB's files, apart from the known
+  respellings. SQL cannot write, attach or load anything.
+- **Memory.** `--max-memory` holds: 431 MB for a 400 MB budget, against 1,035 MB without. No deadlock with a
+  1 MB budget on one thread.
+
+Not covered: a real `append` or `compact` of R232, locking on NFS, power loss, `to_pandas` and `to_polars` (not
+installed here), and the progress bar on a terminal.
+
+### 10.5 What is left, in suggested order
+
+1. U15 and U16: name every damaged pack, and keep the taxonomy when the field is empty.
+2. E17 and E18 (memory for genes), then U17, U19 and U20.
+
+The bugs that were first on this list (the rest of B50, B60, B69 and the smaller ones) are fixed.

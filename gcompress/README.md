@@ -96,8 +96,9 @@ taxon in another case, with its rank prefix or a GTDB suffix (`s__Helicobacter p
 `s__Helicobacter pylori`), or a few letters away; the accession with another version or as its
 GenBank/RefSeq twin. Ten missing accessions are named, and a count stands for the rest. A `--sql`
 query none of whose first-column values is an accession is an error. List files (`--list`, `--remove`, `--order`) hold
-one accession per line in the first tab-separated column; blank lines and lines starting with `#`
-are skipped. An `append` with nothing to add, remove, reclassify or set leaves the archive untouched.
+one accession per line in the first tab-separated column; blank lines, lines starting with `#`
+and a header row whose first column is `accession` are skipped. `--list` and `--regions` also read a
+pipe, such as the shell's `<(...)`. An empty `--list` or an empty accession is an error. An `append` with nothing to add, remove, reclassify or set leaves the archive untouched.
 
 Removing a genome only drops it from the catalogue; its bytes stay in its pack. If the genome is
 in a later `append` table again and its file still has the same content (length and MD5),
@@ -207,17 +208,21 @@ gcompress table schema gtdb.gcz [NAME | genomes] [--summary]   # also `table lis
   `--null VALUE` adds another spelling (e.g. `--null unknown`). `--types col=TYPE` sets a
   column's type. A real column whose values all have the same number of decimals (`0.10`,
   `2.50`) is exported with them; otherwise each number in its shortest form. Booleans keep
-  their spelling in exports and are 1 and 0 in SQL. Inference never changes a value: numbers that a 64-bit float would round
-  (more than about 15 significant digits) keep the column as text. A warning names a column
-  that is text for either reason, or because a few of its values are not numbers: a text
+  their spelling in exports and are 1 and 0 in SQL, where comparing one with text
+  (`gtdb_representative = 't'`) is an error. A number with a leading `+` is text, and numbers that a 64-bit float would round
+  (more than about 15 significant digits) keep the column as text, so no value is changed. The
+  spelling of a real can be: in a column of `1.9` and `1.10`, the second is exported as `1.1`
+  (`--types version=text` keeps it), and `1E5` as `100000`; a warning names such a column. A
+  warning also names a column that is text because of its digits, or because a few of its values are not numbers: a text
   column compares as text (`"100" < "95"`).
 - `table add` refuses a name already in the archive unless `--replace` (swap it) or `--merge`
-  (new rows replace old ones for the same genome; other rows and all columns are kept) is
-  given. `build --table NAME=FILE[,FILE...]` and `append --table` add or replace one. Like an
+  is given. `--merge` takes the new file's values for the genomes and columns it has, and keeps
+  every other value: a file with `accession` and one new column adds that column. An empty cell
+  in the new file does replace the old value. `build --table NAME=FILE[,FILE...]` and `append --table` add or replace one. Like an
   `append`, a table write goes after the last footer, so an interrupted one changes nothing.
 - `append` leaves tables alone: bringing them up to a new release is the user's job. The row of
   a genome that an append removes is hidden from queries and `table export`, and is back if
-  the genome is restored. A replaced
+  the genome is restored (unless a `--merge` in between left it out). A replaced
   or dropped table is unused space that `info` reports and `compact` reclaims. `subset` and
   `compact` keep the rows of the genomes they keep; `verify` decodes every table (`--quick`
   checks their checksums).
@@ -233,10 +238,11 @@ also takes:
 
 `gcompress sql ARCHIVE QUERY [--csv] [--no-header]` prints any query's result. Queries see the
 table `genomes`, a row per genome with the catalogue's columns (those of `list --columns`, below;
-`order` must be written `"order"`) and every table's columns, a column that two tables share
+`order` and `index` must be written `"order"` and `"index"`) and every table's columns, a column that two tables share
 being named `TABLE_COLUMN`; and each table by its own name. `table schema ARCHIVE genomes`
 lists them all, and `list --columns` takes any of them. SQL is SQLite's, with joins, grouping and
-window functions:
+window functions. Double quotes are for names only: text goes in single quotes, and a name that is no
+column is an error, quoted or not.
 
 ```bash
 # the best genome of each genus by CheckM2 quality, as a tar stream
@@ -280,7 +286,7 @@ gcompress extract    gtdb.gcz ... --files genome,gff,genes,proteins [--set SET] 
   bases in the stored genome, as the caller computes it, which catches most genes called on a
   slightly different sequence even from a GFF alone. If any genome's genes are refused, the
   first is reported at once, every genome is still checked, the first ten are reported at the
-  end (`--refused` writes them all), and nothing is written. With `--skip-refused`, the genes of
+  end (`--refused` writes them all, to a new file or over an earlier such list), and nothing is written. With `--skip-refused`, the genes of
   the other genomes are stored and the refused genomes are skipped (with `--replace`, they keep
   their old genes).
 - Proteins are translated with NCBI's genetic codes, all 27 of them (tables 1–6, 9–16 and
@@ -421,7 +427,9 @@ earlier versions (exact). It also reports a stale tail left by an interrupted ap
 options keep them apart:
 
 * `--tar` writes a tar stream to stdout with one `<accession>.fna` member per genome
-  (`<accession>.fna.gz` with `--gzip`), byte for byte what `-O` would write. Any tar reader can
+  (`<accession>.fna.gz` with `--gzip`), byte for byte what `-O` would write. (`--gzip` writes most genomes
+  with an encoder for DNA that costs little time and usually makes smaller files than zlib does; the
+  level counts for gene files and for genomes in very many contigs.) Any tar reader can
   consume it as it arrives:
 
   ```python
@@ -441,6 +449,8 @@ options keep them apart:
   sequence name, for tools that read FASTA: `>NC_000913.3 ...` becomes
   `>GCF_000005845.2|NC_000913.3 ...`. It applies to `-c`, `--tar` and `-O` alike. The output is
   then no longer the stored file byte for byte (`--verify` still checks the stored bytes).
+  Gene names are only unique within a genome (`contig_1_1` may be in many), so `-c` with the
+  genes or proteins of several genomes warns when this option is not given.
 
 ## Format (container v3)
 
@@ -520,10 +530,15 @@ Safety of the files themselves:
   catalogue always ends where its footer begins, and the old footer stays in the file, so an append
   that is killed leaves an archive that still opens (with a warning) as it was before; the next
   `append` or `gcompress repair` removes the unfinished tail. While it writes, an append (or a
-  table or genes change) keeps the archive's previous end in `<archive>.appending`, removed when
+  table or genes change) keeps the archive's previous end in `<archive>.appending` (beside the file itself when the
+  archive is named by a symbolic link), removed when
   it finishes, so that opening the archive meanwhile, or after a killed append, finds the
   footer in use at once rather than by reading back through the tail (0.01 s against 2 s
-  behind a 4 GiB tail; a side file that names no complete footer is ignored). The appended data is synced
+  behind a 4 GiB tail; a side file that names no complete footer is ignored). Only readers use it: a change and
+  `repair`, which cut off what follows the footer, find the footer themselves, and a side file
+  that can be neither replaced nor removed stops the change.
+  A change planned on a state of the archive that another process has since changed writes nothing,
+  and `build`, `subset` and `compact --force` do not replace an archive that is being changed. The appended data is synced
   before the new footer is written, and renames are synced to their directory, so a power
   loss cannot leave a footer in front of data that is not on disk. If only the first bytes of
   the last footer are damaged and its catalogue is intact, the archive is refused rather than
@@ -541,9 +556,10 @@ Safety of the files themselves:
   for gzip from the length in its trailer (zstd: estimated from the file size).
 * Genome files may be plain, gzip or zstd, recognised by their first bytes whatever their names.
   The input check refuses bzip2 and xz files.
-* gCompress's own code is safe Rust (`#![deny(unsafe_code)]`) except two marked lines: a cache
-  prefetch, which stable Rust offers only as `unsafe`, and the call into the AVX2 MD5 once the
-  CPU is known to have AVX2 (`docs/DESIGN.md` §19.8).
+* gCompress's own code is safe Rust (`#![deny(unsafe_code)]`) except a few marked places: a cache
+  prefetch, which stable Rust offers only as `unsafe`, the call into the AVX2 MD5 once the
+  CPU is known to have AVX2, and SQLite's virtual-table interface and memory limit
+  (`docs/DESIGN.md` §19.8).
 * The readers treat every length in a file as untrusted: a damaged or hand-made archive gives an
   error, not a panic or a huge allocation. `tests/hostile.rs` holds the cases and a mutation fuzz;
   for a longer run, `GCOMPRESS_FUZZ_ITERS=20000 cargo test --test hostile mutation_fuzz` (a debug

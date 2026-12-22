@@ -58,6 +58,7 @@ ar.tables                                  # ["metadata"]
 t = ar.table("metadata")                   # a Table; columns are decoded when first used
 t.columns                                  # ["accession", "checkm2_completeness", ...]
 t["checkm2_completeness"]                  # list: int, float, bool, str (dates as "YYYY-MM-DD"), None if missing
+# (columns of one name in a query's result become name, name_2, ...)
 t.to_dict(), t.to_pandas(), t.to_polars()  # all, or columns=[...]; pandas or polars if installed
 
 ar.accessions(where="checkm2_completeness >= 95 AND ncbi_country LIKE 'Denmark%'")
@@ -65,7 +66,7 @@ ar.accessions(taxon="g__Escherichia", where="contigs = 1")   # `where` narrows `
 for accession, taxonomy, fasta in ar.genomes(taxon="g__Escherichia", where="checkm2_completeness >= 99"):
     ...
 ar.sql("SELECT genus, count(*) AS n FROM genomes GROUP BY genus ORDER BY n DESC").to_pandas()
-ar.sql("SELECT ...", timeout=60)           # stop a query that runs longer than 60 s
+ar.sql("SELECT ...", timeout=60)           # stop a query that runs longer than 60 s (Ctrl-C stops it too)
 ```
 
 `where` and `sql` see the table `genomes`, a row per genome with the catalogue's columns

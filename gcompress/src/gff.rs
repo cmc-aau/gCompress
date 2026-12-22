@@ -210,6 +210,9 @@ pub struct GffGenome {
     /// The order of the gene and protein FASTA records when it is not the rule's: output record
     /// i is rule record `order[k][i]` (empty: the rule's order).
     pub order: [Vec<u32>; 2],
+    /// Whether most sequences of the gene or the protein FASTA given have little in common with
+    /// the genes': the files of another genome, probably. Set by the parser, not stored.
+    pub foreign_fasta: bool,
 }
 
 /// A pseudo CDS without a protein_id has an empty key in its record ID (GenBank), not its
@@ -369,6 +372,9 @@ fn idx(b: u8) -> usize {
 /// The amino acid of a codon, as NCBI translates it: an ambiguous codon gives the amino acid
 /// all its readings share, or `X`.
 fn amino(code: &[u8; 64], c: [u8; 3]) -> u8 {
+    if let Some(&aa) = code.get(genes::codon_index(c[0], c[1], c[2])) {
+        return aa;
+    }
     let mut aa = 0u8;
     for &a in expand(c[0]) {
         for &b in expand(c[1]) {
@@ -747,10 +753,17 @@ fn feature_xrefs(feats: &[&Feature]) -> HashMap<String, String> {
 /// One FASTA record: header line (without `>`) and sequence.
 type Record = (Vec<u8>, Vec<u8>);
 
+/// Check the summed bases of `recs`, and of `more`, against the genome's (review B69).
+fn check_bases(recs: &[CdsRecord], more: u64, contigs: &[RawContig]) -> Result<()> {
+    let sum = recs.iter().flat_map(|r| &r.iv).fold(more, |n, &(s, e)| n.saturating_add(e.saturating_sub(s) + 1));
+    genes::check_gene_bases(sum, contigs.iter().map(|c| c.seq.len() as u64).sum())
+}
+
 /// The gene and protein records of a genome, by rule.
 fn ncbi_records(g: &GffGenome, contigs: &[RawContig], want_fna: bool, want_faa: bool) -> Result<(Vec<Record>, Vec<Record>)> {
     let feats: Vec<&Feature> = g.features().collect();
     let recs = ordered_records(&feats, contigs, g.style & STYLE_FRAME != 0)?;
+    check_bases(&recs, 0, contigs)?;
     let xrefs = if g.style & STYLE_DB_XREF != 0 { feature_xrefs(&feats) } else { HashMap::new() };
     let (mut fna, mut faa) = (Vec::new(), Vec::new());
     for (k, r) in recs.iter().enumerate() {
@@ -832,6 +845,8 @@ fn caller_records(g: &GffGenome, contigs: &[RawContig], want_fna: bool, want_faa
         first.insert(r.parts[0], k);
     }
     let types: Vec<&str> = if g.form == FORM_LOCUS { g.ffn_types.split(',').filter(|t| !t.is_empty()).collect() } else { Vec::new() };
+    let others = feats.iter().filter(|f| f.ftype != "CDS" && types.contains(&f.ftype.as_str())).fold(0u64, |n, f| n.saturating_add(f.end.saturating_sub(f.start) + 1));
+    check_bases(&recs, others, contigs)?;
     let mut per_contig: HashMap<u32, usize> = HashMap::new();
     let (mut fna, mut faa) = (Vec::new(), Vec::new());
     for (i, f) in feats.iter().enumerate() {
@@ -1151,6 +1166,12 @@ pub fn parse_gff(input: &genes::GeneInput, contigs: &[RawContig], profile: u8) -
             }
         }
         let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 9 && !line.starts_with('#') && !line.trim().is_empty() {
+            bail!("line {n}: {} tab-separated columns; a GFF3 feature has 9", f.len());
+        }
+        if f.len() == 9 && f[8].ends_with('\r') && !f[8].ends_with(";\r") {
+            bail!("line {n}: the GFF has CRLF line ends; convert it to LF (e.g. with dos2unix)");
+        }
         if line.starts_with('#') || f.len() != 9 {
             g.lines.push(Line::Other(line.to_string()));
             continue;
@@ -1245,6 +1266,7 @@ pub fn parse_gff(input: &genes::GeneInput, contigs: &[RawContig], profile: u8) -
         (g.form, g.ffn_types, g.widths) = (form, types, widths);
     }
     // corrections for the caller's own FASTA files
+    let mut foreign_fasta = false;
     let (rule_fna, rule_faa) = rule_records(&g, contigs, true, true)?;
     for (k, (given, rule)) in [(input.fna, &rule_fna), (input.faa, &rule_faa)].into_iter().enumerate() {
         let Some(given) = given else { continue };
@@ -1264,17 +1286,24 @@ pub fn parse_gff(input: &genes::GeneInput, contigs: &[RawContig], profile: u8) -
             }
             None => rule.clone(),
         };
+        let mut foreign = 0;
         for (i, (a, b)) in rule.iter().zip(&recs).enumerate() {
             for (part, (x, y)) in [(&a.0, &b.0), (&a.1, &b.1)].into_iter().enumerate() {
                 if x != y {
                     let (pre, suf, mid) = diff(x, y);
+                    // position by position, as another genetic code changes residues throughout
+                    let same = x.iter().zip(y.iter()).filter(|(p, q)| p == q).count().max((pre + suf) as usize);
+                    foreign += (part == 1 && same * 2 < y.len()) as usize;
                     g.fixes.push(Fix { record: i as u32, kind: (2 * k + part) as u8, pre, suf, mid });
                 }
             }
         }
+        foreign_fasta |= foreign * 2 > recs.len();
     }
     g.fixes.sort_by_key(|f| (f.kind / 2, f.record, f.kind));
     check_stored(&g, contigs)?;
+    // not stored, so set after the check that what is stored reads back the same
+    g.foreign_fasta = foreign_fasta;
     let files = g.render(contigs, Want::ALL)?;
     if let Some(fna) = input.fna {
         genes::first_difference("gene FASTA", fna, &files.fna)?;
@@ -1291,12 +1320,21 @@ pub fn parse_gff(input: &genes::GeneInput, contigs: &[RawContig], profile: u8) -
 /// partial there or a pseudogene. With `frame`, column 8 is not the phase ([`STYLE_FRAME`]).
 fn check_cds(g: &GffGenome, input: &genes::GeneInput, contigs: &[RawContig], frame: bool) -> Result<()> {
     let feats: Vec<&Feature> = g.features().collect();
-    for r in cds_records(&feats, frame) {
+    // CDS with a stop codon before their last, which only a wrong table gives in numbers: none
+    // of five callers' CDS (pseudo aside) in 15 genomes had one; 83% had with table 11 for 4 or 25
+    let (mut n_cds, mut stopped, mut first_stopped) = (0usize, 0usize, None);
+    let recs = cds_records(&feats, frame);
+    check_bases(&recs, 0, contigs)?;
+    for r in recs {
         let f0 = feats[r.parts[0]];
         let id = f0.attr("ID").unwrap_or("(no ID)");
         let what = || format!("CDS {id} at {}..{}", f0.start, f0.end);
-        if r.parts.iter().any(|&i| feats[i].contig != r.contig || (feats[i].strand == b'-') != r.minus) {
-            bail!("{}: its lines are on different sequences or strands", what());
+        if let Some(&i) = r.parts.iter().find(|&&i| feats[i].contig != r.contig) {
+            let name = |c: u32| String::from_utf8_lossy(&contigs[c as usize].name).into_owned();
+            bail!("{}: this ID is used again on another sequence ({} and {}); lines that share an ID are parts of one gene, so each gene of a genome needs its own ID", what(), name(r.contig), name(feats[i].contig));
+        }
+        if r.parts.iter().any(|&i| (feats[i].strand == b'-') != r.minus) {
+            bail!("{}: this ID is used again on the other strand; lines that share an ID are parts of one gene, so each gene of a genome needs its own ID", what());
         }
         let table = rec_table(&feats, &r, g.table).with_context(what)?;
         if let (Some(stated), Some(given)) = (rec_attr(&feats, &r, "transl_table"), input.table) {
@@ -1306,6 +1344,34 @@ fn check_cds(g: &GffGenome, input: &genes::GeneInput, contigs: &[RawContig], fra
         }
         let len = contigs[r.contig as usize].seq.len() as u64;
         let bases = rec_bases(&r, &contigs[r.contig as usize].seq).with_context(what)?;
+        // lines that share an ID are the parts of one CDS; parts that are each a gene from start
+        // codon to stop codon are genes given the same ID by mistake
+        if r.iv.len() > 1 && !r.pseudo {
+            let mut whole = true;
+            for &part in &r.iv {
+                let nt = rec_bases(&CdsRecord { iv: vec![part], ..r.clone() }, &contigs[r.contig as usize].seq).with_context(what)?;
+                whole = nt.len() >= 6 && nt.len().is_multiple_of(3) && start_codons(table).iter().any(|c| c[..] == nt[..3]) && genes::ends_gene(table, [nt[nt.len() - 3], nt[nt.len() - 2], nt[nt.len() - 1]]);
+                if !whole {
+                    break;
+                }
+            }
+            if whole {
+                bail!("{}: {} lines share this ID, and each is a complete gene, from start codon to stop codon; give each gene its own ID", what(), r.iv.len());
+            }
+        }
+        // two lines, one to the contig's end and one from its start: the joined parts run in
+        // ascending order, which is wrong for a CDS across the origin
+        if r.iv.len() > 1 && !r.pseudo && r.iv[0].0 == 1 && r.iv.last().is_some_and(|&(_, e)| e == len) {
+            let tail_first = |iv: &[(u64, u64)]| {
+                let at = iv.windows(2).position(|w| w[1].0 > w[0].1 + 1).map_or(0, |i| i + 1);
+                [&iv[at..], &iv[..at]].concat()
+            };
+            let turned = rec_bases(&CdsRecord { iv: tail_first(&r.iv), ..r.clone() }, &contigs[r.contig as usize].seq)?;
+            let stop = |b: &[u8]| b.len() >= 3 && genes::ends_gene(table, [b[b.len() - 3], b[b.len() - 2], b[b.len() - 1]]);
+            if stop(&turned) && !stop(&bases) {
+                bail!("{}: crosses the origin of its sequence in two lines; write it as one line that ends past the sequence's end, as GFF3 and NCBI do", what());
+            }
+        }
         // a CDS whose 3' end is within two codons of its contig's end is cut off there, however
         // its caller marks it (§5.5): most callers end it at the last whole codon, FragGeneScan
         // one codon before
@@ -1321,6 +1387,21 @@ fn check_cds(g: &GffGenome, input: &genes::GeneInput, contigs: &[RawContig], fra
                 bail!("{} ({}): does not end in a stop codon of translation table {table}", what(), if r.minus { '-' } else { '+' });
             }
         }
+        if !r.pseudo {
+            n_cds += 1;
+            let code = genes::genetic_code(table).context("unknown translation table")?;
+            let nt = &bases[(r.phase5 as usize).min(bases.len())..];
+            let codons = nt.as_chunks::<3>().0;
+            let inside = codons.iter().take(codons.len().saturating_sub(1)).filter(|&&c| amino(code, c) == b'*').count();
+            let excused = if inside == 0 { 0 } else { rec_attr(&feats, &r, "transl_except").map_or(0, |t| transl_excepts(&t).len()) };
+            if inside > excused {
+                stopped += 1;
+                first_stopped.get_or_insert_with(|| (what(), table));
+            }
+        }
+    }
+    if let Some((what, table)) = first_stopped.filter(|_| stopped >= 5 && stopped * 20 > n_cds) {
+        bail!("{stopped} of {n_cds} CDS have stop codons of translation table {table} inside them (first: {what}): is table {table} the genome's?");
     }
     Ok(())
 }
@@ -1845,13 +1926,13 @@ impl GffBlob {
             }
             let i = c.feat;
             c.feat += 1;
-            let contig = prev_contig + genes::unzigzag(self.ints[C_CONTIG][i]);
+            let contig = prev_contig.wrapping_add(genes::unzigzag(self.ints[C_CONTIG][i]));
             if contig != prev_contig {
                 prev_start = 0;
             }
             prev_contig = contig;
             let contig = u32::try_from(contig).ok().filter(|&x| (x as usize) < contigs.len()).ok_or_else(bad)?;
-            let start = prev_start + genes::unzigzag(self.ints[C_START][i]);
+            let start = prev_start.wrapping_add(genes::unzigzag(self.ints[C_START][i]));
             prev_start = start;
             if start < 1 {
                 return Err(bad());
@@ -1861,14 +1942,14 @@ impl GffBlob {
             let k = u32::try_from(self.ints[C_END][i]).map_err(|_| bad())?;
             g.ends.push(k);
             let len = if k == 0 {
-                let v = prev_len + genes::unzigzag(*self.ints[C_LEN].get(c.len).ok_or_else(bad)?);
+                let v = prev_len.wrapping_add(genes::unzigzag(*self.ints[C_LEN].get(c.len).ok_or_else(bad)?));
                 c.len += 1;
                 v
             } else {
                 end_from_code(&contigs[contig as usize].seq, start as u64, *strand == b'-', k, g.ptable)? as i64 - start
             };
             prev_len = len;
-            let end = start + len;
+            let end = start.checked_add(len).ok_or_else(bad)?;
             if end < 0 {
                 return Err(bad());
             }

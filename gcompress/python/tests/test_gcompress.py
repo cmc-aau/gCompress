@@ -8,8 +8,11 @@ arguments the crate's fixture (tests/data/fixture.gcz) and target/release/gcompr
 """
 import hashlib
 import os
+import signal
 import subprocess
 import sys
+import threading
+import time
 
 import gcompress
 
@@ -224,6 +227,65 @@ def check_tables(ar, path, binary):
             pass
         else:
             raise AssertionError(f"{bad!r} must raise ValueError")
+    # columns of one name are told apart, so a dict or a data frame keeps them all
+    r = ar.sql("SELECT accession, bases AS accession, genus FROM genomes LIMIT 1")
+    assert r.columns == ["accession", "accession_2", "genus"] and len(r.to_dict()) == 3, r.columns
+    # the memory limit of one archive does not outlast it
+    big = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 400000) SELECT count(DISTINCT x * 7919) FROM c"
+    with gcompress.Archive(path, max_memory=4 * 2**20) as small:
+        try:
+            small.sql(big)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a query past the memory budget must raise ValueError")
+    with gcompress.Archive(path, max_memory=0) as free:
+        assert free.sql(big).to_dict() and len(free.sql(big)) == 1
+    # an iterator's threads do not follow a fork: the child is told so and does not hang
+    it = ar.genomes()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            next(it)
+        except RuntimeError:
+            os._exit(0)
+        os._exit(1)
+    assert os.waitpid(pid, 0)[1] == 0, "a genomes() iterator used after a fork must raise RuntimeError"
+    # Ctrl-C stops a query, and the module works on
+    forever = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c"
+    # a shell starts background jobs with SIGINT ignored
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    timer = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT))
+    timer.start()
+    try:
+        ar.sql(forever, timeout=30)
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("Ctrl-C must stop a query")
+    timer.join()
+    assert ar.accessions(where=expr) == want
+    # close() while another thread is in a call: the call ends as it would have
+    other, got = gcompress.Archive(path), []
+
+    def slow():
+        try:
+            other.sql(forever, timeout=1)
+        except ValueError as e:
+            got.append(str(e))
+
+    thread = threading.Thread(target=slow)
+    thread.start()
+    time.sleep(0.3)
+    other.close()
+    try:
+        len(other)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a closed archive must raise ValueError")
+    thread.join()
+    assert len(got) == 1 and "time limit" in got[0], got
     print(f"ok: tables {', '.join(ar.tables) or '(none)'}; {len(want)} genomes for --where")
 
 

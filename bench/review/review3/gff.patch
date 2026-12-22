@@ -1,0 +1,110 @@
+--- a/gcompress/src/gff.rs	2026-12-22 09:46:25.351351962 +1000
++++ b/gcompress/src/gff.rs	2026-12-22 10:00:17.348832692 +1000
+@@ -369,6 +369,9 @@
+ /// The amino acid of a codon, as NCBI translates it: an ambiguous codon gives the amino acid
+ /// all its readings share, or `X`.
+ fn amino(code: &[u8; 64], c: [u8; 3]) -> u8 {
++    if let Some(&aa) = code.get(genes::codon_index(c[0], c[1], c[2])) {
++        return aa;
++    }
+     let mut aa = 0u8;
+     for &a in expand(c[0]) {
+         for &b in expand(c[1]) {
+@@ -1151,6 +1154,12 @@
+             }
+         }
+         let f: Vec<&str> = line.split('\t').collect();
++        if f.len() != 9 && !line.starts_with('#') && !line.trim().is_empty() {
++            bail!("line {n}: {} tab-separated columns; a GFF3 feature has 9", f.len());
++        }
++        if f.len() == 9 && f[8].ends_with('\r') && !f[8].ends_with(";\r") {
++            bail!("line {n}: the GFF has CRLF line ends; convert it to LF (e.g. with dos2unix)");
++        }
+         if line.starts_with('#') || f.len() != 9 {
+             g.lines.push(Line::Other(line.to_string()));
+             continue;
+@@ -1291,6 +1300,9 @@
+ /// partial there or a pseudogene. With `frame`, column 8 is not the phase ([`STYLE_FRAME`]).
+ fn check_cds(g: &GffGenome, input: &genes::GeneInput, contigs: &[RawContig], frame: bool) -> Result<()> {
+     let feats: Vec<&Feature> = g.features().collect();
++    // CDS with a stop codon before their last, which only a wrong table gives in numbers: none
++    // of five callers' CDS (pseudo aside) in 15 genomes had one; 83% had with table 11 for 4 or 25
++    let (mut n_cds, mut stopped, mut first_stopped) = (0usize, 0usize, None);
+     for r in cds_records(&feats, frame) {
+         let f0 = feats[r.parts[0]];
+         let id = f0.attr("ID").unwrap_or("(no ID)");
+@@ -1309,6 +1321,19 @@
+         // a CDS whose 3' end is within two codons of its contig's end is cut off there, however
+         // its caller marks it (§5.5): most callers end it at the last whole codon, FragGeneScan
+         // one codon before
++        // two lines, one to the contig's end and one from its start: the joined parts run in
++        // ascending order, which is wrong for a CDS across the origin
++        if r.iv.len() > 1 && !r.pseudo && r.iv[0].0 == 1 && r.iv.last().is_some_and(|&(_, e)| e == len) {
++            let tail_first = |iv: &[(u64, u64)]| {
++                let at = iv.windows(2).position(|w| w[1].0 > w[0].1 + 1).map_or(0, |i| i + 1);
++                [&iv[at..], &iv[..at]].concat()
++            };
++            let turned = rec_bases(&CdsRecord { iv: tail_first(&r.iv), ..r.clone() }, &contigs[r.contig as usize].seq)?;
++            let stop = |b: &[u8]| b.len() >= 3 && genes::ends_gene(table, [b[b.len() - 3], b[b.len() - 2], b[b.len() - 1]]);
++            if stop(&turned) && !stop(&bases) {
++                bail!("{}: crosses the origin of its sequence in two lines; write it as one line that ends past the sequence's end, as GFF3 and NCBI do", what());
++            }
++        }
+         let at_edge = if r.minus { r.iv.first().is_some_and(|&(s, _)| s <= 6) } else { r.iv.last().is_some_and(|&(_, e)| e + 6 > len && e <= len) };
+         if !r.pseudo && !r.three_partial() && !at_edge {
+             let nt = &bases[(r.phase5 as usize).min(bases.len())..];
+@@ -1321,6 +1346,21 @@
+                 bail!("{} ({}): does not end in a stop codon of translation table {table}", what(), if r.minus { '-' } else { '+' });
+             }
+         }
++        if !r.pseudo {
++            n_cds += 1;
++            let code = genes::genetic_code(table).context("unknown translation table")?;
++            let nt = &bases[(r.phase5 as usize).min(bases.len())..];
++            let codons = nt.as_chunks::<3>().0;
++            let inside = codons.iter().take(codons.len().saturating_sub(1)).filter(|&&c| amino(code, c) == b'*').count();
++            let excused = if inside == 0 { 0 } else { rec_attr(&feats, &r, "transl_except").map_or(0, |t| transl_excepts(&t).len()) };
++            if inside > excused {
++                stopped += 1;
++                first_stopped.get_or_insert_with(|| (what(), table));
++            }
++        }
++    }
++    if let Some((what, table)) = first_stopped.filter(|_| stopped >= 5 && stopped * 20 > n_cds) {
++        bail!("{stopped} of {n_cds} CDS have stop codons of translation table {table} inside them (first: {what}): is table {table} the genome's?");
+     }
+     Ok(())
+ }
+@@ -1845,13 +1885,13 @@
+             }
+             let i = c.feat;
+             c.feat += 1;
+-            let contig = prev_contig + genes::unzigzag(self.ints[C_CONTIG][i]);
++            let contig = prev_contig.wrapping_add(genes::unzigzag(self.ints[C_CONTIG][i]));
+             if contig != prev_contig {
+                 prev_start = 0;
+             }
+             prev_contig = contig;
+             let contig = u32::try_from(contig).ok().filter(|&x| (x as usize) < contigs.len()).ok_or_else(bad)?;
+-            let start = prev_start + genes::unzigzag(self.ints[C_START][i]);
++            let start = prev_start.wrapping_add(genes::unzigzag(self.ints[C_START][i]));
+             prev_start = start;
+             if start < 1 {
+                 return Err(bad());
+@@ -1861,14 +1901,14 @@
+             let k = u32::try_from(self.ints[C_END][i]).map_err(|_| bad())?;
+             g.ends.push(k);
+             let len = if k == 0 {
+-                let v = prev_len + genes::unzigzag(*self.ints[C_LEN].get(c.len).ok_or_else(bad)?);
++                let v = prev_len.wrapping_add(genes::unzigzag(*self.ints[C_LEN].get(c.len).ok_or_else(bad)?));
+                 c.len += 1;
+                 v
+             } else {
+                 end_from_code(&contigs[contig as usize].seq, start as u64, *strand == b'-', k, g.ptable)? as i64 - start
+             };
+             prev_len = len;
+-            let end = start + len;
++            let end = start.checked_add(len).ok_or_else(bad)?;
+             if end < 0 {
+                 return Err(bad());
+             }

@@ -206,10 +206,17 @@ pub fn read_order(path: &Path) -> Result<HashMap<String, usize>> {
 pub fn read_accessions(path: &Path) -> Result<Vec<String>> {
     let f: Box<dyn std::io::Read> = if path.as_os_str() == "-" { Box::new(std::io::stdin()) } else { Box::new(std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?) };
     let mut out = Vec::new();
+    let mut first = true;
     for line in BufReader::new(f).lines() {
         let line = line.with_context(|| format!("reading {}", path.display()))?;
         let a = line.split('\t').next().unwrap_or("").trim();
+        // the header row of a table (`list --long`, GTDB's metadata) is not an accession
+        if first && a.eq_ignore_ascii_case("accession") {
+            first = false;
+            continue;
+        }
         if !a.is_empty() && !a.starts_with('#') {
+            first = false;
             out.push(crate::catalog::normalize_accession(a).to_string());
         }
     }

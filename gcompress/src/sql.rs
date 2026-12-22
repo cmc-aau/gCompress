@@ -24,6 +24,7 @@ use rusqlite::vtab::{Context, CreateVTab, Filters, IndexInfo, Module, VTab, VTab
 use rusqlite::{ffi, Connection};
 use std::borrow::Cow;
 use std::ffi::{c_int, CStr, CString};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -127,6 +128,117 @@ fn check_expression(expr: &str) -> Result<()> {
         bail!("{expr:?} leaves a parenthesis open");
     }
     Ok(())
+}
+
+/// A word (a name or keyword), a string literal, or an operator of an SQL query.
+#[derive(Debug, PartialEq)]
+enum Token {
+    Word(String),
+    /// A name in quotes, which is never a keyword.
+    Name(String),
+    Text(String),
+    Op(String),
+}
+
+/// The tokens of `sql`, without comments. Text SQLite would not take gives tokens all the same:
+/// SQLite reports the error.
+fn tokens(sql: &str) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut it = sql.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            c if c.is_whitespace() => {}
+            '\'' | '"' | '`' | '[' => {
+                let close = if c == '[' { ']' } else { c };
+                let mut s = String::new();
+                while let Some(d) = it.next() {
+                    if d != close {
+                        s.push(d);
+                    } else if c != '[' && it.peek() == Some(&close) {
+                        s.push(d);
+                        it.next();
+                    } else {
+                        break;
+                    }
+                }
+                out.push(if c == '\'' { Token::Text(s) } else { Token::Name(s) });
+            }
+            '-' if it.peek() == Some(&'-') => while it.next().is_some_and(|d| d != '\n') {},
+            '/' if it.peek() == Some(&'*') => {
+                it.next();
+                let mut last = ' ';
+                for d in it.by_ref() {
+                    if last == '*' && d == '/' {
+                        break;
+                    }
+                    last = d;
+                }
+            }
+            c if c.is_alphanumeric() || c == '_' => {
+                let mut s = String::from(c);
+                while let Some(d) = it.next_if(|d| d.is_alphanumeric() || *d == '_') {
+                    s.push(d);
+                }
+                out.push(Token::Word(s));
+            }
+            '=' | '<' | '>' | '!' => {
+                let mut s = String::from(c);
+                while let Some(d) = it.next_if(|d| matches!(d, '=' | '>' | '<')) {
+                    s.push(d);
+                }
+                out.push(Token::Op(s));
+            }
+            c => out.push(Token::Op(c.into())),
+        }
+    }
+    out
+}
+
+/// The first comparison in `sql` of one of the columns `is` accepts with text that is not a
+/// number: the column and the text. Seen are `column = 'text'` with any comparison, either way
+/// round, `column IN ('text', …)` and `CASE column WHEN 'text'`.
+fn compared_with_text(sql: &str, is: &dyn Fn(&str) -> bool) -> Option<(String, String)> {
+    let t = tokens(sql);
+    let key = |i: usize, words: &[&str]| matches!(t.get(i), Some(Token::Word(w)) if words.iter().any(|k| w.eq_ignore_ascii_case(k)));
+    let op = |i: usize, ops: &[&str]| matches!(t.get(i), Some(Token::Op(o)) if ops.contains(&o.as_str()));
+    let text = |i: usize| match t.get(i) {
+        Some(Token::Text(s)) if s.trim().parse::<f64>().is_err() => Some(s.clone()),
+        _ => None,
+    };
+    const COMPARE: [&str; 8] = ["=", "==", "!=", "<>", "<", ">", "<=", ">="];
+    const LIKE: [&str; 3] = ["like", "glob", "is"];
+    let name = |i: usize| match t.get(i) {
+        Some(Token::Word(w) | Token::Name(w)) => Some(w.as_str()),
+        _ => None,
+    };
+    // a name the query gives to something of its own is not the column
+    let renamed = |n: &str| (1..t.len()).any(|i| key(i - 1, &["as"]) && name(i).is_some_and(|w| w.eq_ignore_ascii_case(n)));
+    for i in 0..t.len() {
+        let Some(n) = name(i).filter(|n| is(n)) else { continue };
+        let mut found = None;
+        // after the column: [NOT] operator, or IS [NOT]
+        let mut j = i + 1;
+        j += key(j, &["not"]) as usize;
+        if op(j, &COMPARE) || key(j, &LIKE) {
+            found = text(j + 1 + key(j + 1, &["not"]) as usize);
+        } else if key(j, &["in"]) && op(j + 1, &["("]) {
+            found = (j + 2..t.len()).take_while(|&k| !op(k, &[")", "("]) && !key(k, &["select", "values", "with"])).find_map(text);
+        } else if key(j, &["when"]) {
+            found = text(j + 1);
+        }
+        // before it, and before the table's name
+        let mut b = i;
+        while b >= 2 && op(b - 1, &["."]) {
+            b -= 2;
+        }
+        if found.is_none() && b >= 2 && op(b - 1, &COMPARE) {
+            found = text(b - 2);
+        }
+        if let Some(s) = found.filter(|_| !renamed(n)) {
+            return Some((n.to_string(), s));
+        }
+    }
+    None
 }
 
 fn decl(ty: crate::table::ColType) -> &'static str {
@@ -307,6 +419,7 @@ pub struct Sql {
     timeout: Option<Duration>,
     /// When the query running must stop, checked by SQLite's progress handler.
     deadline: Arc<Mutex<Option<Instant>>>,
+    cancel: Arc<AtomicBool>,
 }
 
 /// The value of a result column, as text for output.
@@ -342,9 +455,16 @@ impl Sql {
         // limit is SQLite's, for the whole process; the archive's data is not counted in it
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         let memory = view.archive.max_memory;
-        if let Some(m) = memory {
-            conn.query_row(&format!("PRAGMA hard_heap_limit = {m}"), [], |_| Ok(()))?;
-        }
+        // (the pragma can only lower the limit, for good, so one small budget would bind every
+        // later connection of the process)
+        // SAFETY: the call takes a number and touches SQLite's own state only, under its lock
+        #[allow(unsafe_code)]
+        unsafe {
+            ffi::sqlite3_hard_heap_limit64(memory.map_or(0, |m| i64::try_from(m).unwrap_or(i64::MAX)))
+        };
+        // "name" is a column and nothing else: by default SQLite reads a misspelt "column" as text,
+        // and the comparison is then true (or false) for every genome
+        conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML, false)?;
         // lock down: nothing a query does may reach a file or change the connection
         conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
         conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
@@ -356,13 +476,20 @@ impl Sql {
         }))?;
         let deadline: Arc<Mutex<Option<Instant>>> = Arc::default();
         let at = Arc::clone(&deadline);
-        conn.progress_handler(100_000, Some(move || at.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|d| Instant::now() >= d)))?;
-        Ok(Sql { conn, view, memory, timeout: None, deadline })
+        let cancel: Arc<AtomicBool> = Arc::default();
+        let stop = Arc::clone(&cancel);
+        conn.progress_handler(100_000, Some(move || stop.load(Ordering::Relaxed) || at.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|d| Instant::now() >= d)))?;
+        Ok(Sql { conn, view, memory, timeout: None, deadline, cancel })
     }
 
     /// Stop each query that runs longer than `t` (none: no limit, the default).
     pub fn set_timeout(&mut self, t: Option<Duration>) {
         self.timeout = t;
+    }
+
+    /// A flag that stops the query running, and any later one, once it is true.
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
     }
 
     /// Decode, in parallel, the table columns a query names, before SQLite reads them one row
@@ -387,13 +514,21 @@ impl Sql {
     fn explain(&self, e: rusqlite::Error, sql: &str) -> anyhow::Error {
         let msg = e.to_string();
         if let Some(rest) = msg.strip_prefix("no such column: ") {
-            let name = rest.split_whitespace().next().unwrap_or(rest);
+            // SQLite adds a hint after a name in double quotes: they are for names, not text
+            let (name, quoted) = match rest.strip_prefix('"').and_then(|r| r.split_once('"')) {
+                Some((n, _)) => (n, true),
+                None => (rest.split_whitespace().next().unwrap_or(rest), false),
+            };
             let near = self.view.closest(name.rsplit('.').next().unwrap_or(name));
+            let quotes = if quoted { "; text goes in single quotes, e.g. 'Denmark'" } else { "" };
             let hint = if near.is_empty() { String::new() } else { format!("; did you mean {}?", near.join(", ")) };
-            return anyhow!("no such column: {name}{hint} (`gcompress table schema ARCHIVE genomes` lists the columns)\n  in: {sql}");
+            return anyhow!("no such column: {name}{hint}{quotes} (`gcompress table schema ARCHIVE genomes` lists the columns)\n  in: {sql}");
         }
         if msg.contains("not authorized") {
             return anyhow!("{msg}: queries may only read (SELECT)");
+        }
+        if self.cancel.load(Ordering::Relaxed) {
+            return anyhow!("the query was stopped\n  in: {sql}");
         }
         if let (rusqlite::Error::SqliteFailure(f, _), Some(t)) = (&e, self.timeout) {
             if f.code == rusqlite::ErrorCode::OperationInterrupted {
@@ -418,7 +553,33 @@ impl Sql {
         r
     }
 
+    /// Refuse a boolean column compared with text (review B60). It is 1 and 0 in SQL, so
+    /// `representative = 't'`, as the table's file spells it, would be false for every genome.
+    fn check_booleans(&self, sql: &str) -> Result<()> {
+        // the types of every column of a name, in `genomes` and in the tables
+        let types = |name: &str| -> Vec<crate::table::ColType> {
+            let view = self.view.columns.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, c)| match c {
+                ViewColumn::Table(t, i) => self.view.tables[*t].column_type(*i),
+                // `list` writes it as yes and no
+                ViewColumn::Catalog(crate::table::CatColumn::Verbatim) => crate::table::ColType::Boolean(4),
+                ViewColumn::Catalog(_) => crate::table::ColType::Text,
+            });
+            let own = self.view.tables.iter().flat_map(|t| (0..t.n_columns()).filter(|&i| t.column_name(i).eq_ignore_ascii_case(name)).map(|i| t.column_type(i)));
+            view.chain(own).collect()
+        };
+        let boolean = |name: &str| {
+            let t = types(name);
+            !t.is_empty() && t.iter().all(|t| t.spellings().is_some())
+        };
+        if let Some((name, text)) = compared_with_text(sql, &boolean) {
+            let (t, f) = types(&name)[0].spellings().unwrap_or(("t", "f"));
+            bail!("{name} is a boolean, which in SQL is 1 (written {t}) or 0 (written {f}), never text such as '{text}'; write {name} = 1 or {name} = 0\n  in: {sql}");
+        }
+        Ok(())
+    }
+
     fn run(&self, sql: &str, mut header: impl FnMut(&[String]) -> Result<()>, mut row: impl FnMut(&rusqlite::Row) -> Result<()>) -> Result<()> {
+        self.check_booleans(sql)?;
         self.preload(sql)?;
         let mut st = self.conn.prepare(sql).map_err(|e| self.explain(e, sql))?;
         if !st.readonly() {
@@ -436,7 +597,9 @@ impl Sql {
     /// The genomes of `genomes` (those the connection was opened with) for which `expr` is true.
     pub fn ids_where(&self, expr: &str) -> Result<Vec<u32>> {
         check_expression(expr)?;
-        let sql = format!("SELECT rowid FROM {} WHERE ({expr})", crate::table::GENOMES);
+        // a table's column named `rowid` hides SQLite's; one of the other two names is then free
+        let rowid = ["rowid", "_rowid_", "oid"].into_iter().find(|n| self.view.find(n).is_none()).ok_or_else(|| anyhow!("tables have columns named rowid, _rowid_ and oid: rename one to use --where"))?;
+        let sql = format!("SELECT {rowid} FROM {} WHERE ({expr})", crate::table::GENOMES);
         let n = self.view.archive.catalog.genomes.len();
         let mut ids = Vec::new();
         self.query(
@@ -480,7 +643,19 @@ impl Sql {
 
 #[cfg(test)]
 mod tests {
-    use super::selects_all;
+    use super::{compared_with_text, selects_all};
+
+    /// Third review, B60.
+    #[test]
+    fn booleans_compared_with_text_are_found() {
+        let is = |n: &str| n.eq_ignore_ascii_case("rep");
+        for q in ["rep = 't'", "g.rep=='t'", "REP != 'f'", "\"rep\" <> 'true'", "'t' = rep", "'t' = g.\"rep\"", "rep IS NOT 't'", "rep NOT IN (1, 't')", "rep like 't%'", "rep NOT LIKE 't'", "CASE rep WHEN 't' THEN 1 END", "bases > 5 AND rep /* x */ = 't'", "rep = ''"] {
+            assert!(compared_with_text(q, &is).is_some(), "{q}");
+        }
+        for q in ["rep", "rep = 1", "rep = '1'", "NOT rep AND x = 't'", "x = 't' AND rep", "x = 'rep = ''t'''", "rep IN (SELECT 't')", "x IN ('t') AND rep", "SELECT CASE WHEN rep THEN 't' ELSE 'f' END", "WITH a AS (SELECT y AS rep FROM t) SELECT rep = 't' FROM a", "rep = 1 -- rep = 't'", "'t' = x.y", "rep IS NULL"] {
+            assert_eq!(compared_with_text(q, &is), None, "{q}");
+        }
+    }
 
     #[test]
     fn star_means_every_column_only_where_it_does() {

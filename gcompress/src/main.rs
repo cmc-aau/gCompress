@@ -180,8 +180,8 @@ struct TableAddArgs {
     /// Replace the table of this name
     #[arg(long, conflicts_with = "merge")]
     replace: bool,
-    /// Merge into the table of this name: rows for the accessions in FILES replace theirs,
-    /// other rows are kept, and the columns of both are kept
+    /// Merge into the table of this name: the values in FILES replace its values for the same
+    /// accession and column; its other rows, and its values in columns FILES lacks, are kept
     #[arg(long)]
     merge: bool,
 }
@@ -549,10 +549,10 @@ struct ExtractArgs {
     skip_existing: bool,
     /// Write a contig, or part of one, to stdout as FASTA: ACCESSION:CONTIG or
     /// ACCESSION:CONTIG:FROM-TO, counted from 1 with both ends included. May be repeated
-    #[arg(long, value_name = "REGION", conflicts_with_all = ["all", "taxon", "genome", "list", "where_", "sql", "outdir", "tar", "gzip", "nested", "verify", "null", "files", "set", "require_genes"])]
+    #[arg(long, value_name = "REGION", conflicts_with_all = ["all", "taxon", "genome", "list", "where_", "sql", "outdir", "tar", "gzip", "nested", "verify", "null", "files", "set", "require_genes", "skip_existing", "caller_gc"])]
     region: Vec<String>,
     /// File of regions, one per line (see --region)
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "taxon", "genome", "list", "where_", "sql", "outdir", "tar", "gzip", "nested", "verify", "null", "files", "set", "require_genes"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "taxon", "genome", "list", "where_", "sql", "outdir", "tar", "gzip", "nested", "verify", "null", "files", "set", "require_genes", "skip_existing", "caller_gc"])]
     regions: Option<PathBuf>,
     /// Write all selected genomes, concatenated, to stdout (see --tar and --tag-headers for
     /// ways to keep the genomes apart)
@@ -565,14 +565,16 @@ struct ExtractArgs {
     /// ">contig_1 ..." becomes ">GCF_000005845.2|contig_1 ..."
     #[arg(long, value_name = "SEP", num_args = 0..=1, require_equals = true, default_missing_value = "|")]
     tag_headers: Option<String>,
-    /// gzip the output at this level (1-9); with --stdout, one gzip member per genome
+    /// gzip the output at this level (1-9); with --stdout, one gzip member per genome. Most
+    /// genomes are written by an encoder for DNA, faster and smaller than any level, and the
+    /// level then has no effect; gene files and genomes in very many contigs use it
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=9))]
     gzip: Option<u32>,
     /// Check MD5 of every extracted genome
     #[arg(long)]
     verify: bool,
     /// Decode but discard output (throughput test)
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["outdir", "stdout", "tar"])]
     null: bool,
     /// What to write for each genome, comma-separated: genome (its FASTA, <accession>.fna; the
     /// default), and from its genes gff, genes and proteins (the GFF, gene FASTA and protein
@@ -675,10 +677,23 @@ fn open_archive(path: &std::path::Path) -> Result<std::mem::ManuallyDrop<Arc<Arc
     Ok(std::mem::ManuallyDrop::new(Arc::new(ar)))
 }
 
+/// [`open_archive`] for a command that changes the archive (see [`Archive::open_to_change`]).
+fn open_to_change(path: &std::path::Path) -> Result<std::mem::ManuallyDrop<Arc<Archive>>> {
+    let mut ar = Archive::open_to_change(path)?;
+    ar.max_memory = max_memory();
+    Ok(std::mem::ManuallyDrop::new(Arc::new(ar)))
+}
+
+/// Whether `path` can be read a second time: a regular file, not stdin, a named pipe or the
+/// `/dev/fd/N` of a shell's `<(...)`, which are empty once read.
+fn readable_twice(path: &std::path::Path) -> bool {
+    path.as_os_str() != "-" && path.is_file()
+}
+
 /// The accessions of a selection made only of `--genome` and `--list` (not `--list -`, which
 /// can be read once only), normalised; `None` for any other selection.
 fn accessions_only(sel: &Selection) -> Result<Option<Vec<String>>> {
-    if sel.all || !sel.taxon.is_empty() || sel.sql.is_some() || sel.where_.is_some() || sel.list.as_ref().is_some_and(|p| p.as_os_str() == "-") || (sel.genome.is_empty() && sel.list.is_none()) {
+    if sel.all || !sel.taxon.is_empty() || sel.sql.is_some() || sel.where_.is_some() || sel.list.as_ref().is_some_and(|p| !readable_twice(p)) || (sel.genome.is_empty() && sel.list.is_none()) {
         return Ok(None);
     }
     let mut accs: Vec<String> = sel.genome.iter().map(|a| gcompress::catalog::normalize_accession(a).to_string()).collect();
@@ -924,17 +939,14 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
     for (i, name) in STREAM_NAMES.iter().enumerate() {
         info!(" - stream {:4}: {:>15} -> {:>13} bytes", name, s.stream_raw[i], s.stream_comp[i]);
     }
-    // the genomes left out by --keep-going: their genes too, and a genome table to append them
-    let left_out: std::collections::HashSet<&str> = s.failed.iter().map(|&(gi, _)| gcompress::catalog::normalize_accession(&genomes[gi].accession)).collect();
-    if let (Some((set, file)), Some(mut rows)) = (&a.genes, gene_rows) {
-        rows.retain(|r| !left_out.contains(gcompress::catalog::normalize_accession(&r.accession)));
-        add_genes_from(&a.output, set, file, &rows, a.gene_scores.then_some(true), false, None, gcompress::genes::PROFILE_PRODIGAL, false)
-            .with_context(|| format!("{} was built, without genes; `gcompress genes add` can add them once they fit", a.output.display()))?;
+    let mut list = a.output.as_os_str().to_owned();
+    list.push(".failed.tsv");
+    let list = PathBuf::from(list);
+    if a.keep_going && s.failed.is_empty() {
+        // from an earlier build of this archive
+        let _ = std::fs::remove_file(&list);
     }
     if !s.failed.is_empty() {
-        let mut list = a.output.as_os_str().to_owned();
-        list.push(".failed.tsv");
-        let list = PathBuf::from(list);
         let mut text = String::new();
         for (k, &(gi, ref why)) in s.failed.iter().enumerate() {
             let g = &genomes[gi];
@@ -947,6 +959,15 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
             warn!("... and {} more left out.", commas((s.failed.len() - gcompress::catalog::MISSES_SHOWN) as u64));
         }
         std::fs::write(&list, text).with_context(|| format!("writing {}", list.display()))?;
+    }
+    // the genomes left out by --keep-going: their genes too, and a genome table to append them
+    let left_out: std::collections::HashSet<&str> = s.failed.iter().map(|&(gi, _)| gcompress::catalog::normalize_accession(&genomes[gi].accession)).collect();
+    if let (Some((set, file)), Some(mut rows)) = (&a.genes, gene_rows) {
+        rows.retain(|r| !left_out.contains(gcompress::catalog::normalize_accession(&r.accession)));
+        add_genes_from(&a.output, set, file, &rows, a.gene_scores.then_some(true), false, None, gcompress::genes::PROFILE_PRODIGAL, false)
+            .with_context(|| format!("{} was built, without genes; `gcompress genes add` can add them once they fit", a.output.display()))?;
+    }
+    if !s.failed.is_empty() {
         bail!(
             "{} could not be read and {} left out of {} (--keep-going); they are listed in {}, which `gcompress append {} -g {}` takes once their files are fixed",
             plural(s.failed.len() as u64, "genome", "genomes"),
@@ -1044,7 +1065,14 @@ fn select(ar: &Arc<Archive>, sel: &Selection, default_all: bool) -> Result<(Vec<
     }
     let mut accs: Vec<String> = sel.genome.clone();
     if let Some(p) = &sel.list {
-        accs.extend(read_accessions(p)?);
+        let listed = read_accessions(p)?;
+        if listed.is_empty() {
+            bail!("--list: {} lists no accessions", p.display());
+        }
+        accs.extend(listed);
+    }
+    if sel.genome.iter().any(|a| gcompress::catalog::normalize_accession(a).is_empty()) {
+        bail!("--genome: the accession is empty");
     }
     let mut missing = Vec::new();
     if let Some(q) = &sel.sql {
@@ -1208,7 +1236,7 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
     let regions = !a.region.is_empty() || a.regions.is_some();
     let wanted = match regions {
         // the accessions of the regions; a region that does not parse is reported later
-        true if a.regions.as_ref().is_none_or(|p| p.as_os_str() != "-") => {
+        true if a.regions.as_ref().is_none_or(|p| readable_twice(p)) => {
             let mut specs = a.region.clone();
             if let Some(p) = &a.regions {
                 specs.extend(read_accessions(p)?);
@@ -1268,6 +1296,12 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
             bail!("{} of the selected genomes have no genes: {}{}", commas(without as u64), first.join(", "), if without > 10 { ", ..." } else { "" });
         }
     }
+    if let (Some(r), true, true, None) = (&gene_reader, a.stdout && !a.tar, want.fna || want.faa, &a.tag_headers) {
+        // gene names are those of the contigs with a number, and `contig_1` is in many genomes
+        if ids.iter().filter(|&&id| r.has(&ar.catalog.genomes[id as usize])).take(2).count() > 1 {
+            warn!("Writing the genes of several genomes to one stream: names such as contig_1_1 may occur in more than one of them. --tag-headers puts the genome's accession in front of each name.");
+        }
+    }
     let no_genes = AtomicU64::new(0);
     if a.outdir.is_some() || a.tar {
         // accessions become file names: refuse any that would leave the output directory
@@ -1323,7 +1357,8 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
         std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
         tmp = Some(TmpDirs::new(d));
     }
-    // tar members carry the archive's creation time, so the same archive gives the same stream
+    // tar members carry the archive's creation time, so the same archive gives the same members
+    // (their order in the stream follows the decoding threads, and varies)
     let mtime = timestamp::parse(&ar.catalog.created).unwrap_or_else(timestamp::now_secs);
     let bytes = AtomicU64::new(0);
     let complete = AtomicBool::new(false);
@@ -1335,7 +1370,8 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
     let (decoded, written) = std::thread::scope(|s| {
         let complete = &complete;
         let writer = s.spawn(move || -> std::io::Result<()> {
-            const ZEROS: [u8; tar::RECORD as usize] = [0; tar::RECORD as usize];
+            // the end of a stream takes up to a record and a block (see `tar::trailer`)
+            const ZEROS: [u8; tar::RECORD as usize + tar::BLOCK] = [0; tar::RECORD as usize + tar::BLOCK];
             let mut out = std::io::stdout().lock();
             let mut n = 0u64;
             for (head, body) in rx {
@@ -1360,8 +1396,12 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
             }
             out.flush()
         });
+        let sn_gz = format!("{sn}.gz");
         // one file of one genome: tagged, compressed and sent where it goes
         let emit = |g: &gcompress::catalog::GenomeEntry, name: String, data: &mut Vec<u8>, fasta: bool| -> Result<()> {
+            // genome FASTA, not the gene files, whose headers deflate's matches shorten. The level
+            // is zlib's: this encoder has none
+            let dna = name.ends_with(".fna.gz") && !name.ends_with(sn_gz.as_str()) && !g.raw_mode && a.gzip.is_some() && gcompress::dnagz::suits(data);
             bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
             if a.null {
                 return Ok(());
@@ -1372,6 +1412,7 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
             }
             if to_stdout {
                 let body = match a.gzip {
+                    Some(_) if dna => gcompress::dnagz::gzip(data),
                     Some(level) => {
                         let mut e = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 3), flate2::Compression::new(level));
                         e.write_all(data)?;
@@ -1399,6 +1440,7 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
                 let _registered = gcompress::cleanup::register(tmp);
                 let r = (|| {
                     match a.gzip {
+                        Some(_) if dna => std::fs::write(tmp, gcompress::dnagz::gzip(data))?,
                         Some(level) => {
                             let f = std::fs::File::create(tmp)?;
                             let mut e = flate2::write::GzEncoder::new(std::io::BufWriter::new(f), flate2::Compression::new(level));
@@ -1579,15 +1621,23 @@ fn cmd_list(a: ListArgs) -> Result<()> {
     let tables = a.columns.iter().any(|n| !CATALOG_COLUMNS.iter().any(|c| c.0 == n.trim()));
     let ar = open_archive_for(&a.archive, if tables { None } else { accessions_only(&a.sel)? }, false)?;
     let (ids, n_missing) = select(&ar, &a.sel, true)?;
+    // what was found is listed, as `extract` writes it, and the exit status tells of the rest
+    if n_missing == 0 || !ids.is_empty() {
+        list_genomes(&ar, &a, ids)?;
+    }
     if n_missing > 0 {
         bail!("{n_missing} requested taxa or accessions not found in the archive");
     }
+    Ok(())
+}
+
+fn list_genomes(ar: &std::mem::ManuallyDrop<Arc<Archive>>, a: &ListArgs, ids: Vec<u32>) -> Result<()> {
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     if a.contigs {
         if !a.no_header {
             writeln!(out, "accession\tcontig\tlength\tdescription")?;
         }
-        return list_contigs(&ar, &ids, &mut out);
+        return list_contigs(ar, &ids, &mut out);
     }
     let names: Vec<String> = match (a.long, a.columns.is_empty()) {
         (true, _) => ["accession", "pack", "fasta_bytes", "contigs", "bases", "taxonomy"].map(String::from).to_vec(),
@@ -1602,7 +1652,7 @@ fn cmd_list(a: ListArgs) -> Result<()> {
     };
     // the tables are read only when a column of theirs is asked for
     let catalog_only = names.iter().all(|n| CATALOG_COLUMNS.iter().any(|c| c.0 == n));
-    let view = if catalog_only { GenomeView::catalog_only(Arc::clone(&ar)) } else { GenomeView::new(Arc::clone(&ar))? };
+    let view = if catalog_only { GenomeView::catalog_only(Arc::clone(ar)) } else { GenomeView::new(Arc::clone(ar))? };
     let cols: Vec<ViewColumn> = names.iter().map(|n| view.find(n).ok_or_else(|| unknown_column(n, &view.closest(n)))).collect::<Result<_>>()?;
     view.preload(&cols)?;
     if !a.no_header {
@@ -1657,6 +1707,9 @@ fn push_csv(line: &mut String, v: &str) {
 
 /// Where a command writes: a file, or stdout.
 fn output(path: Option<&PathBuf>) -> Result<Box<dyn Write>> {
+    if let Some(p) = path {
+        check_not_archive(p)?;
+    }
     Ok(match path {
         Some(p) => Box::new(std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(p).with_context(|| format!("creating {}", p.display()))?)),
         None => Box::new(std::io::BufWriter::with_capacity(1 << 20, std::io::stdout().lock())),
@@ -1668,6 +1721,48 @@ fn find_table<'a>(ar: &'a Archive, name: &str) -> Result<&'a gcompress::table::T
         0 => anyhow::anyhow!("the archive has no tables"),
         _ => anyhow::anyhow!("the archive has no table {name:?} (it has {})", ar.catalog.tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")),
     })
+}
+
+/// Whether two paths are one file, by any name or link.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(x), Ok(y)) if (x.dev(), x.ino()) == (y.dev(), y.ino()))
+}
+
+/// Refuse to write `path` over an archive: a list or a table is never meant to replace one.
+fn check_not_archive(path: &std::path::Path) -> Result<()> {
+    use std::io::Read;
+    // only a regular file is opened: a named pipe would wait for its writer
+    if std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        let mut head = [0u8; 8];
+        if std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && &head == gcompress::archive::SUPER_MAGIC {
+            bail!("{} is a gCompress archive; it is not overwritten", path.display());
+        }
+    }
+    Ok(())
+}
+
+/// The header of the list `genes add --refused` writes.
+const REFUSED_HEADER: &str = "accession\treason\n";
+
+/// Check, before the genes are read, that `--refused` can be written and replaces nothing but
+/// an earlier list of its own.
+fn check_refused_output(path: &std::path::Path) -> Result<()> {
+    use std::io::Read;
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => {
+            let mut head = Vec::new();
+            std::fs::File::open(path).and_then(|f| f.take(REFUSED_HEADER.len() as u64).read_to_end(&mut head)).with_context(|| format!("--refused {}", path.display()))?;
+            if !head.is_empty() && head != REFUSED_HEADER.as_bytes() {
+                bail!("--refused: {} exists and is not a list of refused genomes; it is not overwritten", path.display());
+            }
+            Ok(())
+        }
+        Ok(m) if m.is_dir() => bail!("--refused: {} is a directory", path.display()),
+        // a pipe or a device
+        Ok(_) => Ok(()),
+        Err(_) => check_writable_output(path, None).context("--refused"),
+    }
 }
 
 /// Check, before any long work, that `path` can be written: with `force` given, that it does
@@ -1745,7 +1840,7 @@ fn add_genes_from(archive: &std::path::Path, set: &str, file: &std::path::Path, 
     let opts = GeneAddOptions { set: set.to_string(), scores, replace, source: file.display().to_string(), profile, skip_refused };
     let write_refused = |r: &[Refused]| -> Result<()> {
         if let Some(path) = refused_out.filter(|_| !r.is_empty()) {
-            let mut text = String::from("accession\treason\n");
+            let mut text = String::from(REFUSED_HEADER);
             for x in r {
                 text.push_str(&format!("{}\t{}\n", x.accession, x.reason.replace(['\n', '\t'], " ")));
             }
@@ -1786,6 +1881,15 @@ fn add_genes_from(archive: &std::path::Path, set: &str, file: &std::path::Path, 
     if s.fasta_records > 0 {
         info!("Rebuilt {} of the {} gene and protein FASTA records given exactly by rule; {} have a stored correction.", commas(s.fasta_records - s.fasta_fixed), commas(s.fasta_records), commas(s.fasta_fixed));
     }
+    if !s.fasta_mismatched.is_empty() {
+        let m = &s.fasta_mismatched;
+        warn!(
+            "Most sequences in the gene or protein FASTA of {} are not those of its genes: {}{}. Are they files of another genome? They are stored as given, as corrections.",
+            plural(m.len() as u64, "genome", "genomes"),
+            m.iter().take(10).map(|a| a.as_str()).collect::<Vec<_>>().join(", "),
+            if m.len() > 10 { ", ..." } else { "" }
+        );
+    }
     for (why, n) in &s.caller_differences {
         warn!("{}: {why}. The proteins gCompress writes follow NCBI's table and Prodigal 2.6.3, so they can differ from the caller's protein FASTA.", plural(*n, "genome", "genomes"));
     }
@@ -1798,6 +1902,9 @@ fn add_genes_from(archive: &std::path::Path, set: &str, file: &std::path::Path, 
 
 fn cmd_genes_add(a: GenesAddArgs) -> Result<()> {
     gcompress::genes::check_set_name(&a.set)?;
+    if let Some(p) = &a.refused {
+        check_refused_output(p)?;
+    }
     let rows = gcompress::genes::read_genes_table(&a.genes)?;
     info!("Read {} genomes from {}.", commas(rows.len() as u64), a.genes.display());
     add_genes_from(&a.archive, &a.set, &a.genes, &rows, a.gene_scores.then_some(true), a.replace, a.refused.as_deref(), gcompress::genes::profile_by_name(&a.profile)?, a.skip_refused)
@@ -1820,7 +1927,7 @@ fn cmd_table_add(a: TableAddArgs) -> Result<()> {
     use gcompress::archive::{append_archive, AppendOptions};
     let t0 = Instant::now();
     gcompress::table::check_table_name(&a.name)?;
-    let ar = open_archive(&a.archive)?;
+    let ar = open_to_change(&a.archive)?;
     let existing = ar.catalog.tables.iter().find(|t| t.name == a.name).cloned();
     if existing.is_some() && !a.replace && !a.merge {
         bail!("the archive already has a table {}; use --replace or --merge", a.name);
@@ -1829,10 +1936,7 @@ fn cmd_table_add(a: TableAddArgs) -> Result<()> {
         (Some(e), true) => {
             info!("Reading table {} from the archive to merge into.", e.name);
             let t = gcompress::table::LoadedTable::load(&ar, e)?;
-            let all: Vec<usize> = (0..t.n_columns()).collect();
-            t.preload(&all)?;
-            let cols: Vec<gcompress::table::Column> = all.iter().map(|&i| t.column(i).cloned()).collect::<Result<_>>()?;
-            Some(RawTable::from_columns(&t.names(), &cols))
+            Some(RawTable::from_loaded(&t)?)
         }
         _ => None,
     };
@@ -1847,7 +1951,7 @@ fn cmd_table_add(a: TableAddArgs) -> Result<()> {
         (Some(_), false) => "replace",
     };
     let params = format!("table {verb} {}", a.name);
-    let s = append_archive(&a.archive, &[], &[], &[], &BuildOptions { params, ..Default::default() }, &AppendOptions { tables: vec![t], ..Default::default() })?;
+    let s = append_archive(&a.archive, &[], &[], &[], &BuildOptions { params, ..Default::default() }, &AppendOptions { tables: vec![t], base: Some(ar.state), ..Default::default() })?;
     info!("Stored table {} in {}: {:.3} -> {:.3} GB in {:.1} s.", a.name, a.archive.display(), s.old_bytes as f64 / 1e9, s.build.archive_bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
     if existing.is_some() {
         info!("The table it replaces is still in the file, unused; `gcompress compact` reclaims the space.");
@@ -1857,7 +1961,7 @@ fn cmd_table_add(a: TableAddArgs) -> Result<()> {
 
 fn cmd_table_drop(a: TableDropArgs) -> Result<()> {
     use gcompress::archive::{append_archive, AppendOptions};
-    let ar = open_archive(&a.archive)?;
+    let ar = open_to_change(&a.archive)?;
     find_table(&ar, &a.name)?;
     let params = format!("table drop {}", a.name);
     append_archive(&a.archive, &[], &[], &[], &BuildOptions { params, ..Default::default() }, &AppendOptions { drop_tables: vec![a.name.clone()], ..Default::default() })?;
@@ -1873,11 +1977,22 @@ fn cmd_table_export(a: TableExportArgs) -> Result<()> {
     } else {
         a.columns.iter().map(|c| t.position(c.trim()).ok_or_else(|| unknown_column(c, &gcompress::table::closest(c, t.names().iter().map(|s| s.as_str()))))).collect::<Result<_>>()?
     };
+    if let Some(o) = a.output.as_ref().filter(|o| same_file(o, &a.archive)) {
+        // creating the file would empty the archive
+        bail!("the output {} is the archive itself", o.display());
+    }
     t.preload(&idx)?;
     let cols: Vec<&gcompress::table::Column> = idx.iter().map(|&i| t.column(i)).collect::<Result<_>>()?;
     let mut out = output(a.output.as_ref())?;
     if !a.no_header {
-        writeln!(out, "{}", idx.iter().map(|&i| t.column_name(i)).collect::<Vec<_>>().join("\t"))?;
+        let mut head = String::new();
+        for (k, &i) in idx.iter().enumerate() {
+            if k > 0 {
+                head.push('\t');
+            }
+            push_tsv(&mut head, t.column_name(i));
+        }
+        writeln!(out, "{head}")?;
     }
     // rows are formatted in parallel, a batch of chunks at a time, and written in order; the
     // rows of genomes an append removed are left out
@@ -1929,7 +2044,7 @@ fn cmd_table_schema(a: TableSchemaArgs) -> Result<()> {
             if let Some(v) = &view {
                 use rayon::prelude::*;
                 let table_cols: Vec<(usize, usize)> = cols.iter().filter_map(|c| if let ViewColumn::Table(t, i) = c.1 { Some((t, i)) } else { None }).collect();
-                summaries = table_cols.par_iter().map(|&(t, i)| Ok(((t, i), gcompress::table::summarise(v.tables[t].column(i)?)))).collect::<Result<_>>()?;
+                summaries = table_cols.par_iter().map(|&(t, i)| Ok(((t, i), gcompress::table::summarise(&v.tables[t].decode_column(i)?)))).collect::<Result<_>>()?;
             }
             writeln!(out, "column\ttype\tfrom{}", if a.summary { "\tsummary" } else { "" })?;
             for (name, col) in &cols {
@@ -1944,7 +2059,9 @@ fn cmd_table_schema(a: TableSchemaArgs) -> Result<()> {
                     (Some(_), _) => "\t".to_string(),
                     _ => String::new(),
                 };
-                writeln!(out, "{name}\t{ty}\t{from}{summary}")?;
+                let mut shown = String::new();
+                push_tsv(&mut shown, name);
+                writeln!(out, "{shown}\t{ty}\t{from}{summary}")?;
             }
         }
         Some(name) => {
@@ -1953,14 +2070,16 @@ fn cmd_table_schema(a: TableSchemaArgs) -> Result<()> {
                 use rayon::prelude::*;
                 let t = gcompress::table::LoadedTable::load(&ar, e)?;
                 // decoding and summarising a column together, so few are held at once
-                Some((0..t.n_columns()).into_par_iter().with_max_len(1).map(|i| t.column(i).map(gcompress::table::summarise)).collect::<Result<_>>()?)
+                Some((0..t.n_columns()).into_par_iter().with_max_len(1).map(|i| t.decode_column(i).map(|c| gcompress::table::summarise(&c))).collect::<Result<_>>()?)
             } else {
                 None
             };
             writeln!(out, "column\ttype\tmissing{}", if a.summary { "\tsummary" } else { "" })?;
             for (i, col) in e.columns.iter().enumerate() {
                 let summary = summaries.as_ref().map_or(String::new(), |s| format!("\t{}", s[i]));
-                writeln!(out, "{}\t{}\t{}{summary}", col.name, col.ty.name(), col.nulls)?;
+                let mut name = String::new();
+                push_tsv(&mut name, &col.name);
+                writeln!(out, "{name}\t{}\t{}{summary}", col.ty.name(), col.nulls)?;
             }
         }
     }
@@ -2650,6 +2769,10 @@ fn cmd_order(a: OrderArgs) -> Result<()> {
     let t0 = Instant::now();
     // the output and the trees before the sketching, which takes long
     check_writable_output(&a.output, None)?;
+    check_not_archive(&a.output)?;
+    if let Some(p) = std::iter::once(&a.genomes).chain(&a.tree).find(|p| same_file(&a.output, p)) {
+        bail!("the output is an input too: {}", p.display());
+    }
     let mut leaf_rank: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for t in &a.tree {
         let d = gcompress::archive::read_genome_file(&t.to_string_lossy()).with_context(|| format!("--tree {}", t.display()))?;
@@ -2756,7 +2879,7 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         info!("Reading genome table from file.");
     }
     let all = a.genomes.as_ref().map(|p| read_genomes_tsv(p)).transpose()?.unwrap_or_default();
-    let ar = open_archive(&a.archive)?;
+    let ar = open_to_change(&a.archive)?;
     let retaxonomy: HashMap<String, String> =
         all.iter().map(|g| (gcompress::catalog::normalize_accession(&g.accession).to_string(), g.taxonomy.clone())).collect();
     let mut remove: Vec<String> = Vec::new();
@@ -2788,6 +2911,23 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     // a genome that an earlier append removed is still in its pack: if the input has the same
     // content it is listed again and not encoded a second time
     let (restore, fresh) = ar.restorable(fresh)?;
+    // a restored genome has its genes again: they are not stored twice, and must not fail the
+    // genes of the other genomes once the append is written
+    let gene_rows = match (&a.genes, gene_rows) {
+        (Some((set, _)), Some(mut rows)) if !restore.is_empty() => {
+            if let Some(s) = ar.catalog.gene_sets.iter().find(|s| &s.name == set) {
+                let located = s.locate();
+                let back: HashSet<&str> = restore.iter().filter(|r| located.contains_key(&(r.entry.pack, r.entry.index))).map(|r| r.entry.accession.as_str()).collect();
+                let before = rows.len();
+                rows.retain(|r| !back.contains(gcompress::catalog::normalize_accession(&r.accession)));
+                if rows.len() < before {
+                    info!("Not used: the genes given for {}, since restored genomes have the genes they had in set {set} (`gcompress genes add --replace` replaces them).", plural((before - rows.len()) as u64, "genome", "genomes"));
+                }
+            }
+            Some(rows).filter(|r| !r.is_empty())
+        }
+        (_, rows) => rows,
+    };
     let order = a.order.as_ref().map(|p| read_order(p)).transpose()?;
     let representatives: std::collections::HashSet<String> =
         a.representatives.as_ref().map(|p| read_accessions(p)).transpose()?.unwrap_or_default().into_iter().collect();
@@ -2815,6 +2955,7 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         }
     }
     let first_new_pack = ar.catalog.packs.len();
+    let base = ar.state;
     // the append opens the archive itself; this copy of the catalogue is no longer needed
     drop(std::mem::ManuallyDrop::into_inner(ar));
     let est: u64 = fresh.iter().map(|g| g.est_bases).sum();
@@ -2836,7 +2977,7 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     let params = format!("min_pack_bases={} max_pack_bases={} seq_codec=gseq anchors={} {:?}{reps}", a.min_pack_bases, a.max_pack_bases, a.anchors, codec.gseq);
     check_pack_sizes(&fresh, &packs, &[])?;
     let table_rows: Vec<(String, u64)> = tables.iter().map(|t| (t.entry.name.clone(), t.entry.rows)).collect();
-    let aopts = AppendOptions { remove, retaxonomy, restore, tables, drop_tables: Vec::new() };
+    let aopts = AppendOptions { remove, retaxonomy, restore, tables, drop_tables: Vec::new(), base: Some(base) };
     let warn_not_found = |s: &gcompress::archive::AppendSummary| {
         if !s.not_found.is_empty() {
             let shown: Vec<&str> = s.not_found.iter().take(10).map(|a| a.as_str()).collect();

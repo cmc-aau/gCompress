@@ -1,0 +1,119 @@
+--- a/gcompress/src/gseq/matcher.rs	2026-12-22 09:36:43.372942261 +1000
++++ b/gcompress/src/gseq/matcher.rs	2026-12-22 09:39:29.103594638 +1000
+@@ -304,9 +304,19 @@
+ /// Length of the reverse-complement match: S[i+j] == 3 - S[q-j].
+ #[inline]
+ fn extend_rc(s: &[u8], q: usize, i: usize, cap: usize) -> usize {
+-    let n = s.len().min(i.saturating_add(cap));
++    let n = s.len().min(i.saturating_add(cap)).min(i.saturating_add(q + 1));
+     let mut l = 0;
+-    while i + l < n && l <= q && s[i + l] == 3 - s[q - l] {
++    // eight at a time: the reference is read downwards and complemented (3 - x == x ^ 3)
++    while i + l + 8 <= n {
++        let a = u64::from_le_bytes(s[q - l - 7..q - l + 1].try_into().unwrap()).swap_bytes() ^ 0x0303_0303_0303_0303;
++        let b = u64::from_le_bytes(s[i + l..i + l + 8].try_into().unwrap());
++        let x = a ^ b;
++        if x != 0 {
++            return l + (x.trailing_zeros() / 8) as usize;
++        }
++        l += 8;
++    }
++    while i + l < n && s[i + l] == 3 - s[q - l] {
+         l += 1;
+     }
+     l
+@@ -358,7 +368,14 @@
+     /// Candidate positions whose fingerprint matches.
+     #[inline]
+     fn get(&self, kmer: u64) -> impl Iterator<Item = usize> + '_ {
+-        let (b, fp) = self.hash(kmer);
++        self.get_hashed(self.hash(kmer))
++    }
++    #[inline]
++    fn prefetch_hashed(&self, h: (usize, u64)) {
++        crate::hint::prefetch(&self.table, h.0);
++    }
++    #[inline]
++    fn get_hashed(&self, (b, fp): (usize, u64)) -> impl Iterator<Item = usize> + '_ {
+         self.table[b..b + self.slots].iter().take_while(|&&e| e != EMPTY).filter(move |&&e| e >> 32 == fp).map(|&e| (e & 0xFFFF_FFFF) as usize)
+     }
+ }
+@@ -468,7 +485,8 @@
+     let mut tokens = Vec::new();
+     let mut st = ParseStats::default();
+     let kmask = if k == 32 { u64::MAX } else { (1u64 << (2 * k)) - 1 };
+-    const AHEAD: usize = 8;
++    const AHEAD: usize = 16;
++    const NEAR_AHEAD: usize = 8;
+     // anchor mode: later blocks index their own positions in a separate, per-block table so
+     // that they never evict anchor entries or see other non-anchor genomes
+     let max_blk = if anchored {
+@@ -510,6 +528,8 @@
+         // the k-mer AHEAD positions on, rolled like `roll`
+         let mut ahead_roll = 0u64;
+         let mut ahead_pos = usize::MAX;
++        // hashes (forward, reverse complement) of the k-mers looked ahead at, by position
++        let mut ring = [(usize::MAX, false, (0usize, 0u64), (0usize, 0u64)); AHEAD];
+ 
+         while i < be {
+             // positions passed since the last visit (many after a match): their buckets are
+@@ -567,6 +587,7 @@
+                 }
+                 roll_pos = i;
+                 let fwd = roll & smask;
++                let mut here = ring[i % AHEAD];
+                 if i + k + AHEAD <= be {
+                     if ahead_pos.wrapping_add(1) == i + AHEAD {
+                         ahead_roll = ((ahead_roll << 2) | s[i + AHEAD + k - 1] as u64) & kmask;
+@@ -574,14 +595,34 @@
+                         ahead_roll = kmer_at(s, i + AHEAD, k);
+                     }
+                     ahead_pos = i + AHEAD;
+-                    let ahead = ahead_roll;
+-                    idx.prefetch(ahead & smask);
+-                    idx.prefetch(rc_kmer(ahead, p.k) & smask);
++                    let (af, ar) = (ahead_roll & smask, rc_kmer(ahead_roll, p.k) & smask);
++                    let (hf, hr) = (idx.hash(af), idx.hash(ar));
++                    idx.prefetch_hashed(hf);
++                    idx.prefetch_hashed(hr);
++                    let slot = &mut ring[i % AHEAD];
++                    here = *slot;
++                    *slot = (i + AHEAD, af == ar, hf, hr);
++                    // the buckets asked for a while ago are here: ask for the sequence at their candidates
++                    let near = ring[(i + NEAR_AHEAD) % AHEAD];
++                    if near.0 == i + NEAR_AHEAD {
++                        for pp in idx.get_hashed(near.2) {
++                            crate::hint::prefetch(s, pp);
++                            crate::hint::prefetch(s, (pp + 63).min(n - 1));
++                        }
++                        for pos in idx.get_hashed(near.3) {
++                            crate::hint::prefetch(s, pos + k - 1);
++                            crate::hint::prefetch(s, (pos + k - 1).saturating_sub(63));
++                        }
++                    }
+                 }
+                 let lit_run = i - lit_start;
++                if here.0 != i {
++                    let r = rc_kmer(roll, p.k) & smask;
++                    here = (i, r == fwd, idx.hash(fwd), idx.hash(r));
++                }
+                 let own_ref = &own;
+                 let own_get = |key: u64| own_ref.get(key).take(if use_own { usize::MAX } else { 0 });
+-                for pp in idx.get(fwd).chain(own_get(fwd)) {
++                for pp in idx.get_hashed(here.2).chain(own_get(fwd)) {
+                     if !sc.ok(pp as u64) || pp >= i {
+                         continue;
+                     }
+@@ -601,9 +642,9 @@
+                     let kind = cache.classify(&m, (i - t) as u64);
+                     consider(&mut best, i - t, m, kind);
+                 }
+-                let rck = rc_kmer(roll, p.k) & smask;
+-                if rck != fwd {
+-                    for pos in idx.get(rck).chain(own_get(rck)) {
++                if !here.1 {
++                    let rck = if use_own { rc_kmer(roll, p.k) & smask } else { 0 };
++                    for pos in idx.get_hashed(here.3).chain(own_get(rck)) {
+                         let q = pos + k - 1;
+                         if q >= i || !sc.ok(pos as u64) || !sc.ok(q as u64) {
+                             continue;

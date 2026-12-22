@@ -148,7 +148,7 @@ static BASE_INDEX: [u8; 256] = {
 
 /// The index of codon `a b c` in a genetic code; 64 or more if it has an N.
 #[inline(always)]
-fn codon_index(a: u8, b: u8, c: u8) -> usize {
+pub(crate) fn codon_index(a: u8, b: u8, c: u8) -> usize {
     let (a, b, c) = (BASE_INDEX[a as usize] as usize, BASE_INDEX[b as usize] as usize, BASE_INDEX[c as usize] as usize);
     if (a | b | c) & 4 != 0 { 64 } else { a * 16 + b * 4 + c }
 }
@@ -223,23 +223,13 @@ fn seq_id<'a>(source: &str, c: usize, contig: &'a Contig) -> std::borrow::Cow<'a
 /// them.
 pub fn contigs_of(fasta: &[u8]) -> Vec<Contig> {
     // each byte as Prodigal reads it: A, C, G and T in either case as themselves, any other
-    // character from `A` to `z` as N, and the rest dropped (0)
-    static VIEW: [u8; 256] = {
-        let mut t = [0u8; 256];
-        let mut i = b'A' as usize;
-        while i <= b'z' as usize {
-            t[i] = b'N';
-            i += 1;
-        }
-        let mut k = 0;
-        while k < 4 {
-            let b = b"ACGT"[k];
-            t[b as usize] = b;
-            t[b.to_ascii_lowercase() as usize] = b;
-            k += 1;
-        }
-        t
-    };
+    // character from `A` to `z` as N, and the rest dropped (0). No table: this vectorizes
+    fn view(b: u8) -> u8 {
+        let u = b & 0xdf;
+        let base = (u == b'A') | (u == b'C') | (u == b'G') | (u == b'T');
+        let letter = b.wrapping_sub(b'A') <= b'z' - b'A';
+        (if base { u } else { b'N' }) & (letter as u8).wrapping_neg()
+    }
     let mut out: Vec<Contig> = Vec::new();
     for line in memchr::memchr_iter(b'\n', fasta).chain([fasta.len()]).scan(0, |from, end| {
         let line = &fasta[(*from).min(end)..end];
@@ -250,8 +240,18 @@ pub fn contigs_of(fasta: &[u8]) -> Vec<Contig> {
         if let Some(h) = line.strip_prefix(b">") {
             out.push(Contig { header: h.to_vec(), seq: Vec::new() });
         } else if let Some(c) = out.last_mut() {
-            c.seq.reserve(line.len());
-            c.seq.extend(line.iter().map(|&b| VIEW[b as usize]).filter(|&v| v != 0));
+            let from = c.seq.len();
+            c.seq.extend(line.iter().map(|&b| view(b)));
+            if memchr::memchr(0, &c.seq[from..]).is_some() {
+                let mut to = from;
+                for i in from..c.seq.len() {
+                    if c.seq[i] != 0 {
+                        c.seq[to] = c.seq[i];
+                        to += 1;
+                    }
+                }
+                c.seq.truncate(to);
+            }
         }
     }
     out
@@ -368,7 +368,7 @@ fn push_fixed(out: &mut Vec<u8>, v: i64, negzero: bool, decimals: usize) {
 
 /// Column 6 as predicted from `score`: tenths, rounded half away from zero.
 fn predict_col6(score: i64) -> i64 {
-    let t = (score.unsigned_abs() as i64 + 5) / 10;
+    let t = ((score.unsigned_abs() + 5) / 10) as i64;
     if score < 0 {
         -t
     } else {
@@ -495,15 +495,6 @@ fn gene_bases(seq: &[u8], g: &Gene) -> Vec<u8> {
 /// The 5' end runs off the contig.
 fn five_edge(g: &Gene) -> bool {
     g.partial & if g.minus { RIGHT } else { LEFT } != 0
-}
-
-/// `start_type`: the start codon, or `Edge`.
-fn start_type(g: &Gene, bases: &[u8]) -> [u8; 4] {
-    if five_edge(g) {
-        *b"Edge"
-    } else {
-        [bases[0], bases[1], bases[2], 0]
-    }
 }
 
 fn start_type_str(t: &[u8; 4]) -> &str {
@@ -642,8 +633,11 @@ pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) 
             }
         }
         let mut vals = [""; 13];
+        // a GFF that gCompress wrote from a set without scores ends at gc_cont
+        let unscored = !keep_scores && f[5] == "." && pieces.len() == FASTA_KEYS;
+        let n_keys = if unscored { FASTA_KEYS } else { ATTR_KEYS.len() };
         let mut it = pieces.into_iter();
-        for (k, key) in ATTR_KEYS.iter().enumerate() {
+        for (k, key) in ATTR_KEYS[..n_keys].iter().enumerate() {
             vals[k] = it.next().and_then(|kv| kv.strip_prefix(key)).and_then(|r| r.strip_prefix('=')).with_context(|| format!("line {n}: expected attribute {key} (Prodigal's attributes, in Prodigal's order)"))?;
         }
         if it.next().is_some() {
@@ -678,12 +672,12 @@ pub fn parse_prodigal(input: &GeneInput, contigs: &[Contig], keep_scores: bool) 
             bail!("line {n}: bad gc_cont {}", vals[5]);
         }
         let mut sc = Scores::default();
-        for k in 0..N_SCORES {
+        for k in 0..if unscored { 0 } else { N_SCORES } {
             let (v, nz) = parse_fixed(vals[6 + k], 2).with_context(|| format!("line {n}: bad {} {}", ATTR_KEYS[6 + k], vals[6 + k]))?;
             sc.v[k] = v;
             sc.negzero |= (nz as u8) << k;
         }
-        let (col6, nz) = parse_fixed(f[5], 1).with_context(|| format!("line {n}: bad score {} in column 6", f[5]))?;
+        let (col6, nz) = if unscored { Some((0, false)) } else { parse_fixed(f[5], 1) }.with_context(|| format!("line {n}: bad score {} in column 6", f[5]))?;
         sc.col6 = col6;
         sc.negzero |= if nz { NEGZERO_COL6 } else { 0 };
         let len = contig.seq.len() as u64;
@@ -888,6 +882,16 @@ impl Files {
     }
 }
 
+/// Refuse genes whose bases, summed, are many times their genome's: written out they would take
+/// memory without bound, from a gene set of a few bytes (review B69). Genes cover a genome
+/// about once, whatever the caller.
+pub fn check_gene_bases(genes: u64, genome: u64) -> Result<()> {
+    if genes > genome.saturating_mul(16).saturating_add(1 << 20) {
+        bail!("the genes add up to {genes} bases, more than 16 times the {genome} of the genome");
+    }
+    Ok(())
+}
+
 fn wrap(out: &mut Vec<u8>, s: &[u8], width: usize) {
     for line in s.chunks(width) {
         out.extend_from_slice(line);
@@ -897,6 +901,10 @@ fn wrap(out: &mut Vec<u8>, s: &[u8], width: usize) {
 
 /// Write the files of a genome's genes: Prodigal's GFF, gene FASTA and protein FASTA.
 pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> {
+    if want.fna || want.faa {
+        let genes = g.genes.iter().fold(0u64, |n, x| n.saturating_add(x.end.saturating_sub(x.start) + 1));
+        check_gene_bases(genes, contigs.iter().map(|c| c.seq.len() as u64).sum())?;
+    }
     use std::io::Write;
     if contigs.len() != g.contig_genes.len() {
         bail!("the genes are of a genome with {} contigs; this one has {}", g.contig_genes.len(), contigs.len());
@@ -909,6 +917,7 @@ pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> 
     }
     let mut gi = 0usize;
     let mut attrs: Vec<u8> = Vec::with_capacity(256);
+    let mut protein: Vec<u8> = Vec::new();
     for (c, contig) in contigs.iter().enumerate() {
         if want.gff {
             if c > 0 && g.version_per_contig {
@@ -929,8 +938,7 @@ pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> 
             if gene.start == 0 || gene.start > gene.end || gene.end > contig.seq.len() as u64 {
                 bail!("gene {}_{k} lies outside its contig", c + 1);
             }
-            let bases = gene_bases(&contig.seq, gene);
-            let st = start_type(gene, &bases);
+            let st = start_key(&contig.seq, gene);
             let (motif, spacer) = g.rbs.get(gene.rbs as usize).and_then(|r| r.split_once('\t')).context("RBS index out of range")?;
             let partial = match gene.partial {
                 0 => "00",
@@ -984,23 +992,28 @@ pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> 
             head.push(b'\n');
             if want.fna {
                 f.fna.extend_from_slice(&head);
-                wrap(&mut f.fna, &bases, 70);
+                wrap(&mut f.fna, &gene_bases(&contig.seq, gene), 70);
             }
             if want.faa {
                 f.faa.extend_from_slice(&head);
-                let edge = five_edge(gene);
-                let codons = bases.as_chunks::<3>().0;
                 let three_edge = gene.partial & if gene.minus { LEFT } else { RIGHT } != 0;
-                let protein: Vec<u8> = codons
-                    .iter()
-                    .enumerate()
-                    .map(|(i, cod)| match i {
-                        0 if !edge && is_start(cod) => b'M',
-                        // the stop codon, which in tables 27, 28 and 31 codes inside a gene
-                        _ if i + 1 == codons.len() && !three_edge => amino(stops, cod),
-                        _ => amino(code, cod),
-                    })
-                    .collect();
+                let on = &contig.seq[gene.start as usize - 1..gene.end as usize];
+                let letter = |code: &[u8; 64], k: usize| code.get(k).copied().unwrap_or(b'X');
+                protein.clear();
+                if gene.minus {
+                    protein.extend(on.as_rchunks::<3>().1.iter().rev().map(|c| letter(code, minus_codon_index(c, 0))));
+                } else {
+                    protein.extend(on.as_chunks::<3>().0.iter().map(|c| letter(code, codon_index(c[0], c[1], c[2]))));
+                }
+                // the stop codon, which in tables 27, 28 and 31 codes inside a gene
+                if let (Some(last), false) = (protein.last_mut(), three_edge) {
+                    let at = if gene.minus { on.len() % 3 } else { on.len() / 3 * 3 - 3 };
+                    let c = &on[at..at + 3];
+                    *last = letter(stops, if gene.minus { minus_codon_index(c, 0) } else { codon_index(c[0], c[1], c[2]) });
+                }
+                if let (Some(first), true) = (protein.first_mut(), !five_edge(gene) && is_start(&st[..3])) {
+                    *first = b'M';
+                }
                 wrap(&mut f.faa, &protein, 60);
             }
         }

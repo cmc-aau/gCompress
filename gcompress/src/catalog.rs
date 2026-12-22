@@ -89,7 +89,31 @@ pub struct Catalog {
 /// [`Catalog::to_stored`] is this over [`Catalog::sections`]; it is public so that tests can
 /// store sections no writer would produce.
 pub fn pack_sections(sections: &[(u8, u64, Vec<u8>)]) -> Result<Vec<u8>> {
-    let packed: Vec<Vec<u8>> = sections.par_iter().map(|(_, _, raw)| zstd::bulk::compress(raw, SECTION_LEVEL)).collect::<std::io::Result<_>>()?;
+    pack_sections_after(sections, &[])
+}
+
+/// [`pack_sections`] for a catalogue that follows `previous` (as stored; empty for none): a
+/// section that has not changed is copied as it is stored, since decompressing it to compare is
+/// some hundred times faster than compressing it.
+fn pack_sections_after(sections: &[(u8, u64, Vec<u8>)], previous: &[u8]) -> Result<Vec<u8>> {
+    let old = stored_sections(previous).unwrap_or_default();
+    let mut nth: HashMap<u8, usize> = HashMap::new();
+    let same_place: Vec<Option<&[u8]>> = sections
+        .iter()
+        .map(|(kind, items, _)| {
+            let n = nth.entry(*kind).or_default();
+            *n += 1;
+            old.iter().filter(|o| o.0 == *kind).nth(*n - 1).filter(|o| o.1 == *items).map(|o| o.2)
+        })
+        .collect();
+    let packed: Vec<Vec<u8>> = sections
+        .par_iter()
+        .zip(same_place)
+        .map(|((_, _, raw), old)| match old {
+            Some(z) if unzstd(z).is_ok_and(|o| o == *raw) => Ok(z.to_vec()),
+            _ => zstd::bulk::compress(raw, SECTION_LEVEL),
+        })
+        .collect::<std::io::Result<_>>()?;
     let mut w = Writer::new();
     w.fixed(CATALOG_MAGIC);
     w.u8(if sections.iter().any(|s| s.0 == SEC_GENES) {
@@ -109,6 +133,17 @@ pub fn pack_sections(sections: &[(u8, u64, Vec<u8>)]) -> Result<Vec<u8>> {
         w.fixed(z);
     }
     Ok(w.buf)
+}
+
+/// The sections of a stored catalogue, version 3 or later: kind, entries, stored bytes.
+fn stored_sections(data: &[u8]) -> Result<Vec<(u8, u64, &[u8])>> {
+    let mut r = Reader::new(data);
+    if r.fixed(4)? != CATALOG_MAGIC || !(CATALOG_VERSION..=CATALOG_VERSION_GENES).contains(&r.u8()?) {
+        bail!("not a sectioned catalogue");
+    }
+    let n = r.count(3)?;
+    let table: Vec<(u8, u64, u64)> = (0..n).map(|_| Ok((r.u8()?, r.uvar()?, r.uvar()?))).collect::<Result<_>>()?;
+    table.into_iter().map(|(kind, items, len)| Ok((kind, items, r.fixed(usize::try_from(len)?)?))).collect()
 }
 
 /// The gene set directory, stored as `z` with `items` sets, of a catalogue of `n_packs` packs.
@@ -150,6 +185,11 @@ impl Catalog {
     /// The catalogue as stored in an archive: version 3, sectioned and compressed.
     pub fn to_stored(&self) -> Result<Vec<u8>> {
         pack_sections(&self.sections())
+    }
+
+    /// [`Self::to_stored`] for a change to an archive whose catalogue is stored as `previous`.
+    pub fn to_stored_after(&self, previous: &[u8]) -> Result<Vec<u8>> {
+        pack_sections_after(&self.sections(), previous)
     }
 
     /// The sections of the stored catalogue before compression, as (kind, entries, bytes).

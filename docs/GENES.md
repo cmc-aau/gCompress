@@ -777,3 +777,35 @@ at the end, and the error says the genes were "refused" with each reason (a miss
 than that they "do not fit". On the Helicobacter subset with one empty GFF and one missing file: without the
 option, both are reported and the archive is unchanged; with it, 2,901 genomes' genes are stored in 9.2 s and
 `verify` passes.
+
+## 15. Third review: GFF files that gave wrong genes (2026-12-22)
+
+Six kinds of GFF that were stored without a word are now refused by the `gff` and `ncbi` profiles, and one that
+was refused is taken ([REVIEW.md](REVIEW.md) §10.1). No stored set changes, and the stored format is the same.
+
+- **A wrong translation table (B58).** Only the last codon of a CDS was checked. A genome is now refused when at
+  least 5 of its CDS, and more than 5% of them, have a stop codon inside (`transl_except` and pseudogenes aside).
+  Bakta's genes for the four genomes of `bench/genecallers` that use tables 4 and 25, given table 11, had one in
+  3,022 of 3,621 proteins. With the right tables, the files of Bakta, Prokka, PGAP, Balrog, Glimmer3, GeneMarkS-2,
+  FragGeneScan and MetaGeneAnnotator give the same number of genes as before the check. It cannot tell for the last
+  two in such genomes, whose genes end at UGA.
+- **A CDS across the origin written as two lines (B59).** Its parts were joined in ascending order, tail first. It
+  is refused, with the advice to write it as one line that ends past the sequence's end, which was always right.
+- **A feature line that does not have 9 columns (B63)** was kept as a comment, and its gene lost.
+- **Complete genes that share an ID.** Lines of one ID are the parts of one CDS, so two genes given the same ID became
+  one. They are refused when every part is a gene by itself, from start codon to stop codon. An ID used again on
+  another sequence or strand (a caller that numbers genes anew on each contig) was refused already; the error now
+  says that the ID is reused, and where. IDs are compared within a genome only: two genomes may both have a
+  `contig_1_1`. `extract -c` with the genes or proteins of several genomes warns that names may repeat, unless
+  `--tag-headers` is given.
+- **Genes that add up to more than 16 times the genome (B69)** are refused, in the Prodigal profile too: written out,
+  they would take memory without bound.
+- **CRLF line ends** were refused already and are now named as the reason, where the error was about the translation table.
+- **gCompress's own Prodigal GFF from a set without scores (B62)** can be added to a set without scores: column 6
+  is `.` and the attributes end at `gc_cont`. The three files come back as they were extracted.
+
+A gene or protein FASTA whose sequences are mostly not those of the genes, as another genome's would be, is still
+stored as corrections, and `genes add` now warns and names the genomes.
+
+Rendering is faster in all profiles (E16): GFF alone no longer copies each gene, proteins are translated in place
+on either strand, and the generic profile uses the Prodigal profile's codon table.

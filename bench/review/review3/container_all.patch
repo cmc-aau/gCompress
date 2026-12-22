@@ -1,0 +1,645 @@
+--- a/gcompress/src/archive.rs
++++ b/gcompress/src/archive.rs
+@@ -284,6 +284,20 @@
+     if existed && !force {
+         bail!("{} exists, left by a write to {} that was stopped; remove it or pass --force", tmp.display(), out.display());
+     }
++    // an archive being changed in place is not replaced under the process that changes it, nor
++    // changed while its replacement is written (held until the rename)
++    let _replaced = match std::fs::OpenOptions::new().write(true).open(out) {
++        Ok(f) if f.metadata()?.is_file() => {
++            if let Err(e) = lock_exclusive(&f, out) {
++                if !existed {
++                    let _ = std::fs::remove_file(&tmp);
++                }
++                return Err(e);
++            }
++            Some(f)
++        }
++        _ => None,
++    };
+     let _registered = crate::cleanup::register(&tmp);
+     let s = match write(&tmp) {
+         Ok(s) => s,
+@@ -313,10 +327,10 @@
+ /// Write a catalogue and its footer after data written in place at the end of an archive:
+ /// the data reaches the disk before the footer that names it, so a crash cannot leave a
+ /// footer that points at data that was never written.
+-fn commit_catalog(w: &mut BufWriter<File>, pos: u64, cat: &Catalog) -> Result<u64> {
++fn commit_catalog(w: &mut BufWriter<File>, pos: u64, cat: &Catalog, before: &Archive) -> Result<u64> {
+     w.flush()?;
+     w.get_ref().sync_data()?;
+-    let end = write_catalog(w, pos, cat)?;
++    let end = write_stored_catalog(w, pos, &cat.to_stored_after(&before.stored_catalog()?)?)?;
+     w.flush()?;
+     w.get_ref().sync_all()?;
+     Ok(end)
+@@ -364,7 +378,20 @@
+     // genome table in plan order (pack, index) for locality
+     genome_entries.sort_by_key(|g| (g.pack, g.index));
+     summary.n_genomes = genome_entries.len();
+-    let (tables, pos) = write_tables(&mut w, pos, &opts.tables)?;
++    // a table has no rows for the genomes left out: it may hold no more rows than the packs
++    // hold genomes, or it cannot be read
++    let filtered: Vec<NewTable>;
++    let mut new_tables = &opts.tables[..];
++    if !summary.failed.is_empty() {
++        let keep: std::collections::HashSet<&str> = genome_entries.iter().map(|g| g.accession.as_str()).collect();
++        filtered = opts
++            .tables
++            .iter()
++            .map(|t| Ok(crate::table::filter_table(&t.entry, t.blob.clone(), genomes.len() as u64, &keep)?.unwrap_or_else(|| NewTable { entry: t.entry.clone(), blob: t.blob.clone() })))
++            .collect::<Result<_>>()?;
++        new_tables = &filtered;
++    }
++    let (tables, pos) = write_tables(&mut w, pos, new_tables)?;
+     let catalog = Catalog {
+         version: 0,
+         tool_version: format!("gcompress {}", env!("CARGO_PKG_VERSION")),
+@@ -411,12 +438,15 @@
+ 
+ /// Write the catalogue and footer at `pos`; returns the end offset.
+ pub(crate) fn write_catalog<W: Write>(w: &mut W, pos: u64, catalog: &Catalog) -> Result<u64> {
+-    let cat = catalog.to_stored()?;
+-    w.write_all(&cat)?;
++    write_stored_catalog(w, pos, &catalog.to_stored()?)
++}
++
++fn write_stored_catalog<W: Write>(w: &mut W, pos: u64, cat: &[u8]) -> Result<u64> {
++    w.write_all(cat)?;
+     w.write_all(FOOT_MAGIC)?;
+     w.write_all(&pos.to_le_bytes())?;
+     w.write_all(&(cat.len() as u64).to_le_bytes())?;
+-    w.write_all(&xxh3_64(&cat).to_le_bytes())?;
++    w.write_all(&xxh3_64(cat).to_le_bytes())?;
+     w.write_all(&FORMAT_VERSION.to_le_bytes())?;
+     w.write_all(&0u32.to_le_bytes())?;
+     Ok(pos + cat.len() as u64 + FOOTER_LEN)
+@@ -697,6 +727,10 @@
+     pub tables: Vec<NewTable>,
+     /// Tables to drop, by name. Their blobs stay in the file, unused.
+     pub drop_tables: Vec<String>,
++    /// The state the caller planned this append on ([`Archive::state`]). If the archive has
++    /// another one once it is locked, nothing is written: pack ids, a merged table or the
++    /// genomes to restore could belong to an archive that is no longer there.
++    pub base: Option<ArchiveState>,
+ }
+ 
+ impl AppendOptions {
+@@ -939,28 +973,36 @@
+                 Err(n) => &genomes[n].taxonomy,
+             }
+         };
+-        for k in 0..seq.len() {
+-            let Err(ni) = seq[k].1 else { continue };
+-            let t = genomes[ni].taxonomy.as_str();
+-            let mut best: Option<(usize, u32)> = None;
+-            // walk left and right within the species' run
+-            let mut l = k;
+-            while l > 0 && tax_at(l - 1) == t {
+-                l -= 1;
+-                if let Ok(o) = seq[l].1 {
+-                    best = Some((k - l, cat.genomes[o].pack));
+-                    break;
++        // the nearest old genome before, then after, each new one within its species' run; one
++        // pass each way, and the one before wins a tie
++        let mut best: Vec<Option<(usize, u32)>> = vec![None; seq.len()];
++        let mut pass = |ks: &mut dyn Iterator<Item = usize>| {
++            // the last old genome seen in this run
++            let mut last: Option<(usize, u32)> = None;
++            let mut prev: Option<usize> = None;
++            for k in ks {
++                if prev.is_some_and(|p| tax_at(p) != tax_at(k)) {
++                    last = None;
++                }
++                prev = Some(k);
++                match seq[k].1 {
++                    Ok(o) => last = Some((k, cat.genomes[o].pack)),
++                    Err(_) => {
++                        if let Some((at, pack)) = last {
++                            if best[k].is_none_or(|b| at.abs_diff(k) < b.0) {
++                                best[k] = Some((at.abs_diff(k), pack));
++                            }
++                        }
++                    }
+                 }
+             }
+-            let mut r = k + 1;
+-            while r < seq.len() && tax_at(r) == t && best.is_none_or(|b| r - k < b.0) {
+-                if let Ok(o) = seq[r].1 {
+-                    best = Some((r - k, cat.genomes[o].pack));
+-                    break;
+-                }
+-                r += 1;
++        };
++        pass(&mut (0..seq.len()));
++        pass(&mut (0..seq.len()).rev());
++        for (k, b) in best.into_iter().enumerate() {
++            if let Err(ni) = seq[k].1 {
++                home[ni] = b.map(|b| b.1);
+             }
+-            home[ni] = best.map(|b| b.1);
+         }
+     }
+ 
+@@ -1054,10 +1096,14 @@
+         bail!("append: one reference entry per pack expected");
+     }
+     // lock before reading the catalogue, so two appends cannot both start from the same end
+-    let file = std::fs::OpenOptions::new().write(true).open(path).with_context(|| format!("opening {} for writing", path.display()))?;
+-    lock_exclusive(&file, path)?;
+-    let ar = Archive::open(path)?;
++    let (file, ar) = open_for_change(path)?;
+     let old_len = ar.file_len;
++    if aopts.base.is_some_and(|b| b != ar.state) {
++        bail!("{} was changed by another process since this command read it; nothing was written, run the command again", path.display());
++    }
++    if let Some(r) = refs.iter().flatten().find(|&&r| ar.catalog.packs.get(r as usize).is_none_or(|p| p.ref_pack.is_some())) {
++        bail!("append: pack {r} cannot be a reference pack: it does not exist or has a reference itself");
++    }
+     if let Some(g) = { let idx = ar.catalog.accession_index(); genomes.iter().find(|g| idx.contains_key(g.accession.as_str())) } {
+         bail!("append: {} is already in the archive (was it changed by another append?)", g.accession);
+     }
+@@ -1067,7 +1113,7 @@
+     if opts.verify {
+         ar.verify_restore(&aopts.restore)?;
+     }
+-    let _mark = TailMark::new(path, old_len);
++    let _mark = TailMark::new(path, old_len)?;
+     if ar.trailing_bytes > 0 {
+         // left by an interrupted append
+         file.set_len(old_len)?;
+@@ -1130,7 +1176,7 @@
+         sum.tables_dropped = aopts.drop_tables.len();
+         cat.tables.extend(written);
+         cat.params = format!("{} | append {}: {}", cat.params, crate::timestamp::now_iso(), opts.params);
+-        commit_catalog(&mut w, pos, &cat)
++        commit_catalog(&mut w, pos, &cat, &ar)
+     })();
+     match result {
+         Ok(end) => {
+@@ -1165,6 +1211,15 @@
+     accession_index: std::sync::OnceLock<HashMap<u64, u32>>,
+     /// Opened by [`Self::open_only`]: the catalogue holds only some of the genomes.
+     pub partial: bool,
++    /// Which state of the archive this is (see [`AppendOptions::base`]).
++    pub state: ArchiveState,
++}
++
++/// One state of an archive: where it ends, and the checksum of its catalogue.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct ArchiveState {
++    end: u64,
++    catalog_xxh3: u64,
+ }
+ 
+ /// Threads that parse the catalogue when an archive is opened.
+@@ -1231,8 +1286,11 @@
+ 
+ 
+ /// The side file of an in-place change: the decimal end of the archive before it.
++/// It lies beside the file itself, not beside a symbolic link to it, so that every name of the
++/// archive finds the same one.
+ fn tail_mark_path(path: &Path) -> std::path::PathBuf {
+-    let mut p = path.as_os_str().to_owned();
++    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
++    let mut p = path.into_os_string();
+     p.push(".appending");
+     std::path::PathBuf::from(p)
+ }
+@@ -1243,17 +1301,21 @@
+ struct TailMark(std::path::PathBuf);
+ 
+ impl TailMark {
+-    fn new(path: &Path, old_len: u64) -> TailMark {
++    fn new(path: &Path, old_len: u64) -> Result<TailMark> {
+         let mark = tail_mark_path(path);
+         let written = File::create(&mark).and_then(|mut f| {
+             writeln!(f, "{old_len}")?;
+             f.sync_all()
+         });
+         if written.is_err() {
+-            // a stale mark must not outlive a change it does not describe
+-            let _ = std::fs::remove_file(&mark);
++            // a stale mark must not outlive a change it does not describe: were this change
++            // committed and a later one killed, it would name an end from before both
++            match std::fs::remove_file(&mark) {
++                Err(e) if e.kind() != std::io::ErrorKind::NotFound => bail!("{} was left by a change that was stopped and can be neither replaced nor removed ({e}); remove it first", mark.display()),
++                _ => {}
++            }
+         }
+-        TailMark(mark)
++        Ok(TailMark(mark))
+     }
+ }
+ 
+@@ -1283,6 +1345,28 @@
+     }
+ }
+ 
++/// Open the archive at `path` to change it in place: locked, and then read from the same file.
++/// Its end is found without the side file, since what lies after it is cut off.
++fn open_for_change(path: &Path) -> Result<(File, Archive)> {
++    let file = std::fs::OpenOptions::new().read(true).write(true).open(path).with_context(|| format!("opening {} for writing", path.display()))?;
++    lock_exclusive(&file, path)?;
++    check_same_file(&file, path)?;
++    let ar = Archive::from_file(file.try_clone()?, path, None, false)?;
++    ar.warn_trailing(path);
++    Ok((file, ar))
++}
++
++/// `path` must still name `file`: a rename (a `build --force`, a compacted copy moved into
++/// place) may have replaced it since it was opened.
++fn check_same_file(file: &File, path: &Path) -> Result<()> {
++    use std::os::unix::fs::MetadataExt;
++    let (a, b) = (file.metadata()?, std::fs::metadata(path).with_context(|| format!("opening {}", path.display()))?);
++    if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
++        bail!("{} was replaced by another file meanwhile; run the command again", path.display());
++    }
++    Ok(())
++}
++
+ /// The compressed catalogue of the footer at `pos`, if those 40 bytes are a footer whose
+ /// catalogue ends exactly at `pos` and matches its checksum.
+ fn catalog_at(file: &File, pos: u64, strict: bool) -> Result<Option<Vec<u8>>> {
+@@ -1389,7 +1473,7 @@
+         Archive::open_quiet(path)?;
+         return Ok(Repair::FooterMended);
+     }
+-    let ar = Archive::open_quiet(path)?;
++    let ar = Archive::from_file(file.try_clone()?, path, None, false)?;
+     // left by a change that was killed; with the tail gone it names nothing
+     let _mark = TailMark(tail_mark_path(path));
+     if ar.trailing_bytes > 0 {
+@@ -1405,14 +1489,27 @@
+     /// the last complete footer before the end is used and a warning is printed.
+     pub fn open(path: &Path) -> Result<Archive> {
+         let ar = Self::open_quiet(path)?;
+-        if ar.trailing_bytes > 0 {
++        ar.warn_trailing(path);
++        Ok(ar)
++    }
++
++    /// [`Self::open`] for a command that then changes the archive: the side file of an
++    /// unfinished change is not used, so that a stale one cannot name an older state.
++    pub fn open_to_change(path: &Path) -> Result<Archive> {
++        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
++        let ar = Self::from_file(file, path, None, false)?;
++        ar.warn_trailing(path);
++        Ok(ar)
++    }
++
++    fn warn_trailing(&self, path: &Path) {
++        if self.trailing_bytes > 0 {
+             crate::progress::warn(format_args!(
+                 "{}: ignoring {} bytes after the last complete footer (an append that is running or was interrupted); `gcompress repair` removes them",
+                 path.display(),
+-                ar.trailing_bytes
++                self.trailing_bytes
+             ));
+         }
+-        Ok(ar)
+     }
+ 
+     /// [`Self::open`] without the warning; `trailing_bytes` tells whether there is a stale tail.
+@@ -1427,18 +1524,27 @@
+     /// archive or reads all of its genomes may use it.
+     pub fn open_only(path: &Path, accessions: &std::collections::HashSet<&str>) -> Result<Archive> {
+         let ar = Self::open_with(path, Some(accessions))?;
+-        if ar.trailing_bytes > 0 {
+-            crate::progress::warn(format_args!(
+-                "{}: ignoring {} bytes after the last complete footer (an append that is running or was interrupted); `gcompress repair` removes them",
+-                path.display(),
+-                ar.trailing_bytes
+-            ));
+-        }
++        ar.warn_trailing(path);
+         Ok(ar)
+     }
+ 
+     fn open_with(path: &Path, only: Option<&std::collections::HashSet<&str>>) -> Result<Archive> {
+-        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
++        for _ in 0..20 {
++            let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
++            let len = file.metadata()?.len();
++            match Self::from_file(file.try_clone()?, path, only, true) {
++                // cut back while it was read (a change that failed, or that removed the tail of
++                // one before it): what is left is a whole archive
++                Err(_) if file.metadata()?.len() < len => std::thread::sleep(std::time::Duration::from_millis(5)),
++                r => return r,
++            }
++        }
++        bail!("{} keeps changing while it is opened", path.display())
++    }
++
++    /// `use_mark`: find the footer in use through the side file of an unfinished change, if
++    /// there is one. A reader may; a writer, which cuts off what follows the footer, must not.
++    fn from_file(file: File, path: &Path, only: Option<&std::collections::HashSet<&str>>, use_mark: bool) -> Result<Archive> {
+         let real_len = file.metadata()?.len();
+         if real_len < 16 + FOOTER_LEN {
+             bail!("{} is too small to be a gcompress archive", path.display());
+@@ -1453,7 +1559,7 @@
+             None if damaged_final_magic(&file, real_len)? => {
+                 bail!("{}: the first bytes of the archive's last footer are damaged, though its catalogue is intact; `gcompress repair` mends them", path.display())
+             }
+-            None => match footer_from_mark(path, &file, real_len)? {
++            None => match if use_mark { footer_from_mark(path, &file, real_len)? } else { None } {
+                 Some(found) => found,
+                 None => find_last_footer(&file, real_len)?.context("archive footer missing (incomplete write?)")?,
+             },
+@@ -1483,8 +1589,16 @@
+         // archive leaves the superblock as it was
+         let mut ver = [0u8; 4];
+         file.read_exact_at(&mut ver, foot + 32)?;
++        let state = ArchiveState { end: foot + FOOTER_LEN, catalog_xxh3: xxh3_64(&cat) };
+         let format_version = u32::from_le_bytes(ver);
+-        Ok(Archive { file, catalog, file_len, trailing_bytes: real_len - file_len, catalog_bytes: cat.len() as u64, format_version, max_memory: None, lookups: AtomicU64::new(0), accession_index: Default::default(), partial: only.is_some() })
++        Ok(Archive { file, catalog, file_len, trailing_bytes: real_len - file_len, catalog_bytes: cat.len() as u64, format_version, max_memory: None, lookups: AtomicU64::new(0), accession_index: Default::default(), partial: only.is_some(), state })
++    }
++
++    /// The catalogue as it is stored.
++    fn stored_catalog(&self) -> Result<Vec<u8>> {
++        let mut z = vec![0u8; self.catalog_bytes as usize];
++        self.file.read_exact_at(&mut z, self.file_len - FOOTER_LEN - self.catalog_bytes)?;
++        Ok(z)
+     }
+ 
+     /// The subset of `genomes` whose accessions are not yet in the archive.
+@@ -2373,9 +2487,7 @@
+     if rows.is_empty() {
+         bail!("the genes table lists no genomes: nothing to add");
+     }
+-    let file = std::fs::OpenOptions::new().write(true).open(path).with_context(|| format!("opening {} for writing", path.display()))?;
+-    lock_exclusive(&file, path)?;
+-    let mut ar = Archive::open(path)?;
++    let (file, mut ar) = open_for_change(path)?;
+     ar.max_memory = max_memory;
+     let old_len = ar.file_len;
+     let cat = &ar.catalog;
+@@ -2416,7 +2528,7 @@
+         let accs: Vec<&str> = present.iter().take(10).map(|&id| cat.genomes[id as usize].accession.as_str()).collect();
+         bail!("{} genome{} already {} genes in set {} (use --replace): {}{}", present.len(), if present.len() == 1 { "" } else { "s" }, if present.len() == 1 { "has" } else { "have" }, opts.set, accs.join(", "), if present.len() > 10 { ", ..." } else { "" });
+     }
+-    let _mark = TailMark::new(path, old_len);
++    let _mark = TailMark::new(path, old_len)?;
+     if ar.trailing_bytes > 0 {
+         // left by an interrupted append
+         file.set_len(old_len)?;
+@@ -2575,7 +2687,7 @@
+         }
+         let verb = if present.is_empty() { "add" } else { "replace" };
+         cat.params = format!("{} | genes {verb} {} {}: {}", cat.params, opts.set, crate::timestamp::now_iso(), opts.source);
+-        let end = commit_catalog(&mut w, pos, &cat)?;
++        let end = commit_catalog(&mut w, pos, &cat, &ar)?;
+         sum.archive_bytes = end;
+         Ok(sum)
+     })();
+@@ -2597,9 +2709,7 @@
+ /// new catalogue after the current end. The blobs stay in the file, unused, until `compact`.
+ /// Returns the genomes whose genes were dropped.
+ pub fn drop_genes(path: &Path, set: &str, accessions: Option<&[String]>) -> Result<u64> {
+-    let file = std::fs::OpenOptions::new().write(true).open(path).with_context(|| format!("opening {} for writing", path.display()))?;
+-    lock_exclusive(&file, path)?;
+-    let ar = Archive::open(path)?;
++    let (file, ar) = open_for_change(path)?;
+     let old_len = ar.file_len;
+     let mut cat = ar.catalog.clone();
+     let si = cat.gene_sets.iter().position(|s| s.name == set).with_context(|| format!("the archive has no gene set {set}"))?;
+@@ -2632,7 +2742,7 @@
+             drop.len() as u64
+         }
+     };
+-    let _mark = TailMark::new(path, old_len);
++    let _mark = TailMark::new(path, old_len)?;
+     if ar.trailing_bytes > 0 {
+         file.set_len(old_len)?;
+     }
+@@ -2642,7 +2752,7 @@
+         let mut f = file.try_clone()?;
+         f.seek(SeekFrom::Start(old_len))?;
+         let mut w = BufWriter::new(f);
+-        commit_catalog(&mut w, old_len, &cat)?;
++        commit_catalog(&mut w, old_len, &cat, &ar)?;
+         Ok(())
+     })();
+     if let Err(e) = result {
+--- a/gcompress/src/catalog.rs
++++ b/gcompress/src/catalog.rs
+@@ -89,7 +89,31 @@
+ /// [`Catalog::to_stored`] is this over [`Catalog::sections`]; it is public so that tests can
+ /// store sections no writer would produce.
+ pub fn pack_sections(sections: &[(u8, u64, Vec<u8>)]) -> Result<Vec<u8>> {
+-    let packed: Vec<Vec<u8>> = sections.par_iter().map(|(_, _, raw)| zstd::bulk::compress(raw, SECTION_LEVEL)).collect::<std::io::Result<_>>()?;
++    pack_sections_after(sections, &[])
++}
++
++/// [`pack_sections`] for a catalogue that follows `previous` (as stored; empty for none): a
++/// section that has not changed is copied as it is stored, since decompressing it to compare is
++/// some hundred times faster than compressing it.
++fn pack_sections_after(sections: &[(u8, u64, Vec<u8>)], previous: &[u8]) -> Result<Vec<u8>> {
++    let old = stored_sections(previous).unwrap_or_default();
++    let mut nth: HashMap<u8, usize> = HashMap::new();
++    let same_place: Vec<Option<&[u8]>> = sections
++        .iter()
++        .map(|(kind, items, _)| {
++            let n = nth.entry(*kind).or_default();
++            *n += 1;
++            old.iter().filter(|o| o.0 == *kind).nth(*n - 1).filter(|o| o.1 == *items).map(|o| o.2)
++        })
++        .collect();
++    let packed: Vec<Vec<u8>> = sections
++        .par_iter()
++        .zip(same_place)
++        .map(|((_, _, raw), old)| match old {
++            Some(z) if unzstd(z).is_ok_and(|o| o == *raw) => Ok(z.to_vec()),
++            _ => zstd::bulk::compress(raw, SECTION_LEVEL),
++        })
++        .collect::<std::io::Result<_>>()?;
+     let mut w = Writer::new();
+     w.fixed(CATALOG_MAGIC);
+     w.u8(if sections.iter().any(|s| s.0 == SEC_GENES) {
+@@ -111,6 +135,17 @@
+     Ok(w.buf)
+ }
+ 
++/// The sections of a stored catalogue, version 3 or later: kind, entries, stored bytes.
++fn stored_sections(data: &[u8]) -> Result<Vec<(u8, u64, &[u8])>> {
++    let mut r = Reader::new(data);
++    if r.fixed(4)? != CATALOG_MAGIC || !(CATALOG_VERSION..=CATALOG_VERSION_GENES).contains(&r.u8()?) {
++        bail!("not a sectioned catalogue");
++    }
++    let n = r.count(3)?;
++    let table: Vec<(u8, u64, u64)> = (0..n).map(|_| Ok((r.u8()?, r.uvar()?, r.uvar()?))).collect::<Result<_>>()?;
++    table.into_iter().map(|(kind, items, len)| Ok((kind, items, r.fixed(usize::try_from(len)?)?))).collect()
++}
++
+ /// The gene set directory, stored as `z` with `items` sets, of a catalogue of `n_packs` packs.
+ fn read_gene_dir(items: u64, z: &[u8], n_packs: usize) -> Result<Vec<GeneSet>> {
+     let raw = unzstd(z)?;
+@@ -152,6 +187,11 @@
+         pack_sections(&self.sections())
+     }
+ 
++    /// [`Self::to_stored`] for a change to an archive whose catalogue is stored as `previous`.
++    pub fn to_stored_after(&self, previous: &[u8]) -> Result<Vec<u8>> {
++        pack_sections_after(&self.sections(), previous)
++    }
++
+     /// The sections of the stored catalogue before compression, as (kind, entries, bytes).
+     pub fn sections(&self) -> Vec<(u8, u64, Vec<u8>)> {
+         let mut sections: Vec<(u8, u64, Vec<u8>)> = Vec::new();
+--- a/gcompress/src/cleanup.rs
++++ b/gcompress/src/cleanup.rs
+@@ -34,6 +34,9 @@
+ #[cfg(unix)]
+ pub fn on_signals() {
+     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
++    // a write past `ulimit -f` then fails with EFBIG, which cleans up, where the signal's
++    // default would kill the process
++    let _ = signal_hook::flag::register(signal_hook::consts::SIGXFSZ, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+     let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP]) else { return };
+     let _ = std::thread::Builder::new().name("gcompress-signals".into()).spawn(move || {
+         if let Some(sig) = signals.forever().next() {
+--- a/gcompress/src/main.rs
++++ b/gcompress/src/main.rs
+@@ -675,6 +675,13 @@
+     Ok(std::mem::ManuallyDrop::new(Arc::new(ar)))
+ }
+ 
++/// [`open_archive`] for a command that changes the archive (see [`Archive::open_to_change`]).
++fn open_to_change(path: &std::path::Path) -> Result<std::mem::ManuallyDrop<Arc<Archive>>> {
++    let mut ar = Archive::open_to_change(path)?;
++    ar.max_memory = max_memory();
++    Ok(std::mem::ManuallyDrop::new(Arc::new(ar)))
++}
++
+ /// The accessions of a selection made only of `--genome` and `--list` (not `--list -`, which
+ /// can be read once only), normalised; `None` for any other selection.
+ fn accessions_only(sel: &Selection) -> Result<Option<Vec<String>>> {
+@@ -924,17 +931,14 @@
+     for (i, name) in STREAM_NAMES.iter().enumerate() {
+         info!(" - stream {:4}: {:>15} -> {:>13} bytes", name, s.stream_raw[i], s.stream_comp[i]);
+     }
+-    // the genomes left out by --keep-going: their genes too, and a genome table to append them
+-    let left_out: std::collections::HashSet<&str> = s.failed.iter().map(|&(gi, _)| gcompress::catalog::normalize_accession(&genomes[gi].accession)).collect();
+-    if let (Some((set, file)), Some(mut rows)) = (&a.genes, gene_rows) {
+-        rows.retain(|r| !left_out.contains(gcompress::catalog::normalize_accession(&r.accession)));
+-        add_genes_from(&a.output, set, file, &rows, a.gene_scores.then_some(true), false, None, gcompress::genes::PROFILE_PRODIGAL, false)
+-            .with_context(|| format!("{} was built, without genes; `gcompress genes add` can add them once they fit", a.output.display()))?;
++    let mut list = a.output.as_os_str().to_owned();
++    list.push(".failed.tsv");
++    let list = PathBuf::from(list);
++    if a.keep_going && s.failed.is_empty() {
++        // from an earlier build of this archive
++        let _ = std::fs::remove_file(&list);
+     }
+     if !s.failed.is_empty() {
+-        let mut list = a.output.as_os_str().to_owned();
+-        list.push(".failed.tsv");
+-        let list = PathBuf::from(list);
+         let mut text = String::new();
+         for (k, &(gi, ref why)) in s.failed.iter().enumerate() {
+             let g = &genomes[gi];
+@@ -947,6 +951,15 @@
+             warn!("... and {} more left out.", commas((s.failed.len() - gcompress::catalog::MISSES_SHOWN) as u64));
+         }
+         std::fs::write(&list, text).with_context(|| format!("writing {}", list.display()))?;
++    }
++    // the genomes left out by --keep-going: their genes too, and a genome table to append them
++    let left_out: std::collections::HashSet<&str> = s.failed.iter().map(|&(gi, _)| gcompress::catalog::normalize_accession(&genomes[gi].accession)).collect();
++    if let (Some((set, file)), Some(mut rows)) = (&a.genes, gene_rows) {
++        rows.retain(|r| !left_out.contains(gcompress::catalog::normalize_accession(&r.accession)));
++        add_genes_from(&a.output, set, file, &rows, a.gene_scores.then_some(true), false, None, gcompress::genes::PROFILE_PRODIGAL, false)
++            .with_context(|| format!("{} was built, without genes; `gcompress genes add` can add them once they fit", a.output.display()))?;
++    }
++    if !s.failed.is_empty() {
+         bail!(
+             "{} could not be read and {} left out of {} (--keep-going); they are listed in {}, which `gcompress append {} -g {}` takes once their files are fixed",
+             plural(s.failed.len() as u64, "genome", "genomes"),
+@@ -1335,7 +1348,8 @@
+     let (decoded, written) = std::thread::scope(|s| {
+         let complete = &complete;
+         let writer = s.spawn(move || -> std::io::Result<()> {
+-            const ZEROS: [u8; tar::RECORD as usize] = [0; tar::RECORD as usize];
++            // the end of a stream takes up to a record and a block (see `tar::trailer`)
++            const ZEROS: [u8; tar::RECORD as usize + tar::BLOCK] = [0; tar::RECORD as usize + tar::BLOCK];
+             let mut out = std::io::stdout().lock();
+             let mut n = 0u64;
+             for (head, body) in rx {
+@@ -1820,7 +1834,7 @@
+     use gcompress::archive::{append_archive, AppendOptions};
+     let t0 = Instant::now();
+     gcompress::table::check_table_name(&a.name)?;
+-    let ar = open_archive(&a.archive)?;
++    let ar = open_to_change(&a.archive)?;
+     let existing = ar.catalog.tables.iter().find(|t| t.name == a.name).cloned();
+     if existing.is_some() && !a.replace && !a.merge {
+         bail!("the archive already has a table {}; use --replace or --merge", a.name);
+@@ -1847,7 +1861,7 @@
+         (Some(_), false) => "replace",
+     };
+     let params = format!("table {verb} {}", a.name);
+-    let s = append_archive(&a.archive, &[], &[], &[], &BuildOptions { params, ..Default::default() }, &AppendOptions { tables: vec![t], ..Default::default() })?;
++    let s = append_archive(&a.archive, &[], &[], &[], &BuildOptions { params, ..Default::default() }, &AppendOptions { tables: vec![t], base: Some(ar.state), ..Default::default() })?;
+     info!("Stored table {} in {}: {:.3} -> {:.3} GB in {:.1} s.", a.name, a.archive.display(), s.old_bytes as f64 / 1e9, s.build.archive_bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
+     if existing.is_some() {
+         info!("The table it replaces is still in the file, unused; `gcompress compact` reclaims the space.");
+@@ -1857,7 +1871,7 @@
+ 
+ fn cmd_table_drop(a: TableDropArgs) -> Result<()> {
+     use gcompress::archive::{append_archive, AppendOptions};
+-    let ar = open_archive(&a.archive)?;
++    let ar = open_to_change(&a.archive)?;
+     find_table(&ar, &a.name)?;
+     let params = format!("table drop {}", a.name);
+     append_archive(&a.archive, &[], &[], &[], &BuildOptions { params, ..Default::default() }, &AppendOptions { drop_tables: vec![a.name.clone()], ..Default::default() })?;
+@@ -2756,7 +2770,7 @@
+         info!("Reading genome table from file.");
+     }
+     let all = a.genomes.as_ref().map(|p| read_genomes_tsv(p)).transpose()?.unwrap_or_default();
+-    let ar = open_archive(&a.archive)?;
++    let ar = open_to_change(&a.archive)?;
+     let retaxonomy: HashMap<String, String> =
+         all.iter().map(|g| (gcompress::catalog::normalize_accession(&g.accession).to_string(), g.taxonomy.clone())).collect();
+     let mut remove: Vec<String> = Vec::new();
+@@ -2788,6 +2802,23 @@
+     // a genome that an earlier append removed is still in its pack: if the input has the same
+     // content it is listed again and not encoded a second time
+     let (restore, fresh) = ar.restorable(fresh)?;
++    // a restored genome has its genes again: they are not stored twice, and must not fail the
++    // genes of the other genomes once the append is written
++    let gene_rows = match (&a.genes, gene_rows) {
++        (Some((set, _)), Some(mut rows)) if !restore.is_empty() => {
++            if let Some(s) = ar.catalog.gene_sets.iter().find(|s| &s.name == set) {
++                let located = s.locate();
++                let back: HashSet<&str> = restore.iter().filter(|r| located.contains_key(&(r.entry.pack, r.entry.index))).map(|r| r.entry.accession.as_str()).collect();
++                let before = rows.len();
++                rows.retain(|r| !back.contains(gcompress::catalog::normalize_accession(&r.accession)));
++                if rows.len() < before {
++                    info!("{} restored genomes have their genes in set {set} again; the genes given for them are not used (`gcompress genes add --replace` replaces them).", commas((before - rows.len()) as u64));
++                }
++            }
++            Some(rows).filter(|r| !r.is_empty())
++        }
++        (_, rows) => rows,
++    };
+     let order = a.order.as_ref().map(|p| read_order(p)).transpose()?;
+     let representatives: std::collections::HashSet<String> =
+         a.representatives.as_ref().map(|p| read_accessions(p)).transpose()?.unwrap_or_default().into_iter().collect();
+@@ -2815,6 +2846,7 @@
+         }
+     }
+     let first_new_pack = ar.catalog.packs.len();
++    let base = ar.state;
+     // the append opens the archive itself; this copy of the catalogue is no longer needed
+     drop(std::mem::ManuallyDrop::into_inner(ar));
+     let est: u64 = fresh.iter().map(|g| g.est_bases).sum();
+@@ -2836,7 +2868,7 @@
+     let params = format!("min_pack_bases={} max_pack_bases={} seq_codec=gseq anchors={} {:?}{reps}", a.min_pack_bases, a.max_pack_bases, a.anchors, codec.gseq);
+     check_pack_sizes(&fresh, &packs, &[])?;
+     let table_rows: Vec<(String, u64)> = tables.iter().map(|t| (t.entry.name.clone(), t.entry.rows)).collect();
+-    let aopts = AppendOptions { remove, retaxonomy, restore, tables, drop_tables: Vec::new() };
++    let aopts = AppendOptions { remove, retaxonomy, restore, tables, drop_tables: Vec::new(), base: Some(base) };
+     let warn_not_found = |s: &gcompress::archive::AppendSummary| {
+         if !s.not_found.is_empty() {
+             let shown: Vec<&str> = s.not_found.iter().take(10).map(|a| a.as_str()).collect();

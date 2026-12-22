@@ -1,0 +1,66 @@
+--- ../src.orig/plan.rs	2026-12-22 09:46:16.265368814 +1000
++++ src/plan.rs	2026-12-22 09:56:00.054807852 +1000
+@@ -206,10 +206,17 @@
+ pub fn read_accessions(path: &Path) -> Result<Vec<String>> {
+     let f: Box<dyn std::io::Read> = if path.as_os_str() == "-" { Box::new(std::io::stdin()) } else { Box::new(std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?) };
+     let mut out = Vec::new();
++    let mut first = true;
+     for line in BufReader::new(f).lines() {
+         let line = line.with_context(|| format!("reading {}", path.display()))?;
+         let a = line.split('\t').next().unwrap_or("").trim();
++        // the header row of a table (`list --long`, GTDB's metadata) is not an accession
++        if first && a.eq_ignore_ascii_case("accession") {
++            first = false;
++            continue;
++        }
+         if !a.is_empty() && !a.starts_with('#') {
++            first = false;
+             out.push(crate::catalog::normalize_accession(a).to_string());
+         }
+     }
+--- ../src.orig/archive.rs	2026-12-22 09:46:16.264368815 +1000
++++ src/archive.rs	2026-12-22 09:56:00.054807852 +1000
+@@ -83,7 +83,8 @@
+ pub fn input_compression(head: &[u8]) -> InputCompression {
+     if head.starts_with(&[0x1f, 0x8b]) {
+         InputCompression::Gzip
+-    } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
++    } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) || (head.len() >= 4 && head[0] & 0xf0 == 0x50 && head[1..4] == [0x2a, 0x4d, 0x18]) {
++        // a frame, or a skippable frame before it (pzstd writes one first)
+         InputCompression::Zstd
+     } else if head.starts_with(b"BZh") {
+         InputCompression::Unsupported("bzip2")
+--- ../main.pipes.rs	2026-12-22 09:56:00.037807849 +1000
++++ src/main.rs	2026-12-22 09:56:00.055807853 +1000
+@@ -1597,15 +1597,21 @@
+     let tables = a.columns.iter().any(|n| !CATALOG_COLUMNS.iter().any(|c| c.0 == n.trim()));
+     let ar = open_archive_for(&a.archive, if tables { None } else { accessions_only(&a.sel)? }, false)?;
+     let (ids, n_missing) = select(&ar, &a.sel, true)?;
++    // what was found is listed, as `extract` writes it, and the exit status tells of the rest
++    list_genomes(&ar, &a, ids)?;
+     if n_missing > 0 {
+         bail!("{n_missing} requested taxa or accessions not found in the archive");
+     }
++    Ok(())
++}
++
++fn list_genomes(ar: &std::mem::ManuallyDrop<Arc<Archive>>, a: &ListArgs, ids: Vec<u32>) -> Result<()> {
+     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+     if a.contigs {
+         if !a.no_header {
+             writeln!(out, "accession\tcontig\tlength\tdescription")?;
+         }
+-        return list_contigs(&ar, &ids, &mut out);
++        return list_contigs(ar, &ids, &mut out);
+     }
+     let names: Vec<String> = match (a.long, a.columns.is_empty()) {
+         (true, _) => ["accession", "pack", "fasta_bytes", "contigs", "bases", "taxonomy"].map(String::from).to_vec(),
+@@ -1620,7 +1626,7 @@
+     };
+     // the tables are read only when a column of theirs is asked for
+     let catalog_only = names.iter().all(|n| CATALOG_COLUMNS.iter().any(|c| c.0 == n));
+-    let view = if catalog_only { GenomeView::catalog_only(Arc::clone(&ar)) } else { GenomeView::new(Arc::clone(&ar))? };
++    let view = if catalog_only { GenomeView::catalog_only(Arc::clone(ar)) } else { GenomeView::new(Arc::clone(ar))? };
+     let cols: Vec<ViewColumn> = names.iter().map(|n| view.find(n).ok_or_else(|| unknown_column(n, &view.closest(n)))).collect::<Result<_>>()?;
+     view.preload(&cols)?;
+     if !a.no_header {

@@ -1452,3 +1452,393 @@ fn the_side_file_of_an_unfinished_change() {
     assert!(!Path::new(&mark).exists());
     assert_eq!(std::fs::metadata(&archive).unwrap().len(), end);
 }
+
+/// Third review, B53: a tar stream ends properly whatever its length. The end can take up to a
+/// record and a block, which one length in twenty needs.
+#[test]
+fn tar_streams_of_every_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let mut seed = 7u64;
+    let mut table = String::new();
+    let mut expected = BTreeMap::new();
+    for i in 0..20 {
+        let acc = format!("GCF_{i:09}.1");
+        let mut data = b">c\n".to_vec();
+        data.extend(random_seq(512 * i + 100, &mut seed));
+        data.push(b'\n');
+        std::fs::write(p(&format!("{acc}.fna")), &data).unwrap();
+        table += &format!("{acc}\t{}\t{}\n", p(&format!("{acc}.fna")), TAXA[0]);
+        expected.insert(format!("{acc}.fna"), data);
+    }
+    std::fs::write(p("g.tsv"), table).unwrap();
+    ok(&["build", "-g", &p("g.tsv"), "-o", &p("a.gcz"), "-q"]);
+    for (name, data) in &expected {
+        let t = ok(&["extract", &p("a.gcz"), "--genome", name.trim_end_matches(".fna"), "--tar", "-q"]);
+        assert!(t.len().is_multiple_of(10240) && t.ends_with(&[0; 1024]), "{name}: {}", t.len());
+        assert_eq!(&untar(&t)[name], data, "{name}");
+    }
+}
+
+/// Third review, B49: an old side file never makes a change or `repair` cut off committed
+/// genomes, whichever name the archive is reached by, and one that cannot be replaced stops the
+/// change.
+#[test]
+fn a_stale_side_file_loses_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    write_genomes(d, 0..6, "old.tsv");
+    write_genomes(d, 0..12, "all.tsv");
+    let (real, link) = (p("real.gcz"), p("link.gcz"));
+    ok(&["build", "-g", &p("old.tsv"), "-o", &real, "-q"]);
+    std::os::unix::fs::symlink("real.gcz", &link).unwrap();
+    let old_end = std::fs::metadata(&real).unwrap().len();
+    ok(&["append", &link, "-g", &p("all.tsv"), "-q"]);
+    let committed = std::fs::read(&real).unwrap();
+    std::fs::write(p("t.tsv"), "accession\tx\nGCF_000000001.1\t1\n").unwrap();
+    for name in [&real, &link] {
+        for change in [vec!["repair", name], vec!["table", "add", name, "t", &p("t.tsv"), "-q"]] {
+            // an append before the last one was killed, and so was one after it
+            let mut damaged = committed.clone();
+            damaged.extend_from_slice(&[7; 5000]);
+            std::fs::write(&real, &damaged).unwrap();
+            for mark in [&real, &link] {
+                std::fs::write(format!("{mark}.appending"), format!("{old_end}\n")).unwrap();
+            }
+            ok(&change);
+            assert_eq!(text_of(&["list", name, "-q"]).lines().count(), 12, "{change:?}");
+            ok(&["verify", name, "-q"]);
+        }
+    }
+    // a side file that can be neither replaced nor removed (here: a directory of its name)
+    let mark = format!("{real}.appending");
+    let _ = std::fs::remove_file(&mark);
+    std::fs::create_dir(&mark).unwrap();
+    std::fs::write(&real, &committed).unwrap();
+    fails(&["table", "add", &real, "t", &p("t.tsv"), "-q"], "neither replaced nor removed");
+    assert!(std::fs::read(&real).unwrap() == committed);
+}
+
+/// Third review, B52 and B67: tables and genes of genomes that were left out, or restored.
+#[test]
+fn left_out_and_restored_genomes_with_tables_and_genes() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let genomes = write_genomes(d, 0..6, "g.tsv");
+    let mut meta = String::from("accession\tx\n");
+    genomes.keys().enumerate().for_each(|(i, a)| meta += &format!("{a}\t{i}\n"));
+    std::fs::write(p("m.tsv"), &meta).unwrap();
+    std::fs::rename(p("GCF_000000003.1.fna"), p("away")).unwrap();
+    let kept = p("kept.gcz");
+    let out = gcompress(&["build", "-g", &p("g.tsv"), "-o", &kept, "--keep-going", "--table", &format!("m={}", p("m.tsv")), "-q"]);
+    assert_eq!(out.status.code(), Some(1));
+    ok(&["verify", &kept, "-q"]);
+    assert_eq!(text_of(&["sql", &kept, "SELECT count(*), sum(x) FROM m", "--no-header", "-q"]).trim(), "5\t12");
+    // the list of an earlier build goes once nothing is left out
+    std::fs::rename(p("away"), p("GCF_000000003.1.fna")).unwrap();
+    assert!(d.join("kept.gcz.failed.tsv").exists());
+    ok(&["build", "-g", &p("g.tsv"), "-o", &kept, "--keep-going", "--force", "-q"]);
+    assert!(!d.join("kept.gcz.failed.tsv").exists());
+
+    let archive = p("a.gcz");
+    ok(&["build", "-g", &p("g.tsv"), "-o", &archive, "-q"]);
+    // Prodigal-like genes are long to write by hand: take the genome that has them
+    let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/genes_input");
+    let acc = "GCF_037287565.1";
+    let file = |ext: &str| input.join(format!("{acc}.{ext}.gz")).to_str().unwrap().to_string();
+    let (one, two) = (acc.to_string(), "GCF_037287566.1");
+    std::fs::write(p("one.tsv"), format!("{one}\t{}\t{}\n", file("fna"), TAXA[0])).unwrap();
+    std::fs::write(p("two.tsv"), format!("{one}\t{0}\t{1}\n{two}\t{0}\t{1}\n", file("fna"), TAXA[0])).unwrap();
+    std::fs::write(p("genes1.tsv"), format!("{one}\t{}\n", file("gff"))).unwrap();
+    std::fs::write(p("genes2.tsv"), format!("{one}\t{0}\n{two}\t{0}\n", file("gff"))).unwrap();
+    ok(&["append", &archive, "-g", &p("one.tsv"), "--genes", &format!("prodigal={}", p("genes1.tsv")), "-q"]);
+    std::fs::write(p("remove"), &one).unwrap();
+    ok(&["append", &archive, "--remove", &p("remove"), "-q"]);
+    ok(&["append", &archive, "-g", &p("two.tsv"), "--genes", &format!("prodigal={}", p("genes2.tsv")), "-q"]);
+    let n = text_of(&["list", &archive, "--genome", &one, "--genome", two, "--columns", "genes", "--no-header", "-q"]);
+    let n: Vec<&str> = n.lines().collect();
+    assert!(n.len() == 2 && n[0] == n[1] && n[0].parse::<u32>().unwrap() > 0, "{n:?}");
+}
+
+/// Third review, B55, B72 and U18: a list from a pipe is read once, an empty selection is an
+/// error, a header row is not an accession, and `list` prints what it found.
+#[test]
+fn lists_from_pipes_and_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    write_genomes(d, 0..6, "g.tsv");
+    let archive = p("a.gcz");
+    ok(&["build", "-g", &p("g.tsv"), "-o", &archive, "-q"]);
+    let piped = |args: &[&str], text: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_gcompress")).args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        std::io::Write::write_all(&mut c.stdin.take().unwrap(), text.as_bytes()).unwrap();
+        c.wait_with_output().unwrap()
+    };
+    let two = "GCF_000000001.1\nGCF_000000004.1\n";
+    for list in ["-", "/dev/stdin"] {
+        let out = piped(&["list", &archive, "--list", list, "-q"], two);
+        assert!(out.status.success() && out.stdout == two.as_bytes(), "{list}: {}", String::from_utf8_lossy(&out.stderr));
+        let out = piped(&["extract", &archive, "--regions", list, "-q"], "GCF_000000001.1:ctg1:1-10\n");
+        assert!(out.status.success() && out.stdout.starts_with(b">"), "{list}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(!piped(&["list", &archive, "--list", list, "-q"], "").status.success());
+    }
+    fails(&["extract", &archive, "--genome", "", "--null", "-q"], "the accession is empty");
+    std::fs::write(p("long.tsv"), ok(&["list", &archive, "--long", "-q"])).unwrap();
+    assert_eq!(text_of(&["list", &archive, "--list", &p("long.tsv"), "-q"]).lines().count(), 6);
+    let out = gcompress(&["list", &archive, "--genome", "GCF_000000002.1", "--genome", "GCF_999999999.1", "-q"]);
+    assert!(out.status.code() == Some(1) && out.stdout == b"GCF_000000002.1\n");
+    let out = gcompress(&["list", &archive, "--genome", "GCF_999999999.1", "--long", "-q"]);
+    assert!(out.status.code() == Some(1) && out.stdout.is_empty());
+}
+
+/// Third review, B50, B56, B57, B61, B66 and B71: tables.
+#[test]
+fn tables_third_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let genomes = write_genomes(d, 0..6, "g.tsv");
+    let archive = p("a.gcz");
+    ok(&["build", "-g", &p("g.tsv"), "-o", &archive, "-q"]);
+    let long = "x".repeat(1_200_000);
+    let mut t = String::from("accession\tcompp\trowid\tphone\tnote\n");
+    for (i, a) in genomes.keys().enumerate() {
+        t += &format!("{a}\t{}\t{}\t+4512345{i}\t{}\n", 90 + i, 6 - i, if i == 2 { &long } else { "short" });
+    }
+    std::fs::write(p("m.tsv"), &t).unwrap();
+    ok(&["table", "add", &archive, "m", &p("m.tsv"), "-q"]);
+    // B50: an output that is an input, by any name
+    let before = std::fs::read(&archive).unwrap();
+    std::os::unix::fs::symlink(&archive, p("link")).unwrap();
+    for out in [&archive, &p("link")] {
+        fails(&["table", "export", &archive, "m", "-o", out, "-q"], "is the archive itself");
+    }
+    assert!(std::fs::read(&archive).unwrap() == before);
+    let table = std::fs::read(p("g.tsv")).unwrap();
+    fails(&["order", "-g", &p("g.tsv"), "-o", &p("g.tsv"), "-q"], "the output is an input too");
+    assert!(std::fs::read(p("g.tsv")).unwrap() == table);
+    // the table comes back as it was (its rows in the archive's order), the plus signs too
+    let sorted = |t: &str| t.lines().map(String::from).collect::<std::collections::BTreeSet<_>>();
+    assert!(sorted(&text_of(&["table", "export", &archive, "m", "-q"])) == sorted(&t));
+    // B56: a misspelt column is an error in double quotes too
+    let where_ = |w: &str| text_of(&["list", &archive, "--where", w, "-q"]).lines().count();
+    assert_eq!(where_("\"compp\" >= 95"), 1);
+    fails(&["list", &archive, "--where", "\"comp\" >= 95", "-q"], "did you mean compp?");
+    // B61: a column named rowid is only a column
+    assert_eq!(text_of(&["list", &archive, "--where", "compp = 90", "-q"]), "GCF_000000000.1\n");
+    // B71: a long value also fits a table of one row
+    ok(&["subset", &archive, "--genome", "GCF_000000002.1", "-o", &p("s.gcz"), "-q"]);
+    ok(&["verify", &p("s.gcz"), "-q"]);
+    // B57: --merge keeps the values of columns the new file lacks
+    std::fs::write(p("z.tsv"), "accession\tz\tcompp\nGCF_000000001.1\t5\t10\n").unwrap();
+    ok(&["table", "add", &archive, "m", &p("z.tsv"), "--merge", "-q"]);
+    assert_eq!(text_of(&["sql", &archive, "SELECT compp, z, phone, note FROM m WHERE accession = 'GCF_000000001.1'", "--no-header", "-q"]), "10\t5\t+45123451\tshort\n");
+    assert_eq!(text_of(&["sql", &archive, "SELECT count(z), count(compp), count(phone) FROM m", "--no-header", "-q"]), "1\t6\t6\n");
+    // B66: an open quote is reported by its record, without splitting it again at every line
+    let mut csv = String::from("accession,a\nx,1\ny,\"open\n");
+    (0..100_000).for_each(|i| csv += &format!("GCF_{i:09}.1,2\n"));
+    std::fs::write(p("bad.csv"), csv).unwrap();
+    fails(&["table", "add", &archive, "c", &p("bad.csv"), "-q"], "the record of line 3: a quoted field is not closed");
+}
+
+/// Third review, B65 and E14: a zstd file that starts with a skippable frame (pzstd), and gzip
+/// output, which any gzip reader takes.
+#[test]
+fn pzstd_input_and_gzip_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let genomes = write_genomes(d, 0..3, "g.tsv");
+    let first = &genomes["GCF_000000000.1"];
+    let mut z = vec![0x50, 0x2a, 0x4d, 0x18, 4, 0, 0, 0, 0, 0, 0, 0];
+    z.extend(zstd::bulk::compress(first, 3).unwrap());
+    std::fs::write(p("GCF_000000000.1.fna"), z).unwrap();
+    // many short contigs: left to zlib
+    let many: Vec<u8> = first.chunks(500).filter(|c| !c.contains(&b'>')).flat_map(|c| [b">a contig with a long name\n", c, b"\n"].concat()).collect();
+    std::fs::write(p("GCF_000000001.1.fna"), &many).unwrap();
+    let archive = p("a.gcz");
+    ok(&["build", "-g", &p("g.tsv"), "-o", &archive, "-q"]);
+    let out = p("out");
+    ok(&["extract", &archive, "--all", "--gzip", "6", "-O", &out, "-q"]);
+    let read = |n: usize| gunzip(Path::new(&format!("{out}/GCF_{n:09}.1.fna.gz")));
+    assert!(&read(0) == first && read(1) == many && read(2) == genomes["GCF_000000002.1"]);
+    for acc in genomes.keys() {
+        let mut text = Vec::new();
+        flate2::read::MultiGzDecoder::new(&ok(&["extract", &archive, "--genome", acc, "--gzip", "1", "-c", "-q"])[..]).read_to_end(&mut text).unwrap();
+        assert!(text == ok(&["extract", &archive, "--genome", acc, "-c", "-q"]), "{acc}");
+    }
+}
+
+/// Third review, B58, B59, B62 and B63: GFF files that would give wrong genes, and gCompress's
+/// own files added again.
+#[test]
+fn gff_files_third_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    // six genes with TGA inside, which table 4 reads as W; one across the origin
+    let gene = format!("ATG{}TGA{}TAA", "GCTAAA".repeat(8), "GGTCTT".repeat(8));
+    let split = format!("ATG{}TAA", "GCAAAC".repeat(10));
+    let (head, tail) = split.split_at(30);
+    let mut seq = format!("{tail}CC");
+    let mut gff = String::from("##gff-version 3\n");
+    for i in 0..6 {
+        gff += &format!("c1\tX\tCDS\t{}\t{}\t.\t+\t0\tID=g{i};locus_tag=T_{i}\n", seq.len() + 1, seq.len() + gene.len());
+        seq += &gene;
+        seq += "CC";
+    }
+    seq += head;
+    let acc = "GCF_000000001.1";
+    std::fs::write(p("g.fna"), format!(">c1\n{seq}\n")).unwrap();
+    std::fs::write(p("g.tsv"), format!("{acc}\t{}\t{}\n", p("g.fna"), TAXA[0])).unwrap();
+    let archive = p("a.gcz");
+    ok(&["build", "-g", &p("g.tsv"), "-o", &archive, "-q"]);
+    let add = |set: &str, gff: &str, table: u32| {
+        std::fs::write(p("x.gff"), gff).unwrap();
+        std::fs::write(p("genes.tsv"), format!("{acc}\t{}\t{table}\n", p("x.gff"))).unwrap();
+        let o = gcompress(&["genes", "add", &archive, set, &p("genes.tsv"), "--profile", "gff", "-q"]);
+        (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let (done, e) = add("wrong", &gff, 11);
+    assert!(!done && e.contains("6 of 6 CDS have stop codons of translation table 11 inside them"), "{e}");
+    let (done, e) = add("right", &gff, 4);
+    assert!(done, "{e}");
+    // across the origin
+    let n = seq.len();
+    let two = format!("{gff}c1\tX\tCDS\t{}\t{n}\t.\t+\t0\tID=o\nc1\tX\tCDS\t1\t{}\t.\t+\t0\tID=o\n", n - 29, tail.len());
+    let (done, e) = add("two", &two, 4);
+    assert!(!done && e.contains("crosses the origin"), "{e}");
+    let one = format!("{gff}c1\tX\tCDS\t{}\t{}\t.\t+\t0\tID=o\n", n - 29, n + tail.len());
+    let (done, e) = add("one", &one, 4);
+    assert!(done, "{e}");
+    let faa = text_of(&["extract", &archive, "--all", "--set", "one", "--files", "proteins", "-c", "-q"]);
+    assert!(faa.replace('\n', "").ends_with(&format!("M{}*", "AN".repeat(10))), "{faa}");
+    // two genes of one ID are not one gene in two parts
+    let (done, e) = add("shared", &gff.replace("ID=g1;", "ID=g0;"), 4);
+    assert!(!done && e.contains("2 lines share this ID, and each is a complete gene"), "{e}");
+    // an ID used again elsewhere in the genome
+    let (done, e) = add("strands", &gff.replace("+\t0\tID=g1;", "-\t0\tID=g0;"), 4);
+    assert!(!done && e.contains("CDS g0 at") && e.contains("this ID is used again on the other strand"), "{e}");
+    // B69: genes that add up to far more than the genome
+    let line = gff.lines().nth(1).unwrap();
+    let many: String = (0..12_000).map(|i| line.replace("ID=g0;locus_tag=T_0", &format!("ID=h{i}\n"))).collect();
+    let (done, e) = add("many", &format!("##gff-version 3\n{many}"), 4);
+    assert!(!done && e.contains("more than 16 times"), "{e}");
+    // proteins of another genome are stored, with a warning
+    let right = text_of(&["extract", &archive, "--all", "--set", "right", "--files", "proteins", "-c", "-q"]);
+    std::fs::write(p("x.gff"), &gff).unwrap();
+    for (set, faa, warned) in [("own", right.clone(), false), ("other", right.replace("AK", "WC").replace("GL", "PH"), true)] {
+        std::fs::write(p("x.faa"), faa).unwrap();
+        std::fs::write(p("genes.tsv"), format!("{acc}\t{}\t4\t\t{}\n", p("x.gff"), p("x.faa"))).unwrap();
+        let o = gcompress(&["genes", "add", &archive, set, &p("genes.tsv"), "--profile", "gff"]);
+        let e = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success() && e.contains("Are they files of another genome?") == warned, "{e}");
+    }
+    // a line that is not a feature
+    let (done, e) = add("columns", &gff.replace("locus_tag=T_2\n", "locus_tag=T_2\t\n"), 4);
+    assert!(!done && e.contains("10 tab-separated columns"), "{e}");
+
+    // two genomes may use the same names: the IDs are told apart by genome, and a stream of
+    // both warns unless the names are tagged. Within a genome an ID is used once
+    let mut rows = [String::new(), String::new(), String::new()];
+    for n in 1..=2 {
+        let (acc, gene) = (format!("GCF_00000000{n}.1"), format!("ATG{}TAA", ["GCTAAA", "GGTCTT"][n - 1].repeat(9)));
+        std::fs::write(p(&format!("n{n}.fna")), format!(">contig_1\n{gene}\n>contig_2\n{gene}\n")).unwrap();
+        rows[0] += &format!("{acc}\t{}\t{}\n", p(&format!("n{n}.fna")), TAXA[0]);
+        for (k, ids) in [["contig_1_1", "contig_2_1"], ["gene_1", "gene_1"]].iter().enumerate() {
+            let f = p(&format!("n{n}_{k}.gff"));
+            std::fs::write(&f, format!("##gff-version 3\ncontig_1\tX\tCDS\t1\t{0}\t.\t+\t0\tID={1}\ncontig_2\tX\tCDS\t1\t{0}\t.\t+\t0\tID={2}\n", gene.len(), ids[0], ids[1])).unwrap();
+            rows[k + 1] += &format!("{acc}\t{f}\t11\n");
+        }
+    }
+    for (n, r) in ["n.tsv", "same.tsv", "reused.tsv"].iter().zip(&rows) {
+        std::fs::write(p(n), r).unwrap();
+    }
+    let two = p("two.gcz");
+    ok(&["build", "-g", &p("n.tsv"), "-o", &two, "-q"]);
+    ok(&["genes", "add", &two, "s", &p("same.tsv"), "--profile", "gff", "-q"]);
+    fails(&["genes", "add", &two, "r", &p("reused.tsv"), "--profile", "gff", "-q"], "CDS gene_1 at 1..60: this ID is used again on another sequence (contig_1 and contig_2)");
+    let stream = |args: &[&str]| {
+        let o = gcompress(&[&["extract", &two, "-c", "--files", "proteins"], args].concat());
+        assert!(o.status.success());
+        let names: std::collections::BTreeSet<String> = String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.starts_with('>')).map(|l| l.split(' ').next().unwrap().to_string()).collect();
+        (String::from_utf8_lossy(&o.stderr).contains("may occur in more than one of them"), names.len())
+    };
+    assert_eq!(stream(&["--all"]), (true, 2));
+    assert_eq!(stream(&["--all", "--tag-headers"]), (false, 4));
+    assert_eq!(stream(&["--genome", "GCF_000000001.1"]), (false, 2));
+
+    // B62: genes extracted from a set without scores, added to an archive built anew
+    let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/genes_input");
+    let acc = "GCF_037287565.1";
+    let file = |ext: &str| input.join(format!("{acc}.{ext}.gz")).to_str().unwrap().to_string();
+    std::fs::write(p("g2.tsv"), format!("{acc}\t{}\t{}\n", file("fna"), TAXA[0])).unwrap();
+    let out = |n: &str| std::fs::read(p(&format!("{n}/{acc}_protein.gff"))).unwrap();
+    let mut gff = file("gff");
+    for n in ["first", "again"] {
+        let archive = p(&format!("{n}.gcz"));
+        std::fs::write(p("genes.tsv"), format!("{acc}\t{gff}\n")).unwrap();
+        ok(&["build", "-g", &p("g2.tsv"), "-o", &archive, "--genes", &format!("prodigal={}", p("genes.tsv")), "-q"]);
+        ok(&["extract", &archive, "--all", "--files", "gff,genes,proteins", "-O", &p(n), "-q"]);
+        gff = p(&format!("{n}/{acc}_protein.gff"));
+    }
+    assert!(out("first") == out("again"));
+}
+
+/// The bugs the third review left open: outputs over files that are not theirs (B50), a
+/// boolean compared with its spelling (B60), options that did nothing, and numbers that look
+/// like versions.
+#[test]
+fn outputs_booleans_and_options_third_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let genomes = write_genomes(d, 0..6, "g.tsv");
+    let archive = p("a.gcz");
+    ok(&["build", "-g", &p("g.tsv"), "-o", &archive, "-q"]);
+    let mut t = String::from("accession\trep\tversion\tscore\tstrain\n");
+    for (i, a) in genomes.keys().enumerate() {
+        t += &format!("{a}\t{}\t{}\t{}\t{}\n", if i % 3 == 0 { "t" } else { "f" }, ["1.9", "1.10", "2.1"][i % 3], ["98.0", "97.53", "5"][i % 3], ["1E5", "7", "12"][i % 3]);
+    }
+    std::fs::write(p("m.tsv"), &t).unwrap();
+    let o = gcompress(&["table", "add", &archive, "m", &p("m.tsv")]);
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && e.contains("column version: the values are stored as numbers, so \"1.10\" is written back as 1.1;") && e.contains("column strain:") && e.contains("\"1E5\" is written back as 100000") && !e.contains("column score"), "{e}");
+
+    // B60
+    let n = |w: &str| text_of(&["list", &archive, "--where", w, "-q"]).lines().count();
+    assert_eq!((n("rep"), n("rep = 1"), n("rep = '1'"), n("NOT rep"), n("rep IN (0)")), (2, 2, 2, 4, 4));
+    for w in ["rep = 't'", "rep != 't'", "'f' = genomes.rep", "rep IN ('t', 'f')", "verbatim = 'no'"] {
+        fails(&["list", &archive, "--where", w, "-q"], "is a boolean, which in SQL is 1");
+    }
+    fails(&["sql", &archive, "SELECT accession FROM m WHERE m.rep = 't'", "-q"], "write rep = 1 or rep = 0");
+
+    // B50
+    let before = std::fs::read(&archive).unwrap();
+    std::fs::copy(&archive, p("b.gcz")).unwrap();
+    fails(&["order", "-g", &p("g.tsv"), "-o", &p("b.gcz"), "-q"], "is a gCompress archive; it is not overwritten");
+    fails(&["table", "export", &archive, "m", "-o", &p("b.gcz"), "-q"], "is a gCompress archive; it is not overwritten");
+    assert!(std::fs::read(p("b.gcz")).unwrap() == before);
+    std::fs::write(p("bad.gff"), "not a gff\n").unwrap();
+    std::fs::write(p("genes.tsv"), format!("GCF_000000000.1\t{}\n", p("bad.gff"))).unwrap();
+    for to in ["a.gcz", "genes.tsv", "bad.gff", "m.tsv"] {
+        let was = std::fs::read(p(to)).unwrap();
+        fails(&["genes", "add", &archive, "s", &p("genes.tsv"), "--refused", &p(to), "-q"], "is not a list of refused genomes");
+        assert!(std::fs::read(p(to)).unwrap() == was, "{to}");
+    }
+    fails(&["genes", "add", &archive, "s", &p("genes.tsv"), "--refused", &p("none/r.tsv"), "-q"], "does not exist");
+    // a list of its own is replaced
+    for _ in 0..2 {
+        fails(&["genes", "add", &archive, "s", &p("genes.tsv"), "--refused", &p("r.tsv"), "-q"], "GCF_000000000.1");
+        assert!(std::fs::read_to_string(p("r.tsv")).unwrap().starts_with("accession\treason\nGCF_000000000.1\t"));
+    }
+
+    // options that would do nothing
+    fails(&["extract", &archive, "--all", "--null", "-O", &p("out"), "-q"], "cannot be used with");
+    fails(&["extract", &archive, "--region", "GCF_000000000.1:x", "--caller-gc", "-q"], "cannot be used with");
+    fails(&["extract", &archive, "--region", "GCF_000000000.1:x", "--skip-existing", "-q"], "cannot be used with");
+}

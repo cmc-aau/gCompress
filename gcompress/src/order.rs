@@ -255,34 +255,60 @@ pub fn order_cluster(ids: &[usize], sk: &[Vec<u64>], p: &OrderParams) -> Result<
     Ok(cluster(ids, sk, p))
 }
 
+/// How often one call may set a small group aside before it splits in the middle.
+const MAX_PEELS: usize = 32;
+
 fn cluster(ids: &[usize], sk: &[Vec<u64>], p: &OrderParams) -> Vec<usize> {
     let s = p.sketch;
-    if ids.len() <= p.leaf_max {
-        return upgma_order(ids, sk, s);
-    }
-    // bisection around two distant pivots
-    let far = |from: usize| -> usize {
-        *ids.iter().max_by(|&&x, &&y| distance(&sk[from], &sk[x], s).total_cmp(&distance(&sk[from], &sk[y], s))).unwrap()
-    };
-    let b = far(ids[0]);
-    let c = far(b);
-    let (mut left, mut right): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
-    for &x in ids {
-        if distance(&sk[b], &sk[x], s) <= distance(&sk[c], &sk[x], s) {
-            left.push(x);
-        } else {
-            right.push(x);
+    // Groups set aside on either side of `rest`, outermost first. Genomes far from all others
+    // split off a few at a time: a call each would make the recursion as deep as the species is
+    // large, so they are peeled in this loop, and after MAX_PEELS of them the rest is halved.
+    let (mut front, mut back): (Vec<Vec<usize>>, Vec<Vec<usize>>) = (Vec::new(), Vec::new());
+    let mut rest = ids.to_vec();
+    let middle = loop {
+        if rest.len() <= p.leaf_max.max(1) {
+            break upgma_order(&rest, sk, s);
         }
-    }
-    if left.is_empty() || right.is_empty() {
-        // all equidistant (e.g. identical sketches): split in half
-        let mut all = ids.to_vec();
-        right = all.split_off(all.len() / 2);
-        left = all;
-    }
-    let (mut l, r) = rayon::join(|| cluster(&left, sk, p), || cluster(&right, sk, p));
-    l.extend(r);
-    l
+        // bisection around two distant pivots
+        let from = |g: usize| -> Vec<f32> { rest.par_iter().with_min_len(256).map(|&x| distance(&sk[g], &sk[x], s)).collect() };
+        let far = |d: &[f32]| -> usize { rest[(0..d.len()).max_by(|&x, &y| d[x].total_cmp(&d[y])).unwrap()] };
+        let b = far(&from(rest[0]));
+        let db = from(b);
+        let c = far(&db);
+        let dc = from(c);
+        let (mut left, mut right): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        for (i, &x) in rest.iter().enumerate() {
+            if db[i] <= dc[i] {
+                left.push(x);
+            } else {
+                right.push(x);
+            }
+        }
+        let small = left.len().min(right.len());
+        if small == 0 || (front.len() + back.len() >= MAX_PEELS && small * 16 < rest.len()) {
+            // all equidistant (e.g. identical sketches), or outliers without end: split in half
+            let mut at: Vec<usize> = (0..rest.len()).collect();
+            at.sort_by(|&x, &y| (db[x] - dc[x]).total_cmp(&(db[y] - dc[y])));
+            let all: Vec<usize> = at.into_iter().map(|i| rest[i]).collect();
+            (left, right) = (all[..all.len() / 2].to_vec(), all[all.len() / 2..].to_vec());
+        } else if small * 16 < rest.len() {
+            if left.len() < right.len() {
+                front.push(cluster(&left, sk, p));
+                rest = right;
+            } else {
+                back.push(cluster(&right, sk, p));
+                rest = left;
+            }
+            continue;
+        }
+        let (mut l, r) = rayon::join(|| cluster(&left, sk, p), || cluster(&right, sk, p));
+        l.extend(r);
+        break l;
+    };
+    let mut out: Vec<usize> = front.into_iter().flatten().collect();
+    out.extend(middle);
+    out.extend(back.into_iter().rev().flatten());
+    out
 }
 
 /// Leaf labels of a Newick tree in left-to-right order, with GTDB's `RS_`/`GB_` prefixes removed.
@@ -358,6 +384,24 @@ mod tests {
             v.push(b'\n');
         }
         v
+    }
+
+    /// Third review, B64: genomes with nothing in common split off one at a time, which must
+    /// neither recurse as deep as there are genomes nor take quadratic time.
+    #[test]
+    fn unrelated_genomes_do_not_recurse_deeply() {
+        let mut seed = 11u64;
+        let sk: Vec<Vec<u64>> = (0..20_000)
+            .map(|_| {
+                let mut s: Vec<u64> = (0..5).map(|_| rng(&mut seed)).collect();
+                s.sort_unstable();
+                s
+            })
+            .collect();
+        let ids: Vec<usize> = (0..sk.len()).collect();
+        let mut order = order_cluster(&ids, &sk, &OrderParams { k: 21, sketch: 5, leaf_max: 2 }).unwrap();
+        order.sort_unstable();
+        assert!(order == ids);
     }
 
     #[test]

@@ -60,13 +60,14 @@
 //! The API is not yet stable: it may change between 0.x releases. A Python module built on
 //! it is in `python/`.
 
-// Unsafe code is allowed in two marked places only: `hint::prefetch` and the AVX2 dispatch
-// in `md5mb` (docs/DESIGN.md §19.8).
+// Unsafe code is allowed in marked places only: `hint::prefetch`, the AVX2 dispatch in `md5mb`,
+// and SQLite's virtual tables and heap limit in `sql` (docs/DESIGN.md §19.8).
 #![deny(unsafe_code)]
 
 pub mod archive;
 pub mod catalog;
 pub mod cleanup;
+pub mod dnagz;
 pub mod fasta;
 pub mod genes;
 pub mod gff;

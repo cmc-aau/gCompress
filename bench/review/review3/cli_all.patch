@@ -1,0 +1,577 @@
+diff -ruN a/archive.rs b/archive.rs
+--- a/archive.rs	2026-12-22 09:57:10.757819966 +1000
++++ b/archive.rs	2026-12-22 09:57:10.761819966 +1000
+@@ -83,7 +83,8 @@
+ pub fn input_compression(head: &[u8]) -> InputCompression {
+     if head.starts_with(&[0x1f, 0x8b]) {
+         InputCompression::Gzip
+-    } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
++    } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) || (head.len() >= 4 && head[0] & 0xf0 == 0x50 && head[1..4] == [0x2a, 0x4d, 0x18]) {
++        // a frame, or a skippable frame before it (pzstd writes one first)
+         InputCompression::Zstd
+     } else if head.starts_with(b"BZh") {
+         InputCompression::Unsupported("bzip2")
+diff -ruN a/dnagz.rs b/dnagz.rs
+--- a/dnagz.rs	1970-01-01 10:00:00.000000000 +1000
++++ b/dnagz.rs	2026-12-22 09:57:10.763819967 +1000
+@@ -0,0 +1,298 @@
++//! A gzip encoder for genome FASTA.
++//!
++//! Deflate's match search finds little in DNA: most of what it saves is the two bits per base of
++//! the Huffman code, and the short chance matches it takes instead cost more than they save. This
++//! encoder writes literals with a Huffman code per block, and matches only for runs of one byte
++//! (gaps of N). On bacterial genomes the files are smaller than zlib's level 9 and are written
++//! tens of times faster than level 6. The output is an ordinary gzip member.
++
++const BLOCK: usize = 128 << 10;
++/// Literal codes of up to 14 bits: four of them and seven left-over bits fit in a word.
++const MAX_LEN: u8 = 14;
++const MIN_RUN: usize = 8;
++
++/// Call `lit` for each group of literals and `run` for each run of 3 to 258 copies of the byte
++/// before it.
++#[inline(always)]
++fn tokens<S>(d: &[u8], s: &mut S, mut lit: impl FnMut(&mut S, &[u8]), mut run: impl FnMut(&mut S, usize)) {
++    let mut i = 0;
++    while i + 8 <= d.len() {
++        let c: &[u8; 8] = d[i..i + 8].try_into().unwrap();
++        let w = u64::from_le_bytes(*c);
++        if w != w.rotate_left(8) {
++            lit(s, c);
++            i += 8;
++            continue;
++        }
++        let b = c[0];
++        let n = d[i..].iter().take_while(|&&x| x == b).count();
++        lit(s, &c[..1]);
++        let mut left = n - 1;
++        while left >= MIN_RUN - 1 {
++            let l = left.min(258);
++            run(s, l);
++            left -= l;
++        }
++        i += n - left;
++    }
++    for k in i..d.len() {
++        lit(s, &d[k..k + 1]);
++    }
++}
++
++/// Deflate's code, extra bits and their value for a match of `len`.
++fn len_code(len: usize) -> (usize, u32, u32) {
++    if len == 258 {
++        return (285, 0, 0);
++    }
++    let l = len as u32 - 3;
++    if l < 8 {
++        return (257 + l as usize, 0, 0);
++    }
++    let e = 29 - l.leading_zeros();
++    (257 + (4 * e + 4 + ((l >> e) & 3)) as usize, e, l & ((1 << e) - 1))
++}
++
++/// Huffman code lengths of at most `max` bits.
++fn lengths(freq: &[u32], max: u8) -> Vec<u8> {
++    let mut f: Vec<u64> = freq.iter().map(|&x| x as u64).collect();
++    loop {
++        let mut leaves: Vec<(u64, usize)> = f.iter().enumerate().filter(|x| *x.1 > 0).map(|(i, &x)| (x, i)).collect();
++        leaves.sort_unstable();
++        let n = leaves.len();
++        let mut out = vec![0u8; freq.len()];
++        if n == 1 {
++            out[leaves[0].1] = 1;
++            return out;
++        }
++        // two queues: the leaves, and the inner nodes in the order they are made
++        let mut weight: Vec<u64> = leaves.iter().map(|x| x.0).collect();
++        let mut parent = vec![0usize; 2 * n - 1];
++        let (mut a, mut b) = (0, n);
++        for node in n..2 * n - 1 {
++            let mut w = 0;
++            for _ in 0..2 {
++                let k = if a < n && (b >= node || weight[a] <= weight[b]) { &mut a } else { &mut b };
++                w += weight[*k];
++                parent[*k] = node;
++                *k += 1;
++            }
++            weight.push(w);
++        }
++        let mut depth = vec![0u8; 2 * n - 1];
++        for k in (0..2 * n - 2).rev() {
++            depth[k] = depth[parent[k]] + 1;
++        }
++        if depth[..n].iter().all(|&d| d <= max) {
++            for (k, x) in leaves.iter().enumerate() {
++                out[x.1] = depth[k];
++            }
++            return out;
++        }
++        f.iter_mut().filter(|x| **x > 0).for_each(|x| *x = *x / 2 + 1);
++    }
++}
++
++/// Canonical codes, bit-reversed as deflate writes them, with their lengths.
++fn codes(len: &[u8]) -> Vec<(u32, u32)> {
++    let mut count = [0u32; 16];
++    len.iter().for_each(|&l| count[l as usize] += 1);
++    count[0] = 0;
++    let mut next = [0u32; 16];
++    for l in 1..16 {
++        next[l] = (next[l - 1] + count[l - 1]) << 1;
++    }
++    len.iter()
++        .map(|&l| {
++            if l == 0 {
++                return (0, 0);
++            }
++            let c = next[l as usize];
++            next[l as usize] += 1;
++            (c.reverse_bits() >> (32 - l as u32), l as u32)
++        })
++        .collect()
++}
++
++struct Bits {
++    out: Vec<u8>,
++    pos: usize,
++    acc: u64,
++    n: u32,
++}
++
++impl Bits {
++    /// Add `n` bits; at most 56 may be waiting before.
++    #[inline(always)]
++    fn add(&mut self, v: u32, n: u32) {
++        self.acc |= (v as u64) << self.n;
++        self.n += n;
++    }
++    #[inline(always)]
++    fn flush(&mut self) {
++        self.out[self.pos..self.pos + 8].copy_from_slice(&self.acc.to_le_bytes());
++        let k = self.n >> 3;
++        self.pos += k as usize;
++        self.acc >>= 8 * k;
++        self.n &= 7;
++    }
++    fn put(&mut self, v: u32, n: u32) {
++        self.add(v, n);
++        self.flush();
++    }
++}
++
++fn block(data: &[u8], last: bool, w: &mut Bits) {
++    let mut h = [[0u32; 256]; 4];
++    let mut lens = [0u32; 30];
++    {
++        let mut s = (&mut h, &mut lens);
++        tokens(
++            data,
++            &mut s,
++            |s, l| {
++                if let Ok(l) = <&[u8; 8]>::try_from(l) {
++                    for k in 0..8 {
++                        s.0[k & 3][l[k] as usize] += 1;
++                    }
++                } else {
++                    l.iter().for_each(|&b| s.0[0][b as usize] += 1);
++                }
++            },
++            |s, n| s.1[len_code(n).0 - 256] += 1,
++        );
++    }
++    let mut freq = vec![0u32; 286];
++    for b in 0..256 {
++        freq[b] = h[0][b] + h[1][b] + h[2][b] + h[3][b];
++    }
++    freq[256] = 1;
++    freq[257..286].copy_from_slice(&lens[1..30]);
++    let ll = lengths(&freq, MAX_LEN);
++    let hlit = ll.iter().rposition(|&l| l > 0).unwrap() + 1;
++    // the code lengths, with one distance code (distance 1) of one bit, run-length coded
++    let mut seq: Vec<u8> = ll[..hlit.max(257)].to_vec();
++    let nlit = seq.len();
++    seq.push(1);
++    let mut rl: Vec<(u8, u32, u32)> = Vec::new();
++    let mut i = 0;
++    while i < seq.len() {
++        let v = seq[i];
++        let mut n = seq[i..].iter().take_while(|&&x| x == v).count();
++        i += n;
++        if v != 0 {
++            rl.push((v, 0, 0));
++            n -= 1;
++        }
++        while n >= 3 {
++            let (sym, bits, base, most) = if v != 0 { (16, 2, 3, 6) } else if n >= 11 { (18, 7, 11, 138) } else { (17, 3, 3, 10) };
++            let k = n.min(most);
++            rl.push((sym, (k - base) as u32, bits));
++            n -= k;
++        }
++        rl.extend(std::iter::repeat_n((v, 0, 0), n));
++    }
++    let mut cf = [0u32; 19];
++    rl.iter().for_each(|x| cf[x.0 as usize] += 1);
++    let cl = lengths(&cf, 7);
++    let cc = codes(&cl);
++    const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
++    let hclen = ORDER.iter().rposition(|&s| cl[s] > 0).unwrap() + 1;
++    let hclen = hclen.max(4);
++    w.out.resize(w.pos + data.len() * 2 + 1024, 0);
++    w.put(last as u32, 1);
++    w.put(2, 2);
++    w.put(nlit as u32 - 257, 5);
++    w.put(0, 5);
++    w.put(hclen as u32 - 4, 4);
++    for &s in &ORDER[..hclen] {
++        w.put(cl[s] as u32, 3);
++    }
++    for (s, extra, bits) in rl {
++        w.put(cc[s as usize].0, cc[s as usize].1);
++        w.put(extra, bits);
++    }
++    let c = codes(&ll);
++    let lit: [(u32, u32); 256] = std::array::from_fn(|b| c[b]);
++    tokens(
++        data,
++        w,
++        |w, l| {
++            if let Ok(l) = <&[u8; 8]>::try_from(l) {
++                for q in l.chunks_exact(4) {
++                    for &b in q {
++                        let (v, n) = lit[b as usize];
++                        w.add(v, n);
++                    }
++                    w.flush();
++                }
++            } else {
++                for &b in l {
++                    w.put(lit[b as usize].0, lit[b as usize].1);
++                }
++            }
++        },
++        |w, n| {
++            let (s, e, x) = len_code(n);
++            w.put(c[s].0, c[s].1);
++            w.put(x, e);
++            w.put(0, 1);
++        },
++    );
++    w.put(c[256].0, c[256].1);
++}
++
++/// `data` as one gzip member.
++pub fn gzip(data: &[u8]) -> Vec<u8> {
++    let mut w = Bits { out: Vec::with_capacity(data.len() / 3 + 4096), pos: 10, acc: 0, n: 0 };
++    w.out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]);
++    let n = data.len().div_ceil(BLOCK).max(1);
++    for i in 0..n {
++        block(&data[(i * BLOCK).min(data.len())..((i + 1) * BLOCK).min(data.len())], i + 1 == n, &mut w);
++    }
++    if w.n > 0 {
++        w.n = 8;
++        w.flush();
++    }
++    let mut crc = flate2::Crc::new();
++    crc.update(data);
++    w.out.truncate(w.pos);
++    w.out.extend_from_slice(&crc.sum().to_le_bytes());
++    w.out.extend_from_slice(&(data.len() as u32).to_le_bytes());
++    w.out
++}
++
++#[cfg(test)]
++mod tests {
++    use std::io::Read;
++
++    #[test]
++    fn zlib_reads_it_back() {
++        let mut x = 1u64;
++        let mut rnd = move || {
++            x ^= x << 13;
++            x ^= x >> 7;
++            x ^= x << 17;
++            x
++        };
++        for case in 0..3000usize {
++            let n = if case < 600 { case } else { rnd() as usize % 400_000 };
++            let kind = rnd() % 5;
++            let mut d: Vec<u8> = Vec::with_capacity(n + 1000);
++            while d.len() < n {
++                match kind {
++                    0 => d.push(rnd() as u8),
++                    1 => d.push(b"ACGT"[rnd() as usize % 4]),
++                    2 => d.extend(std::iter::repeat_n(b"ACGTN\n"[rnd() as usize % 6], rnd() as usize % 700)),
++                    3 => d.push((rnd().trailing_zeros() + 40) as u8),
++                    _ => d.extend(std::iter::repeat_n(b'N', 1 + (rnd() as usize % 20) * (rnd() as usize % 2))),
++                }
++            }
++            d.truncate(n);
++            let z = super::gzip(&d);
++            let mut back = Vec::new();
++            flate2::read::GzDecoder::new(&z[..]).read_to_end(&mut back).unwrap_or_else(|e| panic!("case {case} kind {kind} n {n}: {e}"));
++            assert!(back == d, "case {case} kind {kind} n {n}");
++        }
++    }
++}
+diff -ruN a/lib.rs b/lib.rs
+--- a/lib.rs	2026-12-22 09:57:10.758819966 +1000
++++ b/lib.rs	2026-12-22 09:57:10.763819967 +1000
+@@ -67,6 +67,7 @@
+ pub mod archive;
+ pub mod catalog;
+ pub mod cleanup;
++pub mod dnagz;
+ pub mod fasta;
+ pub mod genes;
+ pub mod gff;
+diff -ruN a/main.rs b/main.rs
+--- a/main.rs	2026-12-22 09:57:10.758819966 +1000
++++ b/main.rs	2026-12-22 09:57:10.762819967 +1000
+@@ -675,10 +675,16 @@
+     Ok(std::mem::ManuallyDrop::new(Arc::new(ar)))
+ }
+ 
++/// Whether `path` can be read a second time: a regular file, not stdin, a named pipe or the
++/// `/dev/fd/N` of a shell's `<(...)`, which are empty once read.
++fn readable_twice(path: &std::path::Path) -> bool {
++    path.as_os_str() != "-" && path.is_file()
++}
++
+ /// The accessions of a selection made only of `--genome` and `--list` (not `--list -`, which
+ /// can be read once only), normalised; `None` for any other selection.
+ fn accessions_only(sel: &Selection) -> Result<Option<Vec<String>>> {
+-    if sel.all || !sel.taxon.is_empty() || sel.sql.is_some() || sel.where_.is_some() || sel.list.as_ref().is_some_and(|p| p.as_os_str() == "-") || (sel.genome.is_empty() && sel.list.is_none()) {
++    if sel.all || !sel.taxon.is_empty() || sel.sql.is_some() || sel.where_.is_some() || sel.list.as_ref().is_some_and(|p| !readable_twice(p)) || (sel.genome.is_empty() && sel.list.is_none()) {
+         return Ok(None);
+     }
+     let mut accs: Vec<String> = sel.genome.iter().map(|a| gcompress::catalog::normalize_accession(a).to_string()).collect();
+@@ -1044,7 +1050,14 @@
+     }
+     let mut accs: Vec<String> = sel.genome.clone();
+     if let Some(p) = &sel.list {
+-        accs.extend(read_accessions(p)?);
++        let listed = read_accessions(p)?;
++        if listed.is_empty() {
++            bail!("--list: {} lists no accessions", p.display());
++        }
++        accs.extend(listed);
++    }
++    if sel.genome.iter().any(|a| gcompress::catalog::normalize_accession(a).is_empty()) {
++        bail!("--genome: the accession is empty");
+     }
+     let mut missing = Vec::new();
+     if let Some(q) = &sel.sql {
+@@ -1208,7 +1221,7 @@
+     let regions = !a.region.is_empty() || a.regions.is_some();
+     let wanted = match regions {
+         // the accessions of the regions; a region that does not parse is reported later
+-        true if a.regions.as_ref().is_none_or(|p| p.as_os_str() != "-") => {
++        true if a.regions.as_ref().is_none_or(|p| readable_twice(p)) => {
+             let mut specs = a.region.clone();
+             if let Some(p) = &a.regions {
+                 specs.extend(read_accessions(p)?);
+@@ -1360,8 +1373,11 @@
+             }
+             out.flush()
+         });
++        let sn_gz = format!("{sn}.gz");
+         // one file of one genome: tagged, compressed and sent where it goes
+         let emit = |g: &gcompress::catalog::GenomeEntry, name: String, data: &mut Vec<u8>, fasta: bool| -> Result<()> {
++            // genome FASTA, not the gene files, whose headers deflate's matches shorten
++            let dna = name.ends_with(".fna.gz") && !name.ends_with(sn_gz.as_str()) && !g.raw_mode;
+             bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+             if a.null {
+                 return Ok(());
+@@ -1372,6 +1388,7 @@
+             }
+             if to_stdout {
+                 let body = match a.gzip {
++                    Some(_) if dna => gcompress::dnagz::gzip(data),
+                     Some(level) => {
+                         let mut e = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 3), flate2::Compression::new(level));
+                         e.write_all(data)?;
+@@ -1399,6 +1416,7 @@
+                 let _registered = gcompress::cleanup::register(tmp);
+                 let r = (|| {
+                     match a.gzip {
++                        Some(_) if dna => std::fs::write(tmp, gcompress::dnagz::gzip(data))?,
+                         Some(level) => {
+                             let f = std::fs::File::create(tmp)?;
+                             let mut e = flate2::write::GzEncoder::new(std::io::BufWriter::new(f), flate2::Compression::new(level));
+@@ -1579,15 +1597,21 @@
+     let tables = a.columns.iter().any(|n| !CATALOG_COLUMNS.iter().any(|c| c.0 == n.trim()));
+     let ar = open_archive_for(&a.archive, if tables { None } else { accessions_only(&a.sel)? }, false)?;
+     let (ids, n_missing) = select(&ar, &a.sel, true)?;
++    // what was found is listed, as `extract` writes it, and the exit status tells of the rest
++    list_genomes(&ar, &a, ids)?;
+     if n_missing > 0 {
+         bail!("{n_missing} requested taxa or accessions not found in the archive");
+     }
++    Ok(())
++}
++
++fn list_genomes(ar: &std::mem::ManuallyDrop<Arc<Archive>>, a: &ListArgs, ids: Vec<u32>) -> Result<()> {
+     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+     if a.contigs {
+         if !a.no_header {
+             writeln!(out, "accession\tcontig\tlength\tdescription")?;
+         }
+-        return list_contigs(&ar, &ids, &mut out);
++        return list_contigs(ar, &ids, &mut out);
+     }
+     let names: Vec<String> = match (a.long, a.columns.is_empty()) {
+         (true, _) => ["accession", "pack", "fasta_bytes", "contigs", "bases", "taxonomy"].map(String::from).to_vec(),
+@@ -1602,7 +1626,7 @@
+     };
+     // the tables are read only when a column of theirs is asked for
+     let catalog_only = names.iter().all(|n| CATALOG_COLUMNS.iter().any(|c| c.0 == n));
+-    let view = if catalog_only { GenomeView::catalog_only(Arc::clone(&ar)) } else { GenomeView::new(Arc::clone(&ar))? };
++    let view = if catalog_only { GenomeView::catalog_only(Arc::clone(ar)) } else { GenomeView::new(Arc::clone(ar))? };
+     let cols: Vec<ViewColumn> = names.iter().map(|n| view.find(n).ok_or_else(|| unknown_column(n, &view.closest(n)))).collect::<Result<_>>()?;
+     view.preload(&cols)?;
+     if !a.no_header {
+@@ -1670,6 +1694,12 @@
+     })
+ }
+ 
++/// Whether two paths are one file, by any name or link.
++fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
++    use std::os::unix::fs::MetadataExt;
++    matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(x), Ok(y)) if (x.dev(), x.ino()) == (y.dev(), y.ino()))
++}
++
+ /// Check, before any long work, that `path` can be written: with `force` given, that it does
+ /// not exist unless `force` is true; and that its directory exists and takes a new file.
+ fn check_writable_output(path: &std::path::Path, force: Option<bool>) -> Result<()> {
+@@ -1875,6 +1905,11 @@
+     };
+     t.preload(&idx)?;
+     let cols: Vec<&gcompress::table::Column> = idx.iter().map(|&i| t.column(i)).collect::<Result<_>>()?;
++    if let Some(o) = &a.output {
++        if same_file(o, &a.archive) {
++            bail!("the output must be a different file from the archive");
++        }
++    }
+     let mut out = output(a.output.as_ref())?;
+     if !a.no_header {
+         writeln!(out, "{}", idx.iter().map(|&i| t.column_name(i)).collect::<Vec<_>>().join("\t"))?;
+@@ -2650,6 +2685,9 @@
+     let t0 = Instant::now();
+     // the output and the trees before the sketching, which takes long
+     check_writable_output(&a.output, None)?;
++    if let Some(p) = std::iter::once(&a.genomes).chain(&a.tree).find(|p| same_file(&a.output, p)) {
++        bail!("the output is an input too: {}", p.display());
++    }
+     let mut leaf_rank: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+     for t in &a.tree {
+         let d = gcompress::archive::read_genome_file(&t.to_string_lossy()).with_context(|| format!("--tree {}", t.display()))?;
+diff -ruN a/order.rs b/order.rs
+--- a/order.rs	2026-12-22 09:57:10.759819966 +1000
++++ b/order.rs	2026-12-22 09:57:10.762819967 +1000
+@@ -255,34 +255,60 @@
+     Ok(cluster(ids, sk, p))
+ }
+ 
++/// How often one call may set a small group aside before it splits in the middle.
++const MAX_PEELS: usize = 32;
++
+ fn cluster(ids: &[usize], sk: &[Vec<u64>], p: &OrderParams) -> Vec<usize> {
+     let s = p.sketch;
+-    if ids.len() <= p.leaf_max {
+-        return upgma_order(ids, sk, s);
+-    }
+-    // bisection around two distant pivots
+-    let far = |from: usize| -> usize {
+-        *ids.iter().max_by(|&&x, &&y| distance(&sk[from], &sk[x], s).total_cmp(&distance(&sk[from], &sk[y], s))).unwrap()
+-    };
+-    let b = far(ids[0]);
+-    let c = far(b);
+-    let (mut left, mut right): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+-    for &x in ids {
+-        if distance(&sk[b], &sk[x], s) <= distance(&sk[c], &sk[x], s) {
+-            left.push(x);
+-        } else {
+-            right.push(x);
++    // Groups set aside on either side of `rest`, outermost first. Genomes far from all others
++    // split off a few at a time: a call each would make the recursion as deep as the species is
++    // large, so they are peeled in this loop, and after MAX_PEELS of them the rest is halved.
++    let (mut front, mut back): (Vec<Vec<usize>>, Vec<Vec<usize>>) = (Vec::new(), Vec::new());
++    let mut rest = ids.to_vec();
++    let middle = loop {
++        if rest.len() <= p.leaf_max.max(1) {
++            break upgma_order(&rest, sk, s);
++        }
++        // bisection around two distant pivots
++        let from = |g: usize| -> Vec<f32> { rest.par_iter().with_min_len(256).map(|&x| distance(&sk[g], &sk[x], s)).collect() };
++        let far = |d: &[f32]| -> usize { rest[(0..d.len()).max_by(|&x, &y| d[x].total_cmp(&d[y])).unwrap()] };
++        let b = far(&from(rest[0]));
++        let db = from(b);
++        let c = far(&db);
++        let dc = from(c);
++        let (mut left, mut right): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
++        for (i, &x) in rest.iter().enumerate() {
++            if db[i] <= dc[i] {
++                left.push(x);
++            } else {
++                right.push(x);
++            }
+         }
+-    }
+-    if left.is_empty() || right.is_empty() {
+-        // all equidistant (e.g. identical sketches): split in half
+-        let mut all = ids.to_vec();
+-        right = all.split_off(all.len() / 2);
+-        left = all;
+-    }
+-    let (mut l, r) = rayon::join(|| cluster(&left, sk, p), || cluster(&right, sk, p));
+-    l.extend(r);
+-    l
++        let small = left.len().min(right.len());
++        if small == 0 || (front.len() + back.len() >= MAX_PEELS && small * 16 < rest.len()) {
++            // all equidistant (e.g. identical sketches), or outliers without end: split in half
++            let mut at: Vec<usize> = (0..rest.len()).collect();
++            at.sort_by(|&x, &y| (db[x] - dc[x]).total_cmp(&(db[y] - dc[y])));
++            let all: Vec<usize> = at.into_iter().map(|i| rest[i]).collect();
++            (left, right) = (all[..all.len() / 2].to_vec(), all[all.len() / 2..].to_vec());
++        } else if small * 16 < rest.len() {
++            if left.len() < right.len() {
++                front.push(cluster(&left, sk, p));
++                rest = right;
++            } else {
++                back.push(cluster(&right, sk, p));
++                rest = left;
++            }
++            continue;
++        }
++        let (mut l, r) = rayon::join(|| cluster(&left, sk, p), || cluster(&right, sk, p));
++        l.extend(r);
++        break l;
++    };
++    let mut out: Vec<usize> = front.into_iter().flatten().collect();
++    out.extend(middle);
++    out.extend(back.into_iter().rev().flatten());
++    out
+ }
+ 
+ /// Leaf labels of a Newick tree in left-to-right order, with GTDB's `RS_`/`GB_` prefixes removed.
+diff -ruN a/plan.rs b/plan.rs
+--- a/plan.rs	2026-12-22 09:57:10.759819966 +1000
++++ b/plan.rs	2026-12-22 09:57:10.762819967 +1000
+@@ -206,10 +206,17 @@
+ pub fn read_accessions(path: &Path) -> Result<Vec<String>> {
+     let f: Box<dyn std::io::Read> = if path.as_os_str() == "-" { Box::new(std::io::stdin()) } else { Box::new(std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?) };
+     let mut out = Vec::new();
++    let mut first = true;
+     for line in BufReader::new(f).lines() {
+         let line = line.with_context(|| format!("reading {}", path.display()))?;
+         let a = line.split('\t').next().unwrap_or("").trim();
++        // the header row of a table (`list --long`, GTDB's metadata) is not an accession
++        if first && a.eq_ignore_ascii_case("accession") {
++            first = false;
++            continue;
++        }
+         if !a.is_empty() && !a.starts_with('#') {
++            first = false;
+             out.push(crate::catalog::normalize_accession(a).to_string());
+         }
+     }

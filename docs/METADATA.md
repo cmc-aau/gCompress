@@ -191,7 +191,7 @@ then boolean (`t`/`f`, `true`/`false`), then date (`YYYY-MM-DD`), else text. `''
 `n/a`, and `none` and `null` in any case (`None`, `NULL`) are read as NULL (GTDB writes `na`: `ncbi_isolate` has 425,586 of them in R232).
 `--types col=TYPE,…` overrides a column. No other library is needed for this. `table add` (and `build` and
 `append` with `--table`) logs the inferred types, a line per type with the column names; `table list` and
-`table describe` are other names for `table schema`. A boolean reads as 1 and 0 in SQL; `--summary` says so.
+`table describe` are other names for `table schema`. A boolean reads as 1 and 0 in SQL; `--summary` says so, and comparing one with text (`= 't'`) is an error.
 
 ### 4.4 Commands that write tables
 
@@ -219,8 +219,9 @@ gives one name a meaning. `metadata` is used for GTDB's table in these examples.
 - A replaced or dropped table's old blob becomes unused space, which `info` reports and `compact` removes, as
   for old catalogues.
 - `table add` refuses a name that is already in the archive unless `--replace` or `--merge` is given.
-  `--replace` swaps the table. `--merge` keeps the old rows for genomes the new file does not mention and takes
-  the new rows for the rest, with the union of the columns. With GTDB, where every release ships a full
+  `--replace` swaps the table. `--merge` keeps the old rows for genomes the new file does not mention, takes
+  the new file's values for the rest, and has the union of the columns. A column the new file lacks keeps its
+  old values (before the third review, B57, the genomes in the new file lost them). With GTDB, where every release ships a full
   table, `--replace` is the right choice. `append --table` and `build --table` replace.
 - `append` leaves tables as they are. Keeping a table in step with a new release is the user's job (`append
   --table`, or `table add --replace`); rows for genomes the append removes read as nothing, since `genomes`
@@ -285,7 +286,8 @@ answers from its own arrays. Nothing is copied into SQLite.
 - **`genomes`**: one row per genome in the archive, in catalogue order, with
   - the catalogue's columns, named as in `list --columns`: `accession, pack, index, fasta_bytes, contigs, bases,
     md5, verbatim, taxonomy, domain, phylum, class, order, family, genus, species` (`order` is a reserved word
-    in SQL and has to be written `"order"`);
+    in SQL and has to be written `"order"`, and so is `index`; a name in double quotes that is no column is an
+    error, not text as SQLite would have it);
   - every column of every table, under its own name, or `TABLE_COLUMN` where two tables share a name. A genome
     with no row in a table reads NULL there.
 - **one virtual table per stored table**, by its name (`metadata`), with `accession` and its own columns, for

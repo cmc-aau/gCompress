@@ -1,0 +1,237 @@
+diff -ru a/gcompress/src/main.rs b/gcompress/src/main.rs
+--- a/gcompress/src/main.rs	2026-12-22 09:56:37.882814533 +1000
++++ b/gcompress/src/main.rs	2026-12-22 09:56:37.909814538 +1000
+@@ -1829,10 +1829,7 @@
+         (Some(e), true) => {
+             info!("Reading table {} from the archive to merge into.", e.name);
+             let t = gcompress::table::LoadedTable::load(&ar, e)?;
+-            let all: Vec<usize> = (0..t.n_columns()).collect();
+-            t.preload(&all)?;
+-            let cols: Vec<gcompress::table::Column> = all.iter().map(|&i| t.column(i).cloned()).collect::<Result<_>>()?;
+-            Some(RawTable::from_columns(&t.names(), &cols))
++            Some(RawTable::from_loaded(&t)?)
+         }
+         _ => None,
+     };
+@@ -1929,7 +1926,7 @@
+             if let Some(v) = &view {
+                 use rayon::prelude::*;
+                 let table_cols: Vec<(usize, usize)> = cols.iter().filter_map(|c| if let ViewColumn::Table(t, i) = c.1 { Some((t, i)) } else { None }).collect();
+-                summaries = table_cols.par_iter().map(|&(t, i)| Ok(((t, i), gcompress::table::summarise(v.tables[t].column(i)?)))).collect::<Result<_>>()?;
++                summaries = table_cols.par_iter().map(|&(t, i)| Ok(((t, i), gcompress::table::summarise(&v.tables[t].decode_column(i)?)))).collect::<Result<_>>()?;
+             }
+             writeln!(out, "column\ttype\tfrom{}", if a.summary { "\tsummary" } else { "" })?;
+             for (name, col) in &cols {
+@@ -1953,7 +1950,7 @@
+                 use rayon::prelude::*;
+                 let t = gcompress::table::LoadedTable::load(&ar, e)?;
+                 // decoding and summarising a column together, so few are held at once
+-                Some((0..t.n_columns()).into_par_iter().with_max_len(1).map(|i| t.column(i).map(gcompress::table::summarise)).collect::<Result<_>>()?)
++                Some((0..t.n_columns()).into_par_iter().with_max_len(1).map(|i| t.decode_column(i).map(|c| gcompress::table::summarise(&c))).collect::<Result<_>>()?)
+             } else {
+                 None
+             };
+diff -ru a/gcompress/src/table.rs b/gcompress/src/table.rs
+--- a/gcompress/src/table.rs	2026-12-22 09:56:37.883814533 +1000
++++ b/gcompress/src/table.rs	2026-12-22 09:56:37.909814538 +1000
+@@ -484,7 +484,7 @@
+             any = true;
+             int = int && parse_int(s).is_some();
+             real = real && (int || parse_real(s).is_some());
+-            if real && inexact.is_none() && !exact_as_real(s) {
++            if real && inexact.is_none() && !(int && s.len() <= 15) && !exact_as_real(s) {
+                 inexact = Some(s);
+             }
+             date = date && parse_date(s).is_some();
+@@ -1128,15 +1128,65 @@
+     pub files: Vec<String>,
+ }
+ 
++/// A decompressor on a thread of its own, read here a block at a time, so inflating and parsing
++/// overlap. Dropping it stops the thread.
++struct Ahead {
++    rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
++    buf: Vec<u8>,
++    pos: usize,
++}
++
++impl Ahead {
++    fn new(mut r: impl Read + Send + 'static) -> Result<Ahead> {
++        let (tx, rx) = std::sync::mpsc::sync_channel(8);
++        std::thread::Builder::new().name("gcompress-inflate".into()).spawn(move || loop {
++            let mut b = Vec::with_capacity(1 << 20);
++            let item = r.by_ref().take(1 << 20).read_to_end(&mut b).map(|_| b);
++            let last = item.as_ref().map_or(true, |b| b.is_empty());
++            if tx.send(item).is_err() || last {
++                break;
++            }
++        })?;
++        Ok(Ahead { rx, buf: Vec::new(), pos: 0 })
++    }
++}
++
++impl Read for Ahead {
++    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
++        let b = self.fill_buf()?;
++        let n = b.len().min(out.len());
++        out[..n].copy_from_slice(&b[..n]);
++        self.consume(n);
++        Ok(n)
++    }
++}
++
++impl BufRead for Ahead {
++    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
++        if self.pos == self.buf.len() {
++            // an empty block is the end; after it, or an error, the channel is closed
++            self.buf = match self.rx.recv() {
++                Ok(b) => b?,
++                Err(_) => Vec::new(),
++            };
++            self.pos = 0;
++        }
++        Ok(&self.buf[self.pos..])
++    }
++    fn consume(&mut self, n: usize) {
++        self.pos += n;
++    }
++}
++
+ fn open_text(path: &Path) -> Result<Box<dyn BufRead>> {
+     let mut f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+     let mut magic = [0u8; 4];
+     let n = f.read(&mut magic)?;
+     let head = std::io::Cursor::new(magic[..n].to_vec()).chain(f);
+     Ok(if n >= 2 && magic[..2] == [0x1f, 0x8b] {
+-        Box::new(BufReader::with_capacity(1 << 20, flate2::read::MultiGzDecoder::new(head)))
++        Box::new(Ahead::new(flate2::read::MultiGzDecoder::new(head))?)
+     } else if n == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
+-        Box::new(BufReader::with_capacity(1 << 20, zstd::stream::read::Decoder::new(head)?))
++        Box::new(Ahead::new(zstd::stream::read::Decoder::new(head)?)?)
+     } else {
+         Box::new(BufReader::with_capacity(1 << 20, head))
+     })
+@@ -1321,6 +1371,27 @@
+     }
+ 
+     /// A table decoded from an archive, back as text (for `table add --merge`).
++    pub fn from_loaded(t: &LoadedTable) -> Result<RawTable> {
++        let (names, rows) = (t.names(), t.rows());
++        let cols: Vec<RawColumn> = (0..names.len())
++            .into_par_iter()
++            .with_max_len(1)
++            .map(|i| {
++                let c = t.decode_column(i)?;
++                let (mut raw, mut s) = (RawColumn::default(), String::new());
++                for r in 0..rows {
++                    s.clear();
++                    c.write_text(r, &mut s);
++                    raw.push(&s);
++                }
++                raw.data.shrink_to_fit();
++                Ok(raw)
++            })
++            .collect::<Result<_>>()?;
++        Ok(RawTable { names, rows, cols, files: vec!["the archive".into()], origin: (0..rows).map(|r| (0, r as u64 + 1)).collect() })
++    }
++
++    /// As [`Self::from_loaded`], from columns already decoded.
+     pub fn from_columns(names: &[String], cols: &[Column]) -> RawTable {
+         let rows = cols.first().map_or(0, |c| c.len());
+         let mut t = RawTable { names: names.to_vec(), rows, files: vec!["the archive".into()], origin: (0..rows).map(|r| (0, r as u64 + 1)).collect(), ..Default::default() };
+@@ -1511,6 +1582,24 @@
+             bail!("table {}: the blob does not match the catalogue", entry.name);
+         }
+         let keys = stored.decode(0).with_context(|| format!("table {}", entry.name))?;
++        // rows are stored in catalogue order (review E10): walk both together, and fall back to a
++        // hash map when a key is not where that order puts it (tables of earlier builds)
++        let in_order = || -> Option<Vec<u32>> {
++            let mut out = vec![u32::MAX; ar.catalog.genomes.len()];
++            let mut r = 0;
++            for (g, o) in ar.catalog.genomes.iter().zip(&mut out) {
++                if r < stored.rows && matches!(keys.cell(r), Cell::Text(a) if a == g.accession) {
++                    *o = r as u32;
++                    r += 1;
++                }
++            }
++            (r == stored.rows).then_some(out)
++        };
++        if let Some(genome_row) = in_order() {
++            let live = (0..stored.rows as u32).collect();
++            let cols = (0..stored.n_columns()).map(|i| if i == 0 { OnceLock::from(Ok(keys.clone())) } else { OnceLock::new() }).collect();
++            return Ok(LoadedTable { entry: entry.clone(), stored, cols, genome_row, live });
++        }
+         // keys are unique and normalised when the table is added; any other key matches no genome
+         let row_of: HashMap<&str, u32, FastHash> = {
+             let mut m = HashMap::with_capacity_and_hasher(stored.rows, FastHash);
+@@ -1560,6 +1649,12 @@
+         cell.get_or_init(|| self.stored.decode(i).map_err(|e| format!("table {}: {e:#}", self.entry.name))).as_ref().map_err(|e| anyhow!("{e}"))
+     }
+ 
++    /// Column `i`, decoded for this call only: for work that needs each column once and must not
++    /// hold the whole table.
++    pub fn decode_column(&self, i: usize) -> Result<Column> {
++        self.stored.decode(i).with_context(|| format!("table {}", self.entry.name))
++    }
++
+     /// Decode the columns `idx` in parallel (they are otherwise decoded one at a time, as
+     /// they are first asked for).
+     pub fn preload(&self, idx: &[usize]) -> Result<()> {
+@@ -1623,8 +1718,13 @@
+     /// Genes per genome of each gene set, by (pack, index), worked out when first asked for.
+     #[allow(clippy::type_complexity)]
+     gene_counts: Vec<std::sync::OnceLock<HashMap<(u32, u32), u32>>>,
++    /// Per rank (in the order of [`RANKS`]) and taxon, where the rank's name is in the taxonomy
++    /// string: a scan over a rank would otherwise split the string for every genome.
++    ranks: [OnceLock<Vec<(u32, u32)>>; 7],
+ }
+ 
++const RANKS: [char; 7] = ['d', 'p', 'c', 'o', 'f', 'g', 's'];
++
+ /// The most columns SQLite holds in a table (`SQLITE_MAX_COLUMN`): a stored table and the
+ /// `genomes` view must keep within it.
+ pub const MAX_SQL_COLUMNS: usize = 2000;
+@@ -1698,13 +1798,13 @@
+         let tables: Vec<LoadedTable> = archive.catalog.tables.par_iter().map(|e| LoadedTable::load(&archive, e)).collect::<Result<_>>()?;
+         let columns = view_columns(&archive.catalog.tables, &archive.catalog.gene_sets);
+         let gene_counts = archive.catalog.gene_sets.iter().map(|_| Default::default()).collect();
+-        Ok(GenomeView { archive, tables, columns, gene_counts })
++        Ok(GenomeView { archive, tables, columns, gene_counts, ranks: Default::default() })
+     }
+ 
+     /// The catalogue's columns only; no table is read.
+     pub fn catalog_only(archive: Arc<Archive>) -> GenomeView {
+         let columns = view_columns(&[], &[]);
+-        GenomeView { archive, tables: Vec::new(), columns, gene_counts: Vec::new() }
++        GenomeView { archive, tables: Vec::new(), columns, gene_counts: Vec::new(), ranks: Default::default() }
+     }
+ 
+     /// The value of column `col` for genome `id` as text, as `list` writes it (nothing when
+@@ -1754,7 +1854,26 @@
+                 CatColumn::Verbatim => Cell::Bool(g.raw_mode),
+                 CatColumn::Taxonomy => Cell::Text(&cat.taxa[g.taxon as usize]),
+                 // the name without its "g__" prefix; empty when the taxonomy lacks the rank
+-                CatColumn::Rank(r) => Cell::Text(rank_of(&cat.taxa[g.taxon as usize], r)),
++                CatColumn::Rank(r) => {
++                    let taxon = &cat.taxa[g.taxon as usize];
++                    match RANKS.iter().position(|&x| x == r) {
++                        Some(k) => {
++                            let spans = self.ranks[k].get_or_init(|| {
++                                cat.taxa
++                                    .iter()
++                                    .map(|t| {
++                                        let name = rank_of(t, r);
++                                        let at = if name.is_empty() { 0 } else { name.as_ptr() as usize - t.as_ptr() as usize };
++                                        (at as u32, (at + name.len()) as u32)
++                                    })
++                                    .collect()
++                            });
++                            let (a, b) = spans[g.taxon as usize];
++                            Cell::Text(&taxon[a as usize..b as usize])
++                        }
++                        None => Cell::Text(rank_of(taxon, r)),
++                    }
++                }
+                 CatColumn::Genes(s) => {
+                     let counts = self.gene_counts[s].get_or_init(|| cat.gene_sets[s].locate().into_iter().map(|(k, v)| (k, v.2)).collect());
+                     match counts.get(&(g.pack, g.index)) {

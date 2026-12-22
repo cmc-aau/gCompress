@@ -34,17 +34,28 @@ impl Drop for TempFile {
 #[cfg(unix)]
 pub fn on_signals() {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    // a write past `ulimit -f` then fails with EFBIG, which cleans up, where the signal's
+    // default would kill the process
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGXFSZ, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP]) else { return };
     let _ = std::thread::Builder::new().name("gcompress-signals".into()).spawn(move || {
         if let Some(sig) = signals.forever().next() {
-            let paths = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
-            // the files in a directory sort after it: remove them first
+            // the lock is held until the process ends: a thread that would start another
+            // temporary file waits for it in `register`
+            let paths = PENDING.lock().unwrap_or_else(|e| e.into_inner());
             let mut files = 0;
-            for p in paths.iter().rev() {
-                if std::fs::remove_file(p).is_ok() {
-                    files += 1;
-                } else {
-                    let _ = std::fs::remove_dir(p);
+            // a second time for a file registered but not yet made the first time
+            for pass in 0..2 {
+                if pass == 1 && !paths.is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                // the files in a directory sort after it: remove them first
+                for p in paths.iter().rev() {
+                    if std::fs::remove_file(p).is_ok() {
+                        files += 1;
+                    } else {
+                        let _ = std::fs::remove_dir(p);
+                    }
                 }
             }
             if files > 0 {

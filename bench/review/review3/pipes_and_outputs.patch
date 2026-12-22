@@ -1,0 +1,80 @@
+--- ../main.dna.rs	2026-12-22 09:53:30.939785795 +1000
++++ src/main.rs	2026-12-22 09:53:30.957785801 +1000
+@@ -675,10 +675,16 @@
+     Ok(std::mem::ManuallyDrop::new(Arc::new(ar)))
+ }
+ 
++/// Whether `path` can be read a second time: a regular file, not stdin, a named pipe or the
++/// `/dev/fd/N` of a shell's `<(...)`, which are empty once read.
++fn readable_twice(path: &std::path::Path) -> bool {
++    path.as_os_str() != "-" && path.is_file()
++}
++
+ /// The accessions of a selection made only of `--genome` and `--list` (not `--list -`, which
+ /// can be read once only), normalised; `None` for any other selection.
+ fn accessions_only(sel: &Selection) -> Result<Option<Vec<String>>> {
+-    if sel.all || !sel.taxon.is_empty() || sel.sql.is_some() || sel.where_.is_some() || sel.list.as_ref().is_some_and(|p| p.as_os_str() == "-") || (sel.genome.is_empty() && sel.list.is_none()) {
++    if sel.all || !sel.taxon.is_empty() || sel.sql.is_some() || sel.where_.is_some() || sel.list.as_ref().is_some_and(|p| !readable_twice(p)) || (sel.genome.is_empty() && sel.list.is_none()) {
+         return Ok(None);
+     }
+     let mut accs: Vec<String> = sel.genome.iter().map(|a| gcompress::catalog::normalize_accession(a).to_string()).collect();
+@@ -1044,7 +1050,14 @@
+     }
+     let mut accs: Vec<String> = sel.genome.clone();
+     if let Some(p) = &sel.list {
+-        accs.extend(read_accessions(p)?);
++        let listed = read_accessions(p)?;
++        if listed.is_empty() {
++            bail!("--list: {} lists no accessions", p.display());
++        }
++        accs.extend(listed);
++    }
++    if sel.genome.iter().any(|a| gcompress::catalog::normalize_accession(a).is_empty()) {
++        bail!("--genome: the accession is empty");
+     }
+     let mut missing = Vec::new();
+     if let Some(q) = &sel.sql {
+@@ -1208,7 +1221,7 @@
+     let regions = !a.region.is_empty() || a.regions.is_some();
+     let wanted = match regions {
+         // the accessions of the regions; a region that does not parse is reported later
+-        true if a.regions.as_ref().is_none_or(|p| p.as_os_str() != "-") => {
++        true if a.regions.as_ref().is_none_or(|p| readable_twice(p)) => {
+             let mut specs = a.region.clone();
+             if let Some(p) = &a.regions {
+                 specs.extend(read_accessions(p)?);
+@@ -1675,6 +1688,12 @@
+     })
+ }
+ 
++/// Whether two paths are one file, by any name or link.
++fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
++    use std::os::unix::fs::MetadataExt;
++    matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(x), Ok(y)) if (x.dev(), x.ino()) == (y.dev(), y.ino()))
++}
++
+ /// Check, before any long work, that `path` can be written: with `force` given, that it does
+ /// not exist unless `force` is true; and that its directory exists and takes a new file.
+ fn check_writable_output(path: &std::path::Path, force: Option<bool>) -> Result<()> {
+@@ -1880,6 +1899,11 @@
+     };
+     t.preload(&idx)?;
+     let cols: Vec<&gcompress::table::Column> = idx.iter().map(|&i| t.column(i)).collect::<Result<_>>()?;
++    if let Some(o) = &a.output {
++        if same_file(o, &a.archive) {
++            bail!("the output must be a different file from the archive");
++        }
++    }
+     let mut out = output(a.output.as_ref())?;
+     if !a.no_header {
+         writeln!(out, "{}", idx.iter().map(|&i| t.column_name(i)).collect::<Vec<_>>().join("\t"))?;
+@@ -2655,6 +2679,9 @@
+     let t0 = Instant::now();
+     // the output and the trees before the sketching, which takes long
+     check_writable_output(&a.output, None)?;
++    if let Some(p) = std::iter::once(&a.genomes).chain(&a.tree).find(|p| same_file(&a.output, p)) {
++        bail!("the output is an input too: {}", p.display());
++    }
+     let mut leaf_rank: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+     for t in &a.tree {
+         let d = gcompress::archive::read_genome_file(&t.to_string_lossy()).with_context(|| format!("--tree {}", t.display()))?;

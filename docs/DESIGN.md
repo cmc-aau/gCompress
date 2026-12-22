@@ -1361,6 +1361,8 @@ whole file. `rusqlite`'s virtual-table interface declares two of its traits `uns
 implementation must keep their layout (`#[repr(C)]`, the SQLite base struct first). The file also declares the
 table `Send`, which `rusqlite` requires of a module's data; the connection is used on one thread. No raw pointer
 is dereferenced in gCompress's own code: values go to SQLite through `rusqlite`'s safe `Context::set_result`.
+One call there is to SQLite directly, `sqlite3_hard_heap_limit64` with a number: the pragma for it can only lower
+the limit, for the whole process (third review, B68).
 Without the virtual table, SQL would need the table loaded into SQLite first, which §3 of `docs/METADATA.md`
 measured at 3.3 s and 1.2 GB per query.
 
@@ -1826,3 +1828,54 @@ when the set is created:
   GeneMarkS-2), with the gene and protein FASTA in the caller's own form, a `##FASTA` section checked against and
   rebuilt from the genome, and FragGeneScan's frame in column 8 (gene blob version 4; 1.9–14 bytes per gene).
   Files are named `<acc>.gff`, `.ffn` and `.faa`.
+
+## 25. Third review applied (2026-12-22)
+
+The third review ([REVIEW.md](REVIEW.md) §10) came with tested patches. All of them are in the code; the container
+format is the same, and binaries from before and after read each other's archives. What each fixes is in REVIEW.md;
+this section has what changed on the way in and what was measured with all of them together.
+
+**Changed from the prototypes.**
+
+- *gzip (E14).* The encoder writes literals with a Huffman code per 128 kB block and matches only for runs of one
+  byte. Repeated headers are then not shortened, which the review had not tested: over 197 genomes of R232, the 80
+  with the most contigs among them, files were 2–12% smaller than zlib's level 6 where headers are under 2% of the
+  FASTA, even at 2–3%, and up to 21% larger beyond. Genomes over 2% go to zlib at the level asked for.
+- *Replacing an archive (B51).* The output is opened for its lock only if it is a regular file (a named pipe would
+  have waited for a reader), and the path is checked again once locked.
+- *`list` with missing accessions (U18)* prints nothing, rather than a header row, when none was found.
+
+**Measured** (before is commit 971893d; 12 threads, warm page cache):
+
+| | Before | After |
+|---|---|---|
+| Build, 298 genomes of pooled packs | 38.6 s, 203 CPU-s | 32.3 s, 174 CPU-s |
+| `extract --all --tar --gzip 6`, the same | 10.8 s, 378 MB | 4.8 s, 365 MB (3.9 s without gzip) |
+| Proteins of 2,903 Helicobacter, `--null` | 10.4 s, 41 CPU-s | 8.5 s, 34 CPU-s |
+| `verify` of the same, with genes | 12.3 s, 45 CPU-s | 10.6 s, 40 CPU-s |
+| `table add` of 1,000 rows, R232's catalogue, 9 threads | 6.2 s, 30 CPU-s | 2.2 s, 2 CPU-s |
+
+**Checked.**
+
+- The rebuilt pooled packs hold the same files as before, and each binary verifies the other's archive. The
+  Helicobacter gene files (8,709) are the same bytes from both.
+- The GFF files of eight gene callers for 15 genomes are stored, or refused, for the same genomes as before.
+- Each bug has a test that fails on 971893d, except B51 and B54 (`tests/locks.rs`, which needs the new library
+  calls) and B64 and B70 (unit and fuzz tests); B68 is in the Python module's test. All tests pass, clippy is clean,
+  and the fuzz tests pass with overflow checks.
+- `verify -t 64` of the R232 archive with genes passed: the MD5s of 901,341 genomes, and the gene files of 901,340
+  rebuilt and matching their checksums, in 16 min 58 s with 85 GB peak (`bench/review/review3/r232_verify.log`). §24's
+  1 h 6 min was with the code before the second review's E5 as well, so the two do not measure this review alone.
+
+**The bugs that had no patch** (the rest of B50, B60, B69 and the smaller ones of REVIEW.md §10.1) were fixed after
+that verify. No format changes, and the archive's files come out the same: 1,800 gene files of 600 random genomes of
+R232 are identical, and extracting 400 Salmonella takes the same time.
+
+- *Booleans (B60)* are refused, not translated. SQLite passes a virtual table only the simplest comparisons, so a
+  translation would work in `WHERE rep = 't'` and not inside an `OR` or a `CASE`. The query's own words are checked
+  instead (`compared_with_text` in `sql.rs`), before any column is decoded.
+- *Gene bases (B69)* are capped at 16 times the genome's. Genes cover a genome about once, and the check is made
+  before any sequence is copied.
+- *Another genome's FASTA* is told by comparing sequences position by position. Counting every difference named
+  three good genomes, whose proteins differed only by their final `*`, and comparing the differing stretch named two
+  that Prodigal-gv translated with another code.
