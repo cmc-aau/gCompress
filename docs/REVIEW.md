@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-21 20:43, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-21 21:35, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -35,7 +35,7 @@ reviewed.
 | 5. Streaming (5) | S3, S4 (with the format change: 1.5–1.6x on pooled packs), S5; S2 in part | none: R232 is rebuilt with the new literal model ([DESIGN.md](DESIGN.md) §22). S1 is advice on usage, not a change |
 | 6. Features (24) | all 24 | none |
 | 9. Second review (2026-12-21) | E1, E2: decoding about a quarter and encoding about a fifth faster on pooled packs, same format. E3 and C1 were measured and not adopted. All 29 bugs, B20–B48, are fixed. E4–E12 and U1–U14 are done (R232 plans 2.5–3.8x faster, build memory 12–32% lower, point lookups a quarter faster with 40% less memory) | none |
-| 10. Third review (2026-12-22) | all 24 bugs, B49–B72, and the smaller ones of §10.1; E13–E20 (pooled packs encode about 16% faster, gzip output at nearly the speed of plain, a genus's proteins in 20 GB, not 129); U15–U20 | none |
+| 10. Third review (2026-12-22) | all 24 bugs, B49–B72, and the smaller ones of §10.1; E13–E20 (pooled packs encode about 16% faster, gzip output at nearly the speed of plain, a genus's proteins in 20 GB, not 129); U15–U20 | E17 made `verify` of all of R232 slower: 17 to 29 min, with 85 to 32 GB |
 
 How far the addressed items were taken:
 
@@ -586,7 +586,7 @@ As they were found:
 | E14 | **`extract --gzip` spends nearly all its time in zlib's match search, which does not pay on DNA.** An encoder that uses Huffman codes and only looks for runs is faster and its files are smaller. | `main.rs:1375`, `1402` | confirmed on 593 genomes (2.5 GB), `--tar --gzip 6`, 12 threads: 18.0–18.8 s to 3.8 s, 739 to 716 MB, against 3.7 s without gzip; every genome's MD5 matches after `gzip -d`. agent: 4.8 GB of Helicobacter 82 to 7.3 s | gzip output at almost the speed of plain output. About 300 lines, no new dependency. Prototype: `dna_gzip.patch`. **Done**, with one change. The encoder takes no matches between headers, so genomes in thousands of short contigs came out up to 21% larger than with zlib: a genome whose headers are more than 2% of the file (about 0.4% of R232, estimated) is left to zlib. The rest of 197 genomes were 2–12% smaller than at level 6. 298 genomes of pooled packs: 10.8 to 4.8 s, 3.5% smaller |
 | E15 | **Every small change recompresses the whole catalogue** at zstd level 19. Sections that did not change can be copied. | `catalog.rs:91`, `archive.rs:316` | agent, with R232's catalogue: `table add` 5.4 to 2.2 s (24 to 2 CPU-seconds), `append` of one genome 4.4 to 1.7 s | Prototype: `container_all.patch`. **Done**; run again with R232's catalogue in a stand-in file: `table add` 6.2 to 2.2 s, 30 to 2 CPU-seconds, the same listing |
 | E16 | **Rendering genes** copies every gene even for GFF only, reads contigs a byte at a time, and the `gff` and `ncbi` profiles do not use E5's table. | `genes.rs:224`, `932`; `gff.rs:371` | confirmed with all patches together, 2,903 Helicobacter at 12 threads: `verify` 45 to 40 CPU-seconds (12.3 to 10.6 s), proteins 41 to 34 CPU-seconds (10.4 to 8.5 s) | Prototype: `genes.patch`, `gff.patch`. **Done**; the gene files of 2,903 Helicobacter are the same bytes |
-| E17 | **The 129 GB for a genus's proteins** ([DESIGN.md](DESIGN.md) §24) is one decoded pack of up to 2 GB for each of 64 threads, not the genes. | `archive.rs:2125-2188` | agent: 24 packs of proteins at 12 threads take 34.7 s and 24.6 GB, or 46.4 s and 4.6 GB with `--max-memory 6G` | start fewer packs and render each in parallel. **Done**: 129 to 20 GB for the genus, 50 to 52–54 s without writing the files; `verify` with genes 49–55 to 13–15 GB on 1,831 genomes ([DESIGN.md](DESIGN.md) §25) |
+| E17 | **The 129 GB for a genus's proteins** ([DESIGN.md](DESIGN.md) §24) is one decoded pack of up to 2 GB for each of 64 threads, not the genes. | `archive.rs:2125-2188` | agent: 24 packs of proteins at 12 threads take 34.7 s and 24.6 GB, or 46.4 s and 4.6 GB with `--max-memory 6G` | start fewer packs and render each in parallel. **Done**: 129 to 20 GB for the genus, 50 to 52–54 s without writing the files; `verify` with genes 49–55 to 13–15 GB on 1,831 genomes ([DESIGN.md](DESIGN.md) §25). **But slower on all of R232**: `verify` with genes takes 29 min 11 s and 32 GB, against 16 min 58 s and 85 GB. Open |
 | E18 | **`genes add` memory for the `ncbi` and `gff` profiles** grows with the pack and is not in the budget: every genome is held as parsed lines. | `archive.rs:2351-2364`, `2428` | agent: 40 *E. coli* at one thread take 845 MB for PGAP files, 223 MB for Prodigal; about 6 GB a thread for a full pack is an extrapolation | share the repeated strings, and count it. **Done** another way: a genome's genes are turned into compressed columns once checked, and all of it is counted. 120 *E. coli*: 2.7 to 1.3 GB on one thread; at 24 threads with `--max-memory 1500M` 4.2 to 1.8 GB, and 56 to 8 s without a limit, since columns are now compressed in parallel. The stored bytes are the same |
 | E19 | **`append --order` is quadratic in the new genomes of a species.** | `archive.rs:946` | agent: 40,000 genomes 19 to 0.03 s, same plans in 3,000 random cases | Prototype: `container_all.patch`. **Done** |
 | E20 | **Tables.** `table add` inflates and parses on one thread, `--merge` holds both tables, `schema --summary` keeps every column, and Python makes one string per cell. | `table.rs`, `sql.rs`, `python/src/lib.rs` | agent, 901,341 rows: `table add` 20.0 to 16–18 s, `--merge` 23–25 to 17.7 s, `--summary` 2.0 to 1.3 GB; a Python text column 56 to 6 ms | Prototype: `tables_speed.patch`, `tables_python.patch`. **Done** |
@@ -624,5 +624,6 @@ installed here), and the progress bar on a terminal.
 
 ### 10.5 What is left, in suggested order
 
-Nothing: every item of this review is fixed or done. Not measured again on all of R232: `verify` with genes and
-`genes add`, after E17 and E18.
+1. The time E17 costs on all of R232: `verify` with genes went from 17 to 29 min ([DESIGN.md](DESIGN.md) §25).
+
+Every other item of this review is fixed or done. `genes add` was not measured again on all of R232 after E17 and E18.

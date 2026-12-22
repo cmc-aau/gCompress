@@ -1919,7 +1919,20 @@ keeps until a pack is done, and how much it needs while it works on a genome.
 | the same on 1 thread | 92 s, 2.7 GB | 88 s, 1.3 GB |
 | `genes add` (Prodigal), 305 genomes in 32 packs, 32 threads | 10 s, 46 GB | 11 s, 12 GB |
 
-A full `verify` or `genes add` of R232 was not run again.
+**On all of R232 this is a regression in time.** `verify -t 64` with genes passed (the MD5s of 901,341 genomes, the
+gene files of 901,340; `bench/review/review3/r232_verify_e17.log`), but took 29 min 11 s with 32 GB peak, against
+16 min 58 s with 85 GB before E17. User time is about the same (37,700 against 35,500 s); system time is 42,300
+against 4,500 s, with 410 million thread switches. It is the code and not the machine: in the first 60 s on the same
+archive the build before E17 checked 45,151 genomes and this one 20,567.
+
+- The samples above did not show it: they are mostly *E. coli*. On 40 packs of one species and 40 pooled packs, taken at
+  random, `verify` is 19% and 17% slower.
+- E17 assumed that work on genes far outweighs decoding. In one pack of each kind, decoding is 24% of `verify` for a
+  single species, and 59% for a pooled pack.
+- Why the whole archive loses much more than the samples is not known yet; the system time points at threads without
+  work. Not fixed.
+
+A full `genes add` of R232 was not run again.
 
 **Catalogue version 6 (U17)** adds a last section with a bit per genome, set for species representatives. It is
 written only when a genome is marked, so other archives stay readable by older builds. The column is called

@@ -405,7 +405,9 @@ groups above it: a Slurm job's or a systemd unit's limit, cgroup v1 or v2), or `
 The budget is a plan, not an enforced limit: the estimates are measured averages.
 
 Writing, checking and adding genes takes much longer per genome than decoding, so a few packs at
-a time (4, and one more for every ten threads) keep all threads busy. `genes add` also counts the
+a time are open (4, and one more for every ten threads). This saves memory and can cost time:
+`verify` of GTDB R232 with genes takes 29 minutes and 32 GB on 64 threads, where a pack on every
+thread took 17 minutes and 85 GB. `genes add` also counts the
 memory of the genes it is checking.
 
 ### Checking an archive
