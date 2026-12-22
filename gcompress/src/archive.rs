@@ -714,7 +714,8 @@ fn write_packs<W: Write>(
 pub struct AppendOptions {
     /// Accessions to drop from the catalogue (their bytes stay in their packs).
     pub remove: Vec<String>,
-    /// New taxonomy for existing genomes (accession -> taxonomy string).
+    /// New taxonomy for existing genomes (accession -> taxonomy string). An empty one is no
+    /// taxonomy: the genome keeps the one it has.
     pub retaxonomy: HashMap<String, String>,
     /// Removed genomes to list again, each with the taxonomy to give it. They come from
     /// [`Archive::restorable`], which has checked that the input still has the stored content.
@@ -869,7 +870,7 @@ fn edit_catalog(cat: &mut Catalog, aopts: &AppendOptions, sum: &mut AppendSummar
     sum.removed = before - cat.genomes.len();
     let mut taxon_id: HashMap<String, u32> = cat.taxa.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
     for g in cat.genomes.iter_mut() {
-        if let Some(t) = aopts.retaxonomy.get(&g.accession) {
+        if let Some(t) = aopts.retaxonomy.get(&g.accession).filter(|t| !t.is_empty()) {
             let id = intern_taxon(&mut cat.taxa, &mut taxon_id, t);
             if id != g.taxon {
                 if detail {
@@ -942,7 +943,7 @@ pub fn plan_append(
             _ => t.find(";g__").map(|i| &t[..i]),
         }
     }
-    let tax_of = |g: &GenomeEntry| -> &str { retaxonomy.get(&g.accession).map(|s| s.as_str()).unwrap_or(&cat.taxa[g.taxon as usize]) };
+    let tax_of = |g: &GenomeEntry| -> &str { retaxonomy.get(&g.accession).map(|s| s.as_str()).filter(|t| !t.is_empty()).unwrap_or(&cat.taxa[g.taxon as usize]) };
     let usable = |g: &GenomeEntry| cat.packs[g.pack as usize].ref_pack.is_none();
     let mut home: Vec<Option<u32>> = vec![None; genomes.len()];
 
@@ -1658,7 +1659,7 @@ impl Archive {
     /// Split genomes that are not in the catalogue into those that need no encoding and the
     /// rest. A genome needs none if an append removed it and its input file still has the
     /// stored length and MD5: listing it again is enough. The returned entries carry the
-    /// taxonomy of the input, ready for [`AppendOptions::restore`]. Only inputs whose accession
+    /// taxonomy of the input (or, if it is empty, the one the genome had), ready for [`AppendOptions::restore`]. Only inputs whose accession
     /// matches a removed genome are read.
     pub fn restorable(&self, genomes: Vec<InputGenome>) -> Result<(Vec<RemovedGenome>, Vec<InputGenome>)> {
         let removed = self.removed_genomes()?;
@@ -1678,7 +1679,8 @@ impl Archive {
                 let data = read_genome_file(&g.path)?;
                 let md5 = pack::md5_of(&data);
                 let same = candidates.iter().find(|r| r.entry.raw_size == data.len() as u64 && r.entry.md5 == md5);
-                Ok(same.map(|r| RemovedGenome { entry: r.entry.clone(), taxonomy: g.taxonomy.clone() }))
+                // with no taxonomy given, the one it had
+                Ok(same.map(|r| RemovedGenome { entry: r.entry.clone(), taxonomy: if g.taxonomy.is_empty() { r.taxonomy.clone() } else { g.taxonomy.clone() } }))
             })
             .collect::<Result<_>>()?;
         let (mut restore, mut fresh) = (Vec::new(), Vec::new());
@@ -1785,7 +1787,17 @@ impl Archive {
     /// blobs and bytes read.
     pub fn check_gene_blobs(&self, decode: bool) -> Result<(usize, u64)> {
         let blobs: Vec<&BlobRef> = self.catalog.gene_sets.iter().flat_map(|s| &s.blobs).collect();
-        blobs.par_iter().try_for_each(|b| -> Result<()> {
+        if let Some((.., e)) = self.damaged_gene_blobs(decode).into_iter().next() {
+            return Err(e);
+        }
+        Ok((blobs.len(), blobs.iter().map(|b| b.len).sum()))
+    }
+
+    /// The gene blobs that fail [`Archive::check_gene_blobs`]: the gene set (its place in the
+    /// catalogue), the blob and the reason.
+    pub fn damaged_gene_blobs(&self, decode: bool) -> Vec<(usize, &BlobRef, anyhow::Error)> {
+        let blobs: Vec<(usize, &BlobRef)> = self.catalog.gene_sets.iter().enumerate().flat_map(|(i, s)| s.blobs.iter().map(move |b| (i, b))).collect();
+        let check = |b: &BlobRef| -> Result<()> {
             let bytes = self.read_gene_bytes(b)?;
             if decode {
                 let blob = genes::AnyBlob::parse(&bytes).with_context(|| format!("gene blob of pack {}", b.pack))?;
@@ -1798,8 +1810,8 @@ impl Archive {
                 }
             }
             Ok(())
-        })?;
-        Ok((blobs.len(), blobs.iter().map(|b| b.len).sum()))
+        };
+        blobs.par_iter().filter_map(|&(s, b)| check(b).err().map(|e| (s, b, e))).collect()
     }
 
     /// A table's blob, its directory read now and its columns when decoded.
@@ -1815,7 +1827,15 @@ impl Archive {
     /// Read every table, check its checksums and decode all its columns. Returns the tables
     /// and their total size.
     pub fn check_tables(&self, decode: bool) -> Result<(usize, u64)> {
-        for t in &self.catalog.tables {
+        match self.damaged_tables(decode).into_iter().next() {
+            Some((_, e)) => Err(e),
+            None => Ok((self.catalog.tables.len(), self.catalog.tables.iter().map(|t| t.len).sum())),
+        }
+    }
+
+    /// The tables that fail [`Archive::check_tables`], by name, each with the reason.
+    pub fn damaged_tables(&self, decode: bool) -> Vec<(String, anyhow::Error)> {
+        let check = |t: &TableEntry| -> Result<()> {
             let blob = self.read_table_bytes(t)?;
             if decode {
                 let s = crate::table::StoredTable::parse(blob, self.stored_genomes()).with_context(|| format!("table {}", t.name))?;
@@ -1829,8 +1849,9 @@ impl Archive {
                     }
                 }
             }
-        }
-        Ok((self.catalog.tables.len(), self.catalog.tables.iter().map(|t| t.len).sum()))
+            Ok(())
+        };
+        self.catalog.tables.iter().filter_map(|t| check(t).err().map(|e| (t.name.clone(), e))).collect()
     }
 
     /// Pack `pack` of the catalogue, or an error naming it if there is no such pack.
@@ -1976,16 +1997,24 @@ impl Archive {
     /// (The catalogue's own checksum is checked when the archive is opened.) Returns the
     /// number of packs and their bytes.
     pub fn check_packs(&self) -> Result<(usize, u64)> {
+        match self.damaged_packs().into_iter().next() {
+            Some((_, e)) => Err(e),
+            None => Ok((self.catalog.packs.len(), self.catalog.packs.iter().map(|p| p.len).sum())),
+        }
+    }
+
+    /// The packs that cannot be read or do not match their checksum, each with the reason.
+    pub fn damaged_packs(&self) -> Vec<(u32, anyhow::Error)> {
         let ids: Vec<u32> = (0..self.catalog.packs.len() as u32).collect();
         let total = self.catalog.packs.iter().map(|p| p.len).sum();
         let progress = crate::progress::Progress::new("Checking packs", total, crate::progress::Unit::Bytes);
-        ids.par_iter().try_for_each(|&p| {
-            self.read_pack_bytes(p)?;
-            progress.inc(self.catalog.packs[p as usize].len);
-            Ok::<(), anyhow::Error>(())
-        })?;
-        drop(progress);
-        Ok((ids.len(), self.catalog.packs.iter().map(|p| p.len).sum()))
+        ids.par_iter()
+            .filter_map(|&p| {
+                let r = self.read_pack_bytes(p);
+                progress.inc(self.catalog.packs[p as usize].len);
+                r.err().map(|e| (p, e))
+            })
+            .collect()
     }
 
     /// Write a new archive at `out` that holds the genomes `ids` of this one. Packs are copied
@@ -2232,10 +2261,26 @@ impl Archive {
     /// FASTA bytes. `f` runs on many threads at once and in no particular order; it may take
     /// the buffer (`std::mem::take`) to hand it to another thread without copying.
     /// With `verify`, every genome's MD5 is checked against the catalogue.
+    ///
+    /// The first error stops the work: see [`Archive::par_for_each_or`] to go on past damage.
     pub fn par_for_each<F>(&self, ids: &[u32], verify: bool, f: F) -> Result<()>
     where
         F: Fn(&GenomeEntry, &mut Vec<u8>) -> Result<()> + Sync,
     {
+        self.par_for_each_or(ids, verify, |_, _, e| Err(e), f)
+    }
+
+    /// [`Archive::par_for_each`], with a say in what happens when genomes cannot be read: a pack
+    /// that is damaged, one whose reference pack is, or a genome that does not match its MD5
+    /// (with `verify`). `damaged` gets the pack, the ids of the selected genomes that are lost
+    /// with it, and the error; when it returns `Ok`, the work goes on without them. An error of
+    /// `f` always stops it.
+    pub fn par_for_each_or<F, D>(&self, ids: &[u32], verify: bool, damaged: D, f: F) -> Result<()>
+    where
+        F: Fn(&GenomeEntry, &mut Vec<u8>) -> Result<()> + Sync,
+        D: Fn(u32, &[u32], anyhow::Error) -> Result<()> + Sync,
+    {
+        let damaged = &damaged;
         let mut by_pack: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         for &id in ids {
             by_pack.entry(self.genome_entry(id)?.pack).or_default().push(id);
@@ -2277,10 +2322,15 @@ impl Archive {
             let deps: Vec<&(u32, Vec<u32>)> = items.iter().filter(|(p, _)| p != root).collect();
             let mut root_syms: Option<Vec<u8>> = None;
             if let Some((_, members)) = items.iter().find(|(p, _)| p == root) {
-                let d = self.decode_for(*root, members, !deps.is_empty(), &[])?;
-                self.render_members(&d, members, verify, par, f)?;
-                if !deps.is_empty() {
-                    root_syms = Some(d.symbols()?);
+                match self.decode_for(*root, members, !deps.is_empty(), &[]) {
+                    Ok(d) => {
+                        self.render_members(&d, members, verify, par, damaged, f)?;
+                        if !deps.is_empty() {
+                            // an error is met again, and reported for the packs it affects, below
+                            root_syms = d.symbols().ok();
+                        }
+                    }
+                    Err(e) => damaged(*root, members, e)?,
                 }
             }
             if deps.is_empty() {
@@ -2288,11 +2338,20 @@ impl Archive {
             }
             let syms = match root_syms {
                 Some(s) => s,
-                None => self.pack_symbols(*root)?,
+                None => match self.pack_symbols(*root) {
+                    Ok(s) => s,
+                    // the packs that need it are lost with it; damage of their own is told first
+                    Err(e) => {
+                        return deps.par_iter().try_for_each(|(pack, members)| {
+                            let own = self.read_pack_bytes(*pack).err();
+                            damaged(*pack, members, own.unwrap_or_else(|| anyhow!("its reference pack {root} cannot be read: {e:#}")))
+                        })
+                    }
+                },
             };
-            deps.par_iter().try_for_each(|(pack, members)| {
-                let d = self.decode_for(*pack, members, false, &syms)?;
-                self.render_members(&d, members, verify, par, f)
+            deps.par_iter().try_for_each(|(pack, members)| match self.decode_for(*pack, members, false, &syms) {
+                Ok(d) => self.render_members(&d, members, verify, par, damaged, f),
+                Err(e) => damaged(*pack, members, e),
             })
         })
     }
@@ -2320,10 +2379,12 @@ impl Archive {
         pack::decode_pack_ref(&self.read_pack_bytes(pack)?, w, reference)
     }
 
-    fn render_members<F>(&self, d: &DecodedPack, members: &[u32], verify: bool, par: bool, f: &F) -> Result<()>
+    fn render_members<F, D>(&self, d: &DecodedPack, members: &[u32], verify: bool, par: bool, damaged: &D, f: &F) -> Result<()>
     where
         F: Fn(&GenomeEntry, &mut Vec<u8>) -> Result<()> + Sync,
+        D: Fn(u32, &[u32], anyhow::Error) -> Result<()> + Sync,
     {
+        let lost = |id: u32, e: anyhow::Error| damaged(self.catalog.genomes[id as usize].pack, &[id], e);
         // rendering, MD5 and the sink (gzip, file write) are per genome and independent
         if verify {
             // MD5 is checked a batch of genomes at a time: eight buffers hash together several
@@ -2344,15 +2405,23 @@ impl Archive {
                 if bufs.len() < ids.len() {
                     bufs.resize_with(ids.len(), Vec::new);
                 }
-                for (buf, &id) in bufs.iter_mut().zip(ids) {
+                let mut skip = [false; VERIFY_BATCH_GENOMES];
+                for ((buf, &id), skip) in bufs.iter_mut().zip(ids).zip(&mut skip) {
                     buf.clear();
-                    d.render_genome(self.catalog.genomes[id as usize].index as usize, buf)?;
+                    if let Err(e) = d.render_genome(self.catalog.genomes[id as usize].index as usize, buf) {
+                        lost(id, e)?;
+                        *skip = true;
+                    }
                 }
                 let digests = crate::md5mb::md5_many(&bufs[..ids.len()].iter().map(|b| &b[..]).collect::<Vec<_>>());
-                for ((buf, &id), md5) in bufs.iter_mut().zip(ids).zip(digests) {
+                for (((buf, &id), md5), skip) in bufs.iter_mut().zip(ids).zip(digests).zip(skip) {
                     let g = &self.catalog.genomes[id as usize];
+                    if skip {
+                        continue;
+                    }
                     if buf.len() as u64 != g.raw_size || md5 != g.md5 {
-                        bail!("verification failed for {}", g.accession);
+                        lost(id, anyhow!("verification failed for {}", g.accession))?;
+                        continue;
                     }
                     f(g, buf)?;
                 }
@@ -2368,8 +2437,10 @@ impl Archive {
         let one = |buf: &mut Vec<u8>, id: u32| -> Result<()> {
             let g = &self.catalog.genomes[id as usize];
             buf.clear();
-            d.render_genome(g.index as usize, buf)?;
-            f(g, buf)
+            match d.render_genome(g.index as usize, buf) {
+                Ok(()) => f(g, buf),
+                Err(e) => lost(id, e),
+            }
         };
         if par {
             members.par_iter().try_for_each_init(Vec::new, |buf, &id| one(buf, id))
@@ -2796,6 +2867,11 @@ impl<'a> GeneReader<'a> {
         }
         let cache = uses.into_iter().map(|(b, n)| (b, (Default::default(), n))).collect();
         Ok(GeneReader { ar, set, located, cache: std::sync::Mutex::new(cache) })
+    }
+
+    /// The gene set: its place in the catalogue.
+    pub fn set(&self) -> usize {
+        self.set
     }
 
     /// The profile of the set.

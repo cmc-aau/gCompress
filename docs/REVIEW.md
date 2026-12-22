@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-21 19:12, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-21 19:32, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -35,7 +35,7 @@ reviewed.
 | 5. Streaming (5) | S3, S4 (with the format change: 1.5–1.6x on pooled packs), S5; S2 in part | none: R232 is rebuilt with the new literal model ([DESIGN.md](DESIGN.md) §22). S1 is advice on usage, not a change |
 | 6. Features (24) | all 24 | none |
 | 9. Second review (2026-12-21) | E1, E2: decoding about a quarter and encoding about a fifth faster on pooled packs, same format. E3 and C1 were measured and not adopted. All 29 bugs, B20–B48, are fixed. E4–E12 and U1–U14 are done (R232 plans 2.5–3.8x faster, build memory 12–32% lower, point lookups a quarter faster with 40% less memory) | none |
-| 10. Third review (2026-12-22) | all 24 bugs, B49–B72, and the smaller ones of §10.1; E13–E16, E19 and E20 (pooled packs encode about 16% faster, gzip output at nearly the speed of plain); U18 | E17 and E18 (memory for genes); U15–U17, U19 and U20 |
+| 10. Third review (2026-12-22) | all 24 bugs, B49–B72, and the smaller ones of §10.1; E13–E16, E19 and E20 (pooled packs encode about 16% faster, gzip output at nearly the speed of plain); U15, U16 and U18 | E17 and E18 (memory for genes); U17, U19 and U20 |
 
 How far the addressed items were taken:
 
@@ -599,8 +599,8 @@ and 1.58 Gb into their packs). This is what `--anchors` avoids, at a cost in siz
 
 | ID | Finding | Evidence |
 |---|---|---|
-| U15 | **One damaged pack hides the rest.** `verify` names only the first bad pack, and `extract --all -O` stops there, losing intact packs that were in progress. `verify` could list every bad pack with its genomes, and `extract --keep-going` could skip them. | confirmed for `verify --quick`, with packs 1 and 5 of 12 damaged; agent for `extract`. **Open** |
-| U16 | **`append -g` with an empty taxonomy column erases the stored taxonomy** of the genomes in it; the log says only "N reclassified". Keep the stored one when the field is empty, and warn when most genomes change. | confirmed on 3 of 60 genomes. **Open** |
+| U15 | **One damaged pack hides the rest.** `verify` names only the first bad pack, and `extract --all -O` stops there, losing intact packs that were in progress. `verify` could list every bad pack with its genomes, and `extract --keep-going` could skip them. | confirmed for `verify --quick`, with packs 1 and 5 of 12 damaged; agent for `extract`. **Done**: `verify`, quick or not, checks everything and names each damaged pack, gene blob and table with its genomes; `extract --keep-going` writes the rest and exits 1; `--damaged FILE` lists the genomes for both (test `damage_is_listed_and_the_rest_extracted`) |
+| U16 | **`append -g` with an empty taxonomy column erases the stored taxonomy** of the genomes in it; the log says only "N reclassified". Keep the stored one when the field is empty, and warn when most genomes change. | confirmed on 3 of 60 genomes. **Done**: an empty field keeps the stored taxonomy, also of a removed genome that is restored, and a table that changes more than half of the genomes it shares with the archive gets a warning with an example (test `an_empty_taxonomy_keeps_the_stored_one`) |
 | U17 | **Representatives cannot be selected** in an archive built with `--representatives` unless it has a metadata table: the flag is not stored. One bit per genome would give `--representatives` for selections and a column. | agent. **Open** |
 | U18 | **`list` prints nothing if one accession is missing**, while `extract` writes what it found. | confirmed. Prototype: `lists_and_pzstd.patch`. **Done**; nothing is printed when nothing was found |
 | U19 | **Selections that find nothing.** `species = 's__Helicobacter pylori'` gives no hint that columns have no prefix, while `--taxon` needs one. An empty `--where` exits 0 and an empty `--taxon` exits 1. | agent; the exit code was seen again by hand. **Open** |
@@ -624,7 +624,8 @@ installed here), and the progress bar on a terminal.
 
 ### 10.5 What is left, in suggested order
 
-1. U15 and U16: name every damaged pack, and keep the taxonomy when the field is empty.
-2. E17 and E18 (memory for genes), then U17, U19 and U20.
+1. E17 and E18 (memory for genes).
+2. U17, U19 and U20.
 
-The bugs that were first on this list (the rest of B50, B60, B69 and the smaller ones) are fixed.
+The bugs that were first on this list (the rest of B50, B60, B69 and the smaller ones) are fixed, and U15 and U16 are
+done.

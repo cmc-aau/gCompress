@@ -315,7 +315,8 @@ struct AppendArgs {
     /// The archive (.gcz)
     archive: PathBuf,
     /// TSV: accession, FASTA path, GTDB taxonomy[, genome size bp]. Genomes not yet in the
-    /// archive are added; genomes already in it take this taxonomy. May be left out when only
+    /// archive are added; genomes already in it take this taxonomy (an empty one
+    /// keeps the taxonomy stored). May be left out when only
     /// --remove, --meta or --table is given.
     #[arg(short, long, required_unless_present_any = ["remove", "meta", "table", "genes"])]
     genomes: Option<PathBuf>,
@@ -549,10 +550,10 @@ struct ExtractArgs {
     skip_existing: bool,
     /// Write a contig, or part of one, to stdout as FASTA: ACCESSION:CONTIG or
     /// ACCESSION:CONTIG:FROM-TO, counted from 1 with both ends included. May be repeated
-    #[arg(long, value_name = "REGION", conflicts_with_all = ["all", "taxon", "genome", "list", "where_", "sql", "outdir", "tar", "gzip", "nested", "verify", "null", "files", "set", "require_genes", "skip_existing", "caller_gc"])]
+    #[arg(long, value_name = "REGION", conflicts_with_all = ["all", "taxon", "genome", "list", "where_", "sql", "outdir", "tar", "gzip", "nested", "verify", "null", "files", "set", "require_genes", "skip_existing", "caller_gc", "keep_going"])]
     region: Vec<String>,
     /// File of regions, one per line (see --region)
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "taxon", "genome", "list", "where_", "sql", "outdir", "tar", "gzip", "nested", "verify", "null", "files", "set", "require_genes", "skip_existing", "caller_gc"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "taxon", "genome", "list", "where_", "sql", "outdir", "tar", "gzip", "nested", "verify", "null", "files", "set", "require_genes", "skip_existing", "caller_gc", "keep_going"])]
     regions: Option<PathBuf>,
     /// Write all selected genomes, concatenated, to stdout (see --tar and --tag-headers for
     /// ways to keep the genomes apart)
@@ -573,6 +574,14 @@ struct ExtractArgs {
     /// Check MD5 of every extracted genome
     #[arg(long)]
     verify: bool,
+    /// Skip the genomes and genes that cannot be read because the archive is damaged, and
+    /// extract the rest. Each damaged pack is reported, and the exit status is 1
+    #[arg(long)]
+    keep_going: bool,
+    /// With --keep-going, write every genome skipped to this file (TSV: accession, pack, what
+    /// is lost, problem)
+    #[arg(long, value_name = "FILE", requires = "keep_going")]
+    damaged: Option<PathBuf>,
     /// Decode but discard output (throughput test)
     #[arg(long, conflicts_with_all = ["outdir", "stdout", "tar"])]
     null: bool,
@@ -750,6 +759,10 @@ struct VerifyArgs {
     /// decodes nothing, so it finds damaged bytes, not a genome that decodes wrongly
     #[arg(long)]
     quick: bool,
+    /// If the archive is damaged, write every genome that cannot be read, or whose genes
+    /// cannot, to this file (TSV: accession, pack, what is lost, problem)
+    #[arg(long, value_name = "FILE")]
+    damaged: Option<PathBuf>,
 }
 
 /// Upper limit of `--max-pack-bases`. A pack's sequence is one gseq stream of fewer than 2^32
@@ -1246,6 +1259,9 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
         true => None,
         false => accessions_only(&a.sel)?,
     };
+    if let Some(p) = &a.damaged {
+        check_list_output("--damaged", "damaged", DAMAGED_HEADER, p)?;
+    }
     let ar = open_archive_for(&a.archive, wanted, regions)?;
     if regions {
         if let Some(sep) = &a.tag_headers {
@@ -1303,6 +1319,8 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
         }
     }
     let no_genes = AtomicU64::new(0);
+    let losses = Losses::default();
+    let id_of = |g: &gcompress::catalog::GenomeEntry| ar.catalog.genomes.binary_search_by_key(&(g.pack, g.index), |x| (x.pack, x.index)).ok().map(|i| i as u32);
     if a.outdir.is_some() || a.tar {
         // accessions become file names: refuse any that would leave the output directory
         for &id in &ids {
@@ -1473,13 +1491,29 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
             };
             r.map_err(|e| anyhow::Error::from(e).context(format!("writing {}", path.display())))
         };
-        let decoded = ar.par_for_each(&ids, a.verify, |g, data| {
+        let damaged = |pack: u32, lost: &[u32], e: anyhow::Error| {
+            if !a.keep_going {
+                return Err(e.context("the archive is damaged (`gcompress verify` lists what is lost; --keep-going extracts the rest)"));
+            }
+            progress.inc(lost.len() as u64);
+            losses.add(pack, lost.iter().copied(), None, &format!("{e:#}"));
+            Ok(())
+        };
+        let decoded = ar.par_for_each_or(&ids, a.verify, damaged, |g, data| {
             progress.inc(1);
+            let mut no_file = false;
             let files = match &gene_reader {
-                Some(r) => r.files(g, data, want, a.verify)?,
+                Some(r) => match r.files(g, data, want, a.verify) {
+                    Err(e) if a.keep_going => {
+                        no_file = true;
+                        losses.add(g.pack, id_of(g), Some(r.set()), &gene_problem(&e, g));
+                        None
+                    }
+                    f => f?,
+                },
                 None => None,
             };
-            if gene_reader.is_some() && files.is_none() {
+            if gene_reader.is_some() && files.is_none() && !no_file {
                 no_genes.fetch_add(1, Ordering::Relaxed);
             }
             if want_genome {
@@ -1510,15 +1544,26 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
     decoded?;
     let el = t0.elapsed().as_secs_f64();
     let b = bytes.load(Ordering::Relaxed);
-    info!("Extracted {} genomes, {:.3} GB in {:.2} s ({:.0} MB/s).", commas(ids.len() as u64), b as f64 / 1e9, el, b as f64 / 1e6 / el);
+    info!("Extracted {} genomes, {:.3} GB in {:.2} s ({:.0} MB/s).", commas((ids.len() - losses.genomes()) as u64), b as f64 / 1e9, el, b as f64 / 1e6 / el);
     let skipped = no_genes.load(Ordering::Relaxed);
     if skipped > 0 {
         warn!("{} of the selected genomes have no genes; no gene files were written for them.", commas(skipped));
     }
+    let lost = losses.report(&ar, a.damaged.as_deref())?;
     if n_missing > 0 {
-        bail!("{n_missing} requested taxa or accessions not found in the archive");
+        bail!("{n_missing} requested taxa or accessions not found in the archive{}", lost.map_or_else(String::new, |l| format!("; the archive is damaged: {l}")));
+    }
+    if let Some(l) = lost {
+        bail!("the archive is damaged: {l}; the rest was extracted");
     }
     Ok(())
+}
+
+/// The problem of a gene file, without the genome's name in front: genomes with the same
+/// problem are reported together.
+fn gene_problem(e: &anyhow::Error, g: &gcompress::catalog::GenomeEntry) -> String {
+    let s = format!("{e:#}");
+    s.strip_prefix(&format!("genes of {}: ", g.accession)).map_or(s.clone(), String::from)
 }
 
 /// Directories for the temporary files of `extract -O`, one per thread, under
@@ -1744,24 +1789,94 @@ fn check_not_archive(path: &std::path::Path) -> Result<()> {
 
 /// The header of the list `genes add --refused` writes.
 const REFUSED_HEADER: &str = "accession\treason\n";
+/// The header of the list `--damaged` writes.
+const DAMAGED_HEADER: &str = "accession\tpack\tlost\tproblem\n";
 
-/// Check, before the genes are read, that `--refused` can be written and replaces nothing but
-/// an earlier list of its own.
-fn check_refused_output(path: &std::path::Path) -> Result<()> {
+/// Check, before the work, that the list `option` names can be written and replaces nothing but
+/// an earlier list of its kind, which starts with `header`.
+fn check_list_output(option: &str, what: &str, header: &str, path: &std::path::Path) -> Result<()> {
     use std::io::Read;
     match std::fs::metadata(path) {
         Ok(m) if m.is_file() => {
             let mut head = Vec::new();
-            std::fs::File::open(path).and_then(|f| f.take(REFUSED_HEADER.len() as u64).read_to_end(&mut head)).with_context(|| format!("--refused {}", path.display()))?;
-            if !head.is_empty() && head != REFUSED_HEADER.as_bytes() {
-                bail!("--refused: {} exists and is not a list of refused genomes; it is not overwritten", path.display());
+            std::fs::File::open(path).and_then(|f| f.take(header.len() as u64).read_to_end(&mut head)).with_context(|| format!("{option} {}", path.display()))?;
+            if !head.is_empty() && head != header.as_bytes() {
+                bail!("{option}: {} exists and is not a list of {what} genomes; it is not overwritten", path.display());
             }
             Ok(())
         }
-        Ok(m) if m.is_dir() => bail!("--refused: {} is a directory", path.display()),
+        Ok(m) if m.is_dir() => bail!("{option}: {} is a directory", path.display()),
         // a pipe or a device
         Ok(_) => Ok(()),
-        Err(_) => check_writable_output(path, None).context("--refused"),
+        Err(_) => check_writable_output(path, None).with_context(|| option.to_string()),
+    }
+}
+
+/// A genome's id, and what is lost: `None` for its sequence, or a gene set's place.
+type Lost = (u32, Option<usize>);
+
+/// What a run past the damage of an archive could not read.
+#[derive(Default)]
+struct Losses {
+    /// with the pack and the problem
+    lost: std::sync::Mutex<BTreeMap<Lost, (u32, String)>>,
+}
+
+impl Losses {
+    /// Genomes `ids` of `pack` are lost, or their genes in set `set`. The first problem noted
+    /// for a genome stays.
+    fn add(&self, pack: u32, ids: impl IntoIterator<Item = u32>, set: Option<usize>, problem: &str) {
+        let mut lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            lost.entry((id, set)).or_insert_with(|| (pack, problem.replace(['\n', '\t'], " ")));
+        }
+    }
+
+    fn genomes(&self) -> usize {
+        self.lost.lock().unwrap_or_else(|e| e.into_inner()).keys().filter(|k| k.1.is_none()).count()
+    }
+
+    /// Log each problem with its genomes, write them all to `file`, and say in one line what
+    /// is lost; `None` if nothing is.
+    fn report(&self, ar: &Archive, file: Option<&std::path::Path>) -> Result<Option<String>> {
+        const SHOWN: usize = 50;
+        let lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
+        if lost.is_empty() {
+            return Ok(None);
+        }
+        let cat = &ar.catalog;
+        let what = |set: Option<usize>| set.map_or_else(|| "genome".to_string(), |s| format!("genes {}", cat.gene_sets[s].name));
+        let mut by: BTreeMap<(u32, Option<usize>, &str), Vec<u32>> = BTreeMap::new();
+        for (&(id, set), (pack, problem)) in lost.iter() {
+            by.entry((*pack, set, problem)).or_default().push(id);
+        }
+        for ((pack, set, problem), ids) in by.iter().take(SHOWN) {
+            let first: Vec<&str> = ids.iter().take(5).map(|&i| cat.genomes[i as usize].accession.as_str()).collect();
+            error!("Pack {pack}: {problem}. Lost: {}{} ({}{}).", if set.is_some() { "the genes of " } else { "" }, plural(ids.len() as u64, "genome", "genomes"), first.join(", "), if ids.len() > 5 { ", ..." } else { "" });
+        }
+        if by.len() > SHOWN {
+            error!("... and {} more problems{}.", commas((by.len() - SHOWN) as u64), if file.is_none() { " (--damaged FILE lists every genome)" } else { "" });
+        }
+        if let Some(p) = file {
+            let mut out = std::io::BufWriter::new(std::fs::File::create(p).with_context(|| format!("creating {}", p.display()))?);
+            out.write_all(DAMAGED_HEADER.as_bytes())?;
+            for (&(id, set), (pack, problem)) in lost.iter() {
+                writeln!(out, "{}\t{pack}\t{}\t{problem}", cat.genomes[id as usize].accession, what(set))?;
+            }
+            out.flush().with_context(|| format!("writing {}", p.display()))?;
+            info!("Wrote the genomes that are lost to {}.", p.display());
+        }
+        let genomes = lost.keys().filter(|k| k.1.is_none()).count();
+        let genes: std::collections::BTreeSet<u32> = lost.keys().filter(|k| k.1.is_some()).map(|k| k.0).collect();
+        let mut parts = Vec::new();
+        if genomes > 0 {
+            let packs: std::collections::BTreeSet<u32> = lost.iter().filter(|(k, _)| k.1.is_none()).map(|(_, v)| v.0).collect();
+            parts.push(format!("{} in {} cannot be read", plural(genomes as u64, "genome", "genomes"), plural(packs.len() as u64, "pack", "packs")));
+        }
+        if !genes.is_empty() {
+            parts.push(format!("the genes of {} cannot be read", plural(genes.len() as u64, "genome", "genomes")));
+        }
+        Ok(Some(parts.join(", and ")))
     }
 }
 
@@ -1903,7 +2018,7 @@ fn add_genes_from(archive: &std::path::Path, set: &str, file: &std::path::Path, 
 fn cmd_genes_add(a: GenesAddArgs) -> Result<()> {
     gcompress::genes::check_set_name(&a.set)?;
     if let Some(p) = &a.refused {
-        check_refused_output(p)?;
+        check_list_output("--refused", "refused", REFUSED_HEADER, p)?;
     }
     let rows = gcompress::genes::read_genes_table(&a.genes)?;
     info!("Read {} genomes from {}.", commas(rows.len() as u64), a.genes.display());
@@ -2521,50 +2636,102 @@ fn cmd_stats(a: StatsArgs) -> Result<()> {
 
 fn cmd_verify(a: VerifyArgs) -> Result<()> {
     let t0 = Instant::now();
+    if let Some(p) = &a.damaged {
+        check_list_output("--damaged", "damaged", DAMAGED_HEADER, p)?;
+    }
     let ar = open_archive(&a.archive)?;
-    if !ar.catalog.tables.is_empty() {
-        let (n, bytes) = ar.check_tables(!a.quick)?;
-        info!("Tables: {} ({}) match their checksums{}.", n, scaled(bytes, "B"), if a.quick { "" } else { ", decode, and have one row per accession" });
+    let cat = &ar.catalog;
+    // damage is collected, and reported once everything has been checked (review U15)
+    let losses = Losses::default();
+    let mut bad_tables = Vec::new();
+    if !cat.tables.is_empty() {
+        for (name, e) in ar.damaged_tables(!a.quick) {
+            error!("Table {name}: {e:#}.");
+            bad_tables.push(name);
+        }
+        if bad_tables.is_empty() {
+            let bytes = cat.tables.iter().map(|t| t.len).sum();
+            info!("Tables: {} ({}) match their checksums{}.", cat.tables.len(), scaled(bytes, "B"), if a.quick { "" } else { ", decode, and have one row per accession" });
+        }
     }
-    if !ar.catalog.gene_sets.is_empty() {
-        let (n, bytes) = ar.check_gene_blobs(!a.quick)?;
-        info!("Gene blobs: {} ({}) match their checksums{}.", commas(n as u64), scaled(bytes, "B"), if a.quick { "" } else { " and the gene set directory" });
+    let id_at = |pack: u32, index: u32| cat.genomes.binary_search_by_key(&(pack, index), |g| (g.pack, g.index)).ok().map(|i| i as u32);
+    if !cat.gene_sets.is_empty() {
+        let bad = ar.damaged_gene_blobs(!a.quick);
+        if bad.is_empty() {
+            let blobs = || cat.gene_sets.iter().flat_map(|s| &s.blobs);
+            info!("Gene blobs: {} ({}) match their checksums{}.", commas(blobs().count() as u64), scaled(blobs().map(|b| b.len).sum(), "B"), if a.quick { "" } else { " and the gene set directory" });
+        }
+        for (set, b, e) in bad {
+            losses.add(b.pack, b.live.iter().filter_map(|l| id_at(b.pack, l.index)), Some(set), &format!("{e:#}"));
+        }
     }
-    if a.quick {
-        info!("Checking the checksums of {} packs.", commas(ar.catalog.packs.len() as u64));
-        let (packs, bytes) = ar.check_packs()?;
-        let el = t0.elapsed().as_secs_f64();
-        info!(
-            "OK (quick): {} packs ({:.3} GB) and the catalogue match their checksums; no genome was decoded. {:.2} s ({:.0} MB/s)",
-            packs,
-            bytes as f64 / 1e9,
-            el,
-            bytes as f64 / 1e6 / el
-        );
-        return Ok(());
-    }
-    let ids: Vec<u32> = (0..ar.catalog.genomes.len() as u32).collect();
+    let ids: Vec<u32> = (0..cat.genomes.len() as u32).collect();
     let bytes = AtomicU64::new(0);
-    info!("Decoding {} genomes and checking their MD5s.", commas(ids.len() as u64));
-    let progress = gcompress::progress::Progress::new("Verifying genomes", ids.len() as u64, gcompress::progress::Unit::Items);
-    // genes are rebuilt from each genome and checked against their checksums
-    let readers: Vec<gcompress::archive::GeneReader> = (0..ar.catalog.gene_sets.len()).map(|s| gcompress::archive::GeneReader::new(&ar, s, &ids)).collect::<Result<_>>()?;
     let gene_genomes = AtomicU64::new(0);
-    ar.par_for_each(&ids, true, |g, d| {
-        bytes.fetch_add(d.len() as u64, Ordering::Relaxed);
-        for r in &readers {
-            if r.files(g, d, gcompress::genes::Want::ALL, true)?.is_some() {
-                gene_genomes.fetch_add(1, Ordering::Relaxed);
+    let mut bad_packs = 0;
+    if a.quick {
+        info!("Checking the checksums of {} packs.", commas(cat.packs.len() as u64));
+        let bad: BTreeMap<u32, String> = ar.damaged_packs().into_iter().map(|(p, e)| (p, format!("{e:#}"))).collect();
+        bad_packs = bad.len();
+        if !bad.is_empty() {
+            for (i, g) in cat.genomes.iter().enumerate() {
+                if let Some(e) = bad.get(&g.pack) {
+                    losses.add(g.pack, [i as u32], None, e);
+                } else if let Some(r) = cat.packs[g.pack as usize].ref_pack.filter(|r| bad.contains_key(r)) {
+                    losses.add(g.pack, [i as u32], None, &format!("its reference pack {r} cannot be read: {}", bad[&r]));
+                }
+            }
+            for (p, e) in bad.iter().filter(|(p, _)| !cat.genomes.iter().any(|g| g.pack == **p)) {
+                error!("Pack {p}: {e}. It holds no genome that is listed.");
             }
         }
-        progress.inc(1);
-        Ok(())
-    })?;
-    drop(progress);
+    } else {
+        info!("Decoding {} genomes and checking their MD5s.", commas(ids.len() as u64));
+        let progress = gcompress::progress::Progress::new("Verifying genomes", ids.len() as u64, gcompress::progress::Unit::Items);
+        // genes are rebuilt from each genome and checked against their checksums
+        let readers: Vec<gcompress::archive::GeneReader> = (0..cat.gene_sets.len()).map(|s| gcompress::archive::GeneReader::new(&ar, s, &ids)).collect::<Result<_>>()?;
+        let damaged = |pack: u32, lost: &[u32], e: anyhow::Error| {
+            progress.inc(lost.len() as u64);
+            losses.add(pack, lost.iter().copied(), None, &format!("{e:#}"));
+            Ok(())
+        };
+        ar.par_for_each_or(&ids, true, damaged, |g, d| {
+            bytes.fetch_add(d.len() as u64, Ordering::Relaxed);
+            for r in &readers {
+                match r.files(g, d, gcompress::genes::Want::ALL, true) {
+                    Ok(Some(_)) => {
+                        gene_genomes.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(None) => {}
+                    Err(e) => losses.add(g.pack, id_at(g.pack, g.index), Some(r.set()), &gene_problem(&e, g)),
+                }
+            }
+            progress.inc(1);
+            Ok(())
+        })?;
+        drop(progress);
+    }
     let el = t0.elapsed().as_secs_f64();
+    let lost = losses.report(&ar, a.damaged.as_deref())?;
+    let mut problems: Vec<String> = lost.into_iter().collect();
+    if problems.is_empty() && bad_packs > 0 {
+        problems.push(format!("{} with no listed genome", plural(bad_packs as u64, "damaged pack", "damaged packs")));
+    }
+    if !bad_tables.is_empty() {
+        problems.push(format!("{} cannot be read ({})", plural(bad_tables.len() as u64, "table", "tables"), bad_tables.join(", ")));
+    }
+    if !problems.is_empty() {
+        let intact = ids.len() - losses.genomes();
+        bail!("the archive is damaged: {}. {} of {} genomes are intact{}", problems.join("; "), commas(intact as u64), commas(ids.len() as u64), if intact < ids.len() { " (`gcompress extract --keep-going` writes them)" } else { "" });
+    }
+    if a.quick {
+        let bytes: u64 = cat.packs.iter().map(|p| p.len).sum();
+        info!("OK (quick): {} packs ({:.3} GB) and the catalogue match their checksums; no genome was decoded. {:.2} s ({:.0} MB/s)", cat.packs.len(), bytes as f64 / 1e9, el, bytes as f64 / 1e6 / el);
+        return Ok(());
+    }
     let b = bytes.load(Ordering::Relaxed);
     info!("OK: {} genomes, {:.3} GB in {:.2} s ({:.0} MB/s).", commas(ids.len() as u64), b as f64 / 1e9, el, b as f64 / 1e6 / el);
-    if !readers.is_empty() {
+    if !cat.gene_sets.is_empty() {
         info!("OK: the genes of {} genomes rebuilt and matching their checksums.", commas(gene_genomes.load(Ordering::Relaxed)));
     }
     Ok(())
@@ -2882,6 +3049,29 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     let ar = open_to_change(&a.archive)?;
     let retaxonomy: HashMap<String, String> =
         all.iter().map(|g| (gcompress::catalog::normalize_accession(&g.accession).to_string(), g.taxonomy.clone())).collect();
+    {
+        // an empty field is no taxonomy: the stored one is kept (review U16)
+        let kept = ar.catalog.genomes.iter().filter(|g| retaxonomy.get(&g.accession).is_some_and(|t| t.is_empty()) && !ar.catalog.taxa[g.taxon as usize].is_empty()).count();
+        if kept > 0 {
+            warn!("{} of the archive {} no taxonomy in the genome table and {} the one stored.", plural(kept as u64, "genome", "genomes"), if kept == 1 { "has" } else { "have" }, if kept == 1 { "keeps" } else { "keep" });
+        }
+        let (mut listed, mut changed, mut first) = (0usize, 0usize, None);
+        for g in &ar.catalog.genomes {
+            let Some(new) = retaxonomy.get(&g.accession).filter(|t| !t.is_empty()) else { continue };
+            listed += 1;
+            let old = &ar.catalog.taxa[g.taxon as usize];
+            if new != old {
+                changed += 1;
+                // from no taxonomy to one is no surprise
+                if !old.is_empty() {
+                    first.get_or_insert((&g.accession, old, new));
+                }
+            }
+        }
+        if let Some((acc, old, new)) = first.filter(|_| changed * 2 > listed) {
+            warn!("The genome table gives {} of the {} genomes it shares with the archive another taxonomy (first: {acc}, from {old:?} to {new:?}). Is it the right table, with the full GTDB taxonomy? `append --dry-run` lists every change.", commas(changed as u64), commas(listed as u64));
+        }
+    }
     let mut remove: Vec<String> = Vec::new();
     if a.prune {
         remove.extend(ar.catalog.genomes.iter().filter(|g| !retaxonomy.contains_key(&g.accession)).map(|g| g.accession.clone()));

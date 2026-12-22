@@ -85,6 +85,8 @@ gcompress taxa  gtdb.gcz -r g                                  # genomes and pac
 gcompress stats gtdb.gcz                                       # key/value lines, per-stream sizes, full parameters
 gcompress verify gtdb.gcz                                      # decode everything, check MD5s
 gcompress verify gtdb.gcz --quick                              # checksums of packs and catalogue only; decodes nothing
+gcompress verify gtdb.gcz --damaged lost.tsv                   # if it is damaged, list every genome that is lost
+gcompress extract gtdb.gcz --all -O out/ --keep-going          # from a damaged archive: extract what is intact, exit 1
 gcompress completions bash > ~/.local/share/bash-completion/completions/gcompress   # also zsh, fish, elvish, powershell
 ```
 
@@ -123,6 +125,11 @@ and 8.9 s with the temporary files beside their final ones). An output directory
 has files gets a warning, as files of the same names are replaced. `--skip-existing` keeps
 them instead and extracts only the genomes whose files (all those `--files` asks for) are not
 all there, which resumes a stopped extract; a pack with nothing to write is not decoded.
+
+`append -g` gives the genomes already in the archive the taxonomy of the table. An empty taxonomy
+field changes nothing: the genome keeps the taxonomy stored, as does a removed genome that comes
+back. A table that would change more than half of the genomes it shares with the archive gets a
+warning with an example, as when it holds species names instead of full GTDB strings.
 
 `append --dry-run` plans the update and stops. It prints one tab-separated line per genome:
 `add` with its taxonomy, the pack it would go to and that pack's reference pack; `restore` with
@@ -385,6 +392,13 @@ The budget is a plan, not an enforced limit: the estimates are measured averages
 `verify` decodes every genome and compares its size and MD5 with the catalogue. MD5 is hashed
 eight genomes at a time (AVX2), which makes it a small part of the work: 3.7 GB/s on one core
 against 0.54 GB/s one genome at a time. `extract --verify` checks the same way.
+`verify` checks the whole archive before it fails: each damaged pack, gene blob and table is
+reported with the genomes lost with it (a pack whose reference pack is damaged is lost too), and
+`--damaged FILE` writes them all as a table: accession, pack, what is lost (`genome`, or `genes`
+and the set) and the problem. `extract` stops at the first damage, unless `--keep-going` is given:
+it then writes every genome and gene file that can be read, reports the rest in the same way
+(`--damaged` works there too), and exits with status 1.
+
 `verify --quick` reads every pack and compares its xxh3 checksum with the catalogue, without
 decoding. It finds damaged bytes at the speed of the disk; it does not show that a genome
 decodes to what was put in, which is what `verify` and `build --verify` are for.

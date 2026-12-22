@@ -1842,3 +1842,171 @@ fn outputs_booleans_and_options_third_review() {
     fails(&["extract", &archive, "--region", "GCF_000000000.1:x", "--caller-gc", "-q"], "cannot be used with");
     fails(&["extract", &archive, "--region", "GCF_000000000.1:x", "--skip-existing", "-q"], "cannot be used with");
 }
+
+/// Third review, U15: `verify` names every damaged pack, and `extract --keep-going` gets the
+/// rest out, whatever is damaged: packs, a reference pack, genes or a table.
+#[test]
+fn damage_is_listed_and_the_rest_extracted() {
+    use gcompress::archive::Archive;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let mut genomes = write_genomes(d, 0..6, "g.tsv");
+    let good = p("a.gcz");
+    let small = ["--min-pack-bases", "1", "--max-pack-bases", "1"];
+    ok(&[&["build", "-g", &p("g.tsv"), "-o", &good, "-q"], &small[..]].concat());
+    // more genomes of the same taxa, in packs with a reference
+    genomes.extend(write_genomes(d, 6..12, "g2.tsv"));
+    ok(&[&["append", &good, "-g", &p("g2.tsv"), "-q"], &small[..]].concat());
+    let gff = |a: &str| p(&format!("{a}.gff"));
+    let mut table = String::new();
+    for (a, fasta) in &genomes {
+        std::fs::write(gff(a), orf_gff(fasta)).unwrap();
+        table += &format!("{a}\t{}\n", gff(a));
+    }
+    std::fs::write(p("genes.tsv"), table).unwrap();
+    ok(&["genes", "add", &good, "s", &p("genes.tsv"), "--profile", "ncbi", "-q"]);
+    std::fs::write(p("m.tsv"), genomes.keys().fold("accession\tx\n".to_string(), |t, a| t + a + "\t1\n")).unwrap();
+    ok(&["table", "add", &good, "m", &p("m.tsv"), "-q"]);
+    let clean = std::fs::read(&good).unwrap();
+    let ar = Archive::open(Path::new(&good)).unwrap();
+    let cat = &ar.catalog;
+    assert!(cat.packs.len() == 12 && cat.packs.iter().any(|p| p.ref_pack.is_some()));
+    let in_packs = |bad: &[u32]| -> std::collections::BTreeSet<String> {
+        cat.genomes.iter().filter(|g| bad.contains(&g.pack) || cat.packs[g.pack as usize].ref_pack.is_some_and(|r| bad.contains(&r))).map(|g| g.accession.clone()).collect()
+    };
+    let bad = p("bad.gcz");
+    let damage = |offsets: &[u64]| {
+        let mut b = clean.clone();
+        offsets.iter().for_each(|&o| b[o as usize] ^= 0x55);
+        std::fs::write(&bad, b).unwrap();
+    };
+    let middle = |i: u32| cat.packs[i as usize].offset + cat.packs[i as usize].len / 2;
+    let run = |args: &[&str]| {
+        let o = gcompress(args);
+        (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let listed = |lost: &str| -> std::collections::BTreeSet<String> {
+        let t = std::fs::read_to_string(p("lost.tsv")).unwrap();
+        assert!(t.starts_with("accession\tpack\tlost\tproblem\n"), "{t}");
+        t.lines().skip(1).map(|l| l.split('\t').collect::<Vec<_>>()).filter(|f| f[2] == lost).map(|f| f[0].to_string()).collect()
+    };
+    let referenced = cat.packs.iter().find_map(|p| p.ref_pack).unwrap();
+    let dependent = cat.packs.iter().position(|p| p.ref_pack.is_some()).unwrap() as u32;
+    let plain: Vec<u32> = (0..12).filter(|&i| cat.packs[i as usize].ref_pack.is_none() && !cat.packs.iter().any(|p| p.ref_pack == Some(i))).collect();
+    let mut cases = vec![vec![referenced], vec![dependent], vec![referenced, dependent], (0..12).collect()];
+    if plain.len() > 1 {
+        cases.push(plain);
+    }
+    for packs in cases {
+        damage(&packs.iter().map(|&i| middle(i)).collect::<Vec<_>>());
+        let want = in_packs(&packs);
+        for quick in [&["--quick"][..], &[]] {
+            let (done, e) = run(&[&["verify", &bad, "--damaged", &p("lost.tsv"), "-q"], quick].concat());
+            assert!(!done && e.contains(&format!("{} of 12 genomes are intact", 12 - want.len())), "{e}");
+            assert!(packs.iter().all(|i| e.contains(&format!("checksum mismatch in pack {i}"))), "{packs:?}: {e}");
+            assert_eq!(listed("genome"), want, "{packs:?} {quick:?}");
+        }
+        // by default the first damage stops the run
+        let out = p("out");
+        let _ = std::fs::remove_dir_all(&out);
+        let (done, e) = run(&["extract", &bad, "--all", "-O", &out, "-q"]);
+        assert!(!done && e.contains("--keep-going extracts the rest"), "{e}");
+        let _ = std::fs::remove_dir_all(&out);
+        for verify in [&["--verify"][..], &[]] {
+            let (done, e) = run(&[&["extract", &bad, "--all", "-O", &out, "--keep-going", "--damaged", &p("lost.tsv"), "-q"], verify].concat());
+            assert!(!done && e.contains("the rest was extracted"), "{e}");
+            assert_eq!(listed("genome"), want);
+            for (a, fasta) in &genomes {
+                let f = format!("{out}/{a}.fna");
+                assert!(if want.contains(a) { !Path::new(&f).exists() } else { &std::fs::read(&f).unwrap() == fasta }, "{a}");
+            }
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 12 - want.len(), "no temporary file is left");
+        }
+        // a tar stream is complete, without them
+        let o = gcompress(&["extract", &bad, "--all", "--tar", "--keep-going", "-q"]);
+        assert!(!o.status.success() && untar(&o.stdout).len() == 12 - want.len());
+    }
+
+    // genes and a table: the genomes are all there
+    let blob = &cat.gene_sets[0].blobs[3];
+    damage(&[blob.offset + blob.len / 2, cat.tables[0].offset + cat.tables[0].len / 2]);
+    let want: std::collections::BTreeSet<String> = cat.genomes.iter().filter(|g| g.pack == blob.pack).map(|g| g.accession.clone()).collect();
+    for quick in [&["--quick"][..], &[]] {
+        let (done, e) = run(&[&["verify", &bad, "--damaged", &p("lost.tsv"), "-q"], quick].concat());
+        assert!(!done && e.contains("the genes of 1 genome cannot be read; 1 table cannot be read (m). 12 of 12 genomes are intact"), "{e}");
+        assert_eq!((listed("genes s"), listed("genome").len()), (want.clone(), 0));
+    }
+    let out = p("genes_out");
+    let (done, e) = run(&["extract", &bad, "--all", "--files", "genome,gff", "-O", &out, "--keep-going", "-q"]);
+    assert!(!done && e.contains("the genes of 1 genome cannot be read; the rest was extracted"), "{e}");
+    for (a, fasta) in &genomes {
+        assert!(&std::fs::read(format!("{out}/{a}.fna")).unwrap() == fasta);
+        assert_eq!(Path::new(&format!("{out}/{a}_genomic.gff")).exists(), !want.contains(a), "{a}");
+    }
+    // an intact archive has nothing to list, and the list replaces no other file
+    std::fs::remove_file(p("lost.tsv")).unwrap();
+    ok(&["verify", &good, "--damaged", &p("lost.tsv"), "-q"]);
+    ok(&["extract", &good, "--all", "-O", &out, "--keep-going", "--damaged", &p("lost.tsv"), "-q"]);
+    assert!(!Path::new(&p("lost.tsv")).exists());
+    fails(&["verify", &good, "--damaged", &p("m.tsv"), "-q"], "is not a list of damaged genomes");
+}
+
+/// Third review, U16: an empty taxonomy field keeps the taxonomy stored, of a genome that is
+/// restored too, and a table that changes most genomes is pointed out.
+#[test]
+fn an_empty_taxonomy_keeps_the_stored_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    write_genomes(d, 0..6, "g.tsv");
+    let archive = p("a.gcz");
+    ok(&["build", "-g", &p("g.tsv"), "-o", &archive, "-q"]);
+    let taxa = || {
+        let t = text_of(&["list", &archive, "--columns", "accession,taxonomy", "-q"]);
+        t.lines().map(String::from).collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = taxa();
+    let table = std::fs::read_to_string(p("g.tsv")).unwrap();
+    let with = |f: &dyn Fn(usize, &str) -> String| {
+        let t: String = table.lines().enumerate().map(|(i, l)| {
+            let c: Vec<&str> = l.split('\t').collect();
+            format!("{}\t{}\t{}\n", c[0], c[1], f(i, c[2]))
+        }).collect();
+        std::fs::write(p("t.tsv"), t).unwrap();
+    };
+    let append = |more: &[&str]| {
+        let o = gcompress(&[&["append", &archive, "-g", &p("t.tsv")], more].concat());
+        let e = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success(), "{e}");
+        (String::from_utf8_lossy(&o.stdout).into_owned(), e)
+    };
+    // all empty: nothing changes, dry run or not
+    with(&|_, _| String::new());
+    let bytes = std::fs::read(&archive).unwrap();
+    let (plan, _) = append(&["--dry-run"]);
+    assert!(!plan.contains("reclassify"), "{plan}");
+    let (_, e) = append(&[]);
+    assert!(e.contains("6 genomes of the archive have no taxonomy in the genome table and keep the one stored") && std::fs::read(&archive).unwrap() == bytes, "{e}");
+    // some empty, one changed
+    with(&|i, t| match i {
+        0 => format!("{t} b"),
+        1..=3 => String::new(),
+        _ => t.to_string(),
+    });
+    let (_, e) = append(&[]);
+    assert!(e.contains("1 reclassified") && e.contains("3 genomes of the archive have") && !e.contains("Is it the right table"), "{e}");
+    assert_eq!(taxa().difference(&before).count(), 1);
+    // a removed genome comes back with the taxonomy it had
+    std::fs::write(p("rm.txt"), "GCF_000000003.1\n").unwrap();
+    let was = taxa();
+    ok(&["append", &archive, "--remove", &p("rm.txt"), "-q"]);
+    assert_eq!(taxa().len(), 1 + 5, "a header and five genomes");
+    let (_, e) = append(&[]);
+    assert!(e.contains("1 restored"), "{e}");
+    assert_eq!(taxa(), was);
+    // most genomes changed: said before anything is written
+    with(&|_, t| t.rsplit(';').next().unwrap().to_string());
+    let (_, e) = append(&["--dry-run"]);
+    assert!(e.contains("6 of the 6 genomes it shares with the archive another taxonomy (first: GCF_") && e.contains("Is it the right table"), "{e}");
+}

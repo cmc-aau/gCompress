@@ -1879,3 +1879,17 @@ R232 are identical, and extracting 400 Salmonella takes the same time.
 - *Another genome's FASTA* is told by comparing sequences position by position. Counting every difference named
   three good genomes, whose proteins differed only by their final `*`, and comparing the differing stretch named two
   that Prodigal-gv translated with another code.
+
+**Damaged archives (U15).** `par_for_each_or` is `par_for_each` with a function that is told of each pack or genome
+that cannot be read, and decides whether the work goes on; `par_for_each` stops at the first, as before. An error of
+the caller's own function, such as a full disk, always stops it. When a reference pack is lost, the packs that need it
+are read all the same, so damage of their own is named too.
+
+- 60 random genomes of R232 with their genes (51 packs, 516 MB), with a byte changed in five places: `verify` and
+  `verify --quick` both name the four packs and the gene blob, and list the same genomes. `extract --keep-going`
+  writes 111 of the 120 genome and protein files, all identical to those of the intact archive. Before, `verify` named
+  one of the five.
+- On the intact archive, `verify` and `extract` take the same time as before.
+
+**Empty taxonomy fields (U16)** change nothing. A dry run on R232 with an empty column for its 2,903 Helicobacter
+reclassified them all before, and now none.
