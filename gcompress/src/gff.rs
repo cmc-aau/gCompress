@@ -1251,8 +1251,8 @@ pub fn parse_gff(input: &genes::GeneInput, contigs: &[RawContig], profile: u8) -
         }
         let mut best = (usize::MAX, 0);
         for (i, (form, style, types)) in candidates.iter().enumerate() {
-            let trial = GffGenome { form: *form, style: style | frame, ffn_types: types.clone(), ..g.clone() };
-            let (fna, faa) = rule_records(&trial, contigs, !prot, prot)?;
+            (g.form, g.style, g.ffn_types) = (*form, style | frame, types.clone());
+            let (fna, faa) = rule_records(&g, contigs, !prot, prot)?;
             let heads = if prot { faa } else { fna };
             let misses = heads.iter().filter(|h| !given_heads.contains(h.0.as_slice())).count() + recs.len().abs_diff(heads.len());
             if misses < best.0 {
@@ -1277,14 +1277,14 @@ pub fn parse_gff(input: &genes::GeneInput, contigs: &[RawContig], profile: u8) -
         }
         g.widths[k] = width;
         // records in another order (FragGeneScan, on several threads)
-        let rule = &match find_order(rule, &recs) {
+        let rule = match find_order(rule, &recs) {
             Some(order) => {
                 let mut taken: Vec<Option<&Record>> = rule.iter().map(Some).collect();
                 let permuted: Vec<Record> = order.iter().map(|&i| taken[i as usize].take().cloned().unwrap_or_default()).collect();
                 g.order[k] = order;
-                permuted
+                std::borrow::Cow::Owned(permuted)
             }
-            None => rule.clone(),
+            None => std::borrow::Cow::Borrowed(rule),
         };
         let mut foreign = 0;
         for (i, (a, b)) in rule.iter().zip(&recs).enumerate() {
@@ -1511,21 +1511,21 @@ fn coords_of(name: &[u8], f: &Feature) -> String {
 
 /// Write a gene blob of the generic profile. `names` gives each genome's contig names, which
 /// the coordinate marker needs.
-pub fn encode_blob(genomes: &[BlobGenome], names: &[Vec<Vec<u8>>], profile: u8) -> Result<Vec<u8>> {
-    let (names_out, raws) = build_columns(genomes, names)?;
+pub fn encode_packed(genomes: &[PackedGenome], profile: u8, at_once: usize) -> Result<Vec<u8>> {
+    let (names_out, raws) = merge_columns(genomes.iter().map(|g| Columns::read(&zstd::bulk::decompress(&g.columns, g.raw_len)?)))?;
     let mut w = Writer::new();
     w.fixed(genes::GENE_MAGIC);
     w.u8(BLOB_VERSION_FORMS);
     w.u8(profile);
     w.uvar(genomes.len() as u64);
-    for (bg, n) in genomes.iter().zip(names) {
-        w.uvar(bg.index as u64);
-        w.uvar(n.len() as u64);
-        w.uvar(bg.genes.lines.len() as u64);
-        w.uvar(bg.genes.n_genes() as u64);
-        w.u64le(bg.hash);
+    for g in genomes {
+        w.uvar(g.index as u64);
+        w.uvar(g.n_contigs as u64);
+        w.uvar(g.n_lines as u64);
+        w.uvar(g.n_genes as u64);
+        w.u64le(g.hash);
     }
-    let frames: Vec<Vec<u8>> = raws.iter().map(|r| zstd::bulk::compress(r, genes::COLUMN_LEVEL)).collect::<std::io::Result<_>>()?;
+    let frames = genes::compress_columns(&raws, at_once)?;
     w.uvar(raws.len() as u64);
     for ((name, raw), z) in names_out.iter().zip(&raws).zip(&frames) {
         w.str(name);
@@ -1538,11 +1538,20 @@ pub fn encode_blob(genomes: &[BlobGenome], names: &[Vec<Vec<u8>>], profile: u8) 
     Ok(w.buf)
 }
 
+/// [`encode_packed`] for genomes at hand, with the names of their sequences.
+pub fn encode_blob(genomes: &[BlobGenome], names: &[Vec<Vec<u8>>], profile: u8) -> Result<Vec<u8>> {
+    if genomes.len() != names.len() {
+        bail!("contig names missing");
+    }
+    let packed = genomes.iter().zip(names).map(|(g, n)| PackedGenome::new(g.index, g.genes, g.hash, n)).collect::<Result<Vec<_>>>()?;
+    encode_packed(&packed, profile, rayon::current_num_threads())
+}
+
 /// Check that the stored form of `g` gives it back: the columns of a blob holding only it are
 /// read back, without compressing them, and compared.
 pub fn check_stored(g: &GffGenome, contigs: &[RawContig]) -> Result<()> {
-    let names = vec![contigs.iter().map(|c| c.name.clone()).collect::<Vec<_>>()];
-    let (cols, raws) = build_columns(&[BlobGenome { index: 0, genes: g, hash: 0 }], &names)?;
+    let names: Vec<Vec<u8>> = contigs.iter().map(|c| c.name.clone()).collect();
+    let (cols, raws) = merge_columns(std::iter::once(columns_of(g, &names)))?;
     let entry = Entry { index: 0, contigs: contigs.len() as u32, lines: g.lines.len() as u64, genes: 0, hash: 0 };
     let back = GffBlob::from_columns(PROFILE_NCBI, BLOB_VERSION_FORMS, vec![entry], &cols, raws).and_then(|b| b.genome(0, contigs)).context("internal error: the stored genes cannot be read back")?;
     if back != *g {
@@ -1552,135 +1561,236 @@ pub fn check_stored(g: &GffGenome, contigs: &[RawContig]) -> Result<()> {
     Ok(())
 }
 
-/// The columns of a blob: their names and raw bytes.
-fn build_columns(genomes: &[BlobGenome], names: &[Vec<Vec<u8>>]) -> Result<(Vec<String>, Vec<Vec<u8>>)> {
-    if genomes.len() != names.len() {
-        bail!("contig names missing");
-    }
+/// The columns of one genome's genes, with its own shape and key numbering: what
+/// [`merge_columns`] joins into the columns of a blob.
+#[derive(Default)]
+struct Columns {
+    head: Vec<u8>,
+    other: Vec<u8>,
+    score: Vec<u8>,
+    /// The distinct shapes, in the order they appear.
+    shapes: Vec<String>,
+    /// The integer columns by their place in [`FIXED`] (empty for the columns that are not).
+    ints: Vec<Vec<u64>>,
+    fix_mid: Vec<u8>,
+    /// The attribute keys in the order they appear, each with its values.
+    keys: Vec<(String, Vec<u8>)>,
+}
+
+fn columns_of(g: &GffGenome, names: &[Vec<u8>]) -> Result<Columns> {
     let mut head = Writer::new();
-    let mut other: Vec<u8> = Vec::new();
-    let mut score: Vec<u8> = Vec::new();
-    let mut shape_dict = Writer::new();
-    let mut shape_ids: HashMap<String, u64> = HashMap::new();
-    let mut ints: Vec<Vec<u64>> = vec![Vec::new(); FIXED.len()];
     let mut fix_mid = Writer::new();
-    let mut keys: Vec<String> = Vec::new();
+    let mut c = Columns { ints: vec![Vec::new(); FIXED.len()], ..Default::default() };
+    let ints = &mut c.ints;
+    let mut shape_ids: HashMap<String, u64> = HashMap::new();
     let mut key_ids: HashMap<String, usize> = HashMap::new();
-    let mut vals: Vec<Vec<u8>> = Vec::new();
-    for (bg, names) in genomes.iter().zip(names) {
-        let g = bg.genes;
-        head.u8(g.final_newline as u8);
-        head.uvar(g.table as u64);
-        head.uvar(g.ptable as u64);
-        head.u8(g.widths[0]);
-        head.u8(g.widths[1]);
-        head.u8(g.style);
-        head.uvar(g.fixes.len() as u64);
-        head.u8(g.form);
-        head.u8(g.trailer);
-        head.u8(g.trailer_how);
-        head.str(&g.ffn_types);
-        for o in &g.order {
-            head.uvar(o.len() as u64);
-            ints[C_ORDER].extend(o.iter().map(|&x| x as u64));
-        }
-        let (mut prev_contig, mut prev_start, mut prev_len) = (0i64, 0i64, 0i64);
-        let mut prev_locus = String::new();
-        if g.ends.len() != g.features().count() {
-            bail!("end codes missing");
-        }
-        let mut fi = 0usize;
-        let mut last: HashMap<&str, &str> = HashMap::new();
-        for l in &g.lines {
-            match l {
-                Line::Other(s) => {
-                    ints[C_KIND].push(1);
-                    other.extend_from_slice(s.as_bytes());
-                    other.push(b'\n');
+    head.u8(g.final_newline as u8);
+    head.uvar(g.table as u64);
+    head.uvar(g.ptable as u64);
+    head.u8(g.widths[0]);
+    head.u8(g.widths[1]);
+    head.u8(g.style);
+    head.uvar(g.fixes.len() as u64);
+    head.u8(g.form);
+    head.u8(g.trailer);
+    head.u8(g.trailer_how);
+    head.str(&g.ffn_types);
+    for o in &g.order {
+        head.uvar(o.len() as u64);
+        ints[C_ORDER].extend(o.iter().map(|&x| x as u64));
+    }
+    let (mut prev_contig, mut prev_start, mut prev_len) = (0i64, 0i64, 0i64);
+    let mut prev_locus = String::new();
+    if g.ends.len() != g.features().count() {
+        bail!("end codes missing");
+    }
+    let mut fi = 0usize;
+    let mut last: HashMap<&str, &str> = HashMap::new();
+    for l in &g.lines {
+        match l {
+            Line::Other(s) => {
+                ints[C_KIND].push(1);
+                c.other.extend_from_slice(s.as_bytes());
+                c.other.push(b'\n');
+            }
+            Line::Feature(f) => {
+                ints[C_KIND].push(0);
+                if f.contig as i64 != prev_contig {
+                    prev_start = 0;
                 }
-                Line::Feature(f) => {
-                    ints[C_KIND].push(0);
-                    if f.contig as i64 != prev_contig {
-                        prev_start = 0;
+                ints[C_CONTIG].push(genes::zigzag(f.contig as i64 - prev_contig));
+                prev_contig = f.contig as i64;
+                ints[C_START].push(genes::zigzag(f.start as i64 - prev_start));
+                prev_start = f.start as i64;
+                let len = f.end as i64 - f.start as i64;
+                ints[C_END].push(g.ends[fi] as u64);
+                if g.ends[fi] == 0 {
+                    ints[C_LEN].push(genes::zigzag(len - prev_len));
+                }
+                fi += 1;
+                prev_len = len;
+                let sk = shape_key(f);
+                let next = shape_ids.len() as u64;
+                let id = *shape_ids.entry(sk.clone()).or_insert_with(|| {
+                    c.shapes.push(sk);
+                    next
+                });
+                ints[C_SHAPE].push(id);
+                c.score.extend_from_slice(f.score.as_bytes());
+                c.score.push(b'\n');
+                let name = names.get(f.contig as usize).context("contig out of range")?;
+                let coords = coords_of(name, f);
+                let locus = f.attr("locus_tag");
+                let go = ontology_term(f);
+                for (i, (key, v)) in f.keys().zip(&f.values).enumerate() {
+                    if v.bytes().any(|b| b < 0x20) {
+                        bail!("control character in attribute {key}");
                     }
-                    ints[C_CONTIG].push(genes::zigzag(f.contig as i64 - prev_contig));
-                    prev_contig = f.contig as i64;
-                    ints[C_START].push(genes::zigzag(f.start as i64 - prev_start));
-                    prev_start = f.start as i64;
-                    let len = f.end as i64 - f.start as i64;
-                    ints[C_END].push(g.ends[fi] as u64);
-                    if g.ends[fi] == 0 {
-                        ints[C_LEN].push(genes::zigzag(len - prev_len));
-                    }
-                    fi += 1;
-                    prev_len = len;
-                    let sk = shape_key(f);
-                    let next = shape_ids.len() as u64;
-                    let id = *shape_ids.entry(sk.clone()).or_insert_with(|| {
-                        shape_dict.str(&sk);
-                        next
-                    });
-                    ints[C_SHAPE].push(id);
-                    score.extend_from_slice(f.score.as_bytes());
-                    score.push(b'\n');
-                    let name = names.get(f.contig as usize).context("contig out of range")?;
-                    let coords = coords_of(name, f);
-                    let locus = f.attr("locus_tag");
-                    let go = ontology_term(f);
-                    for (i, (key, v)) in f.keys().zip(&f.values).enumerate() {
-                        if v.bytes().any(|b| b < 0x20) {
-                            bail!("control character in attribute {key}");
+                    let ki = match key_ids.get(key) {
+                        Some(&k) => k,
+                        None => {
+                            key_ids.insert(key.to_string(), c.keys.len());
+                            c.keys.push((key.to_string(), Vec::new()));
+                            c.keys.len() - 1
                         }
-                        let ki = match key_ids.get(key) {
-                            Some(&k) => k,
-                            None => {
-                                key_ids.insert(key.to_string(), keys.len());
-                                keys.push(key.to_string());
-                                vals.push(Vec::new());
-                                keys.len() - 1
-                            }
-                        };
-                        // a reference never points at an Ontology_term, which is filled in last
-                        let refable = |j: usize| f.keys().nth(j) != Some("Ontology_term");
-                        match f.values[..i].iter().position(|x| x == v).filter(|&j| key != "locus_tag" && v.len() >= 2 && j < 0xc0 && refable(j)) {
-                            Some(j) => vals[ki].extend_from_slice(&[M_REF, j as u8 + REF_BASE]),
-                            None if key == "Ontology_term" && go.as_deref() == Some(v.as_str()) => vals[ki].push(M_GO),
-                            None if key != "locus_tag" && v.len() >= 2 && last.get(key) == Some(&v.as_str()) => vals[ki].push(M_LAST),
-                            None => vals[ki].extend_from_slice(&encode_value(key, v, locus, &prev_locus, &coords)),
-                        }
-                        vals[ki].push(b'\n');
+                    };
+                    // a reference never points at an Ontology_term, which is filled in last
+                    let refable = |j: usize| f.keys().nth(j) != Some("Ontology_term");
+                    match f.values[..i].iter().position(|x| x == v).filter(|&j| key != "locus_tag" && v.len() >= 2 && j < 0xc0 && refable(j)) {
+                        Some(j) => c.keys[ki].1.extend_from_slice(&[M_REF, j as u8 + REF_BASE]),
+                        None if key == "Ontology_term" && go.as_deref() == Some(v.as_str()) => c.keys[ki].1.push(M_GO),
+                        None if key != "locus_tag" && v.len() >= 2 && last.get(key) == Some(&v.as_str()) => c.keys[ki].1.push(M_LAST),
+                        None => c.keys[ki].1.extend_from_slice(&encode_value(key, v, locus, &prev_locus, &coords)),
                     }
-                    for (key, v) in f.keys().zip(&f.values) {
-                        last.insert(key, v);
-                    }
-                    if let Some(l) = locus {
-                        prev_locus = l.to_string();
-                    }
+                    c.keys[ki].1.push(b'\n');
+                }
+                for (key, v) in f.keys().zip(&f.values) {
+                    last.insert(key, v);
+                }
+                if let Some(l) = locus {
+                    prev_locus = l.to_string();
                 }
             }
         }
-        let mut prev_rec = 0i64;
-        for fx in &g.fixes {
-            ints[C_FIX_REC].push(genes::zigzag(fx.record as i64 - prev_rec));
-            prev_rec = fx.record as i64;
-            ints[C_FIX_KIND].push(fx.kind as u64);
-            ints[C_FIX_PRE].push(fx.pre as u64);
-            ints[C_FIX_SUF].push(fx.suf as u64);
-            fix_mid.bytes(&fx.mid);
+    }
+    let mut prev_rec = 0i64;
+    for fx in &g.fixes {
+        ints[C_FIX_REC].push(genes::zigzag(fx.record as i64 - prev_rec));
+        prev_rec = fx.record as i64;
+        ints[C_FIX_KIND].push(fx.kind as u64);
+        ints[C_FIX_PRE].push(fx.pre as u64);
+        ints[C_FIX_SUF].push(fx.suf as u64);
+        fix_mid.bytes(&fx.mid);
+    }
+    c.head = head.buf;
+    c.fix_mid = fix_mid.buf;
+    Ok(c)
+}
+
+impl Columns {
+    fn write(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        for b in [&self.head, &self.other, &self.score, &self.fix_mid] {
+            w.bytes(b);
+        }
+        w.uvar(self.shapes.len() as u64);
+        self.shapes.iter().for_each(|s| w.str(s));
+        for col in &self.ints {
+            w.uvar(col.len() as u64);
+            col.iter().for_each(|&x| w.uvar(x));
+        }
+        w.uvar(self.keys.len() as u64);
+        for (k, v) in &self.keys {
+            w.str(k);
+            w.bytes(v);
+        }
+        w.buf
+    }
+
+    fn read(raw: &[u8]) -> Result<Columns> {
+        let mut r = Reader::new(raw);
+        let (head, other, score, fix_mid) = (r.bytes()?.to_vec(), r.bytes()?.to_vec(), r.bytes()?.to_vec(), r.bytes()?.to_vec());
+        let shapes = (0..r.count(1)?).map(|_| r.str()).collect::<Result<_>>()?;
+        let mut ints = Vec::with_capacity(FIXED.len());
+        for _ in 0..FIXED.len() {
+            ints.push((0..r.count(1)?).map(|_| r.uvar()).collect::<Result<_>>()?);
+        }
+        let keys = (0..r.count(2)?).map(|_| Ok((r.str()?, r.bytes()?.to_vec()))).collect::<Result<_>>()?;
+        Ok(Columns { head, other, score, shapes, ints, fix_mid, keys })
+    }
+}
+
+/// The genes of one genome, ready to be stored: its columns, compressed. A blob holds the
+/// genomes of a whole pack, and this is what each takes in memory until the last one is
+/// checked: some 0.2 MB for *E. coli*, where its parsed lines take 20 MB (review E18).
+pub struct PackedGenome {
+    pub index: u32,
+    pub hash: u64,
+    n_contigs: usize,
+    n_lines: usize,
+    n_genes: usize,
+    columns: Vec<u8>,
+    raw_len: usize,
+}
+
+impl PackedGenome {
+    /// `names` are the names of the genome's sequences.
+    pub fn new(index: u32, genes: &GffGenome, hash: u64, names: &[Vec<u8>]) -> Result<PackedGenome> {
+        let raw = columns_of(genes, names)?.write();
+        Ok(PackedGenome { index, hash, n_contigs: names.len(), n_lines: genes.lines.len(), n_genes: genes.n_genes(), columns: zstd::bulk::compress(&raw, 1)?, raw_len: raw.len() })
+    }
+}
+
+/// The columns of a blob: those of its genomes one after another, with one numbering of the
+/// shapes and keys, both in the order they first appear.
+fn merge_columns(genomes: impl Iterator<Item = Result<Columns>>) -> Result<(Vec<String>, Vec<Vec<u8>>)> {
+    let mut all = Columns { ints: vec![Vec::new(); FIXED.len()], ..Default::default() };
+    let mut shape_ids: HashMap<String, u64> = HashMap::new();
+    let mut key_ids: HashMap<String, usize> = HashMap::new();
+    let mut shape_dict = Writer::new();
+    for g in genomes {
+        let mut g = g?;
+        all.head.append(&mut g.head);
+        all.other.append(&mut g.other);
+        all.score.append(&mut g.score);
+        all.fix_mid.append(&mut g.fix_mid);
+        let ids: Vec<u64> = g
+            .shapes
+            .into_iter()
+            .map(|s| {
+                let next = shape_ids.len() as u64;
+                *shape_ids.entry(s).or_insert_with_key(|s| {
+                    shape_dict.str(s);
+                    next
+                })
+            })
+            .collect();
+        for x in &mut g.ints[C_SHAPE] {
+            *x = *ids.get(*x as usize).context("shape out of range")?;
+        }
+        for (a, b) in all.ints.iter_mut().zip(&mut g.ints) {
+            a.append(b);
+        }
+        for (k, mut v) in g.keys {
+            let i = *key_ids.entry(k).or_insert_with_key(|k| {
+                all.keys.push((k.clone(), Vec::new()));
+                all.keys.len() - 1
+            });
+            all.keys[i].1.append(&mut v);
         }
     }
     let mut names_out: Vec<String> = FIXED.iter().map(|s| s.to_string()).collect();
     let mut raws: Vec<Vec<u8>> = (0..FIXED.len())
         .map(|c| match c {
-            C_HEAD => std::mem::take(&mut head.buf),
-            C_OTHER => std::mem::take(&mut other),
+            C_HEAD => std::mem::take(&mut all.head),
+            C_OTHER => std::mem::take(&mut all.other),
             C_SHAPE_DICT => std::mem::take(&mut shape_dict.buf),
-            C_SCORE => std::mem::take(&mut score),
-            C_FIX_MID => std::mem::take(&mut fix_mid.buf),
-            _ => genes::planes(&ints[c]),
+            C_SCORE => std::mem::take(&mut all.score),
+            C_FIX_MID => std::mem::take(&mut all.fix_mid),
+            _ => genes::planes(&std::mem::take(&mut all.ints[c])),
         })
         .collect();
-    for (k, v) in keys.iter().zip(vals) {
+    for (k, v) in all.keys {
         names_out.push(format!("{VALUE_PREFIX}{k}"));
         raws.push(v);
     }

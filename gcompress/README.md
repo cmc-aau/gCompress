@@ -82,6 +82,9 @@ gcompress list  gtdb.gcz --genome GCF_000005845.2 --contigs    # accession, sequ
 gcompress extract gtdb.gcz --region GCF_000005845.2:NC_000913.3:1000001-1001000   # part of a contig, as FASTA
 gcompress extract gtdb.gcz --region GCF_000005845.2:NC_000913.3 --regions more.txt --tag-headers
 gcompress taxa  gtdb.gcz -r g                                  # genomes and packs per genus
+gcompress taxa  gtdb.gcz -r species --taxon f__Enterobacteriaceae   # of one family; ranks go by letter or name
+gcompress extract gtdb.gcz --representatives --taxon g__Escherichia -O out/   # only the species representatives
+gcompress append gtdb.gcz --representatives reps.txt           # tell an archive which genomes these are
 gcompress stats gtdb.gcz                                       # key/value lines, per-stream sizes, full parameters
 gcompress verify gtdb.gcz                                      # decode everything, check MD5s
 gcompress verify gtdb.gcz --quick                              # checksums of packs and catalogue only; decodes nothing
@@ -173,7 +176,8 @@ print a tab-separated table with a header row (`--no-header` leaves it out):
 | `fasta_bytes` | size of the FASTA file, decompressed |
 | `contigs`, `bases` | number of records and of residues |
 | `md5` | MD5 of the FASTA file as it was added (decompressed), as `md5sum` prints it |
-| `verbatim` | `yes` for a file that is not regular FASTA and is stored as it is |
+| `verbatim` | `yes` for a file that is not regular FASTA, or has CRLF line ends, and is stored as it is |
+| `species_representative` | `yes` for a species representative; empty if the archive was not told which these are |
 | `taxonomy` | the full GTDB string |
 | `domain` ... `species` | one rank, without its `d__` ... `s__` prefix |
 
@@ -242,6 +246,11 @@ also takes:
 | `--where EXPR` | the genomes for which the SQL expression is true; with `--taxon`, `--genome`, `--list` or `--sql`, only among those. One expression: its parentheses must balance, and comments and `;` are refused |
 | `--sql QUERY` | the accessions in the first column of the query's result |
 | `--list -` | accessions read from stdin, e.g. from another tool |
+
+`taxa` takes the same selections, to count the genomes of each taxon among those selected.
+Whichever way genomes are selected, finding none is an error with exit status 1. The columns of
+ranks hold names without their prefix (`species = 'Helicobacter pylori'`), while `--taxon` takes
+it (`s__Helicobacter pylori`); a query that finds nothing because of a prefix says so.
 
 `gcompress sql ARCHIVE QUERY [--csv] [--no-header]` prints any query's result. Queries see the
 table `genomes`, a row per genome with the catalogue's columns (those of `list --columns`, below;
@@ -362,6 +371,14 @@ representatives and puts them at the front of their packs: the representative le
 its own species, and all the representatives of a pooled pack come before its other genomes.
 GTDB lists the representatives in its metadata files (`gtdb_representative`).
 
+The archive also remembers which genomes these are: `--representatives` (or `--reps`), without a
+file, selects them in `extract`, `list`, `subset` and `taxa`, alone or among the genomes selected
+otherwise, and the column `species_representative` holds them for `--where`, `sql` and `list
+--columns`. `append --representatives FILE` replaces the list, so FILE names the representatives
+of the whole archive, not only the new ones; without new genomes it only marks them, which is
+how an older archive learns them. An archive with this list has catalogue version 6, which
+earlier builds of gCompress refuse.
+
 On a 14,392-genome test archive this made the file 0.07% larger. A representative of a species
 with packs of its own went from 0.13–5.5 s to 0.09–0.13 s. A representative in a pooled pack
 gains little (8% on average), because what is ahead of it is now the other representatives,
@@ -386,6 +403,10 @@ kernel's `MemAvailable` and the lowest memory limit of the process's control gro
 groups above it: a Slurm job's or a systemd unit's limit, cgroup v1 or v2), or `--max-memory SIZE`
 (`64G`, `800M`; `0` for no limit). A pack that exceeds the budget on its own still runs, alone.
 The budget is a plan, not an enforced limit: the estimates are measured averages.
+
+Writing, checking and adding genes takes much longer per genome than decoding, so a few packs at
+a time (4, and one more for every ten threads) keep all threads busy. `genes add` also counts the
+memory of the genes it is checking.
 
 ### Checking an archive
 
@@ -504,7 +525,7 @@ five separately compressed streams:
 | `hdr` | header lines |
 | `len` | record lengths |
 | `seq` | residues with newlines removed (case and IUPAC kept); codec `gseq` (id 2) or zstd (id 1) |
-| `raw` | files that are not regular FASTA, stored verbatim |
+| `raw` | files that are not regular FASTA, or have CRLF line ends, stored verbatim (`build` and `append` warn about the latter) |
 
 `gseq` payload: `"GSQ5"`, residue/symbol counts, minimum match lengths, anchor end,
 block table (symbols and coded bytes per block), zstd(exception runs + lowercase runs), then one range-coded

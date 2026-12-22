@@ -317,8 +317,8 @@ struct AppendArgs {
     /// TSV: accession, FASTA path, GTDB taxonomy[, genome size bp]. Genomes not yet in the
     /// archive are added; genomes already in it take this taxonomy (an empty one
     /// keeps the taxonomy stored). May be left out when only
-    /// --remove, --meta or --table is given.
-    #[arg(short, long, required_unless_present_any = ["remove", "meta", "table", "genes"])]
+    /// --remove, --meta, --table, --genes or --representatives is given.
+    #[arg(short, long, required_unless_present_any = ["remove", "meta", "table", "genes", "representatives"])]
     genomes: Option<PathBuf>,
     /// Store a table of per-genome metadata, NAME=FILE[,FILE...] (repeatable); it replaces the
     /// table of that name. Rows are keyed by the column `accession`, else the first column
@@ -336,8 +336,9 @@ struct AppendArgs {
     /// Optional genome order for the new genomes (see `order`)
     #[arg(long)]
     order: Option<PathBuf>,
-    /// Accessions of the species representatives: they go to the front of their pack, so
-    /// the genomes asked for most often need the least decoding
+    /// Accessions of all species representatives, new genomes and old: they replace those the
+    /// archive has marked (see --representatives of extract and list), and among the new genomes
+    /// they go to the front of their pack
     #[arg(long, visible_alias = "reps")]
     representatives: Option<PathBuf>,
     #[arg(long, default_value_t = 200_000_000)]
@@ -448,7 +449,8 @@ struct BuildArgs {
     #[arg(long)]
     order: Option<PathBuf>,
     /// Accessions of the species representatives: they go to the front of their pack, so
-    /// the genomes asked for most often need the least decoding
+    /// the genomes asked for most often need the least decoding, and are marked in the archive
+    /// (see --representatives of extract and list)
     #[arg(long, visible_alias = "reps")]
     representatives: Option<PathBuf>,
     /// Pool species smaller than this many bases with taxonomic neighbours
@@ -511,8 +513,8 @@ struct Selection {
     /// Select genomes in a taxon, e.g. "g__Escherichia" or a ';'-separated prefix (repeatable)
     #[arg(long)]
     taxon: Vec<String>,
-    /// Select a genome by accession (repeatable)
-    #[arg(long)]
+    /// Select genomes by accession (repeatable, or separated by commas)
+    #[arg(long, value_delimiter = ',')]
     genome: Vec<String>,
     /// File with one accession per line; `-` reads them from stdin
     #[arg(long)]
@@ -527,6 +529,10 @@ struct Selection {
     /// "SELECT accession FROM genomes ORDER BY bases DESC LIMIT 10"
     #[arg(long, value_name = "QUERY")]
     sql: Option<String>,
+    /// Keep the species representatives: of the whole archive, or among the genomes selected
+    /// otherwise. For archives told which these are (`--representatives FILE` of build or append)
+    #[arg(long, visible_alias = "reps")]
+    representatives: bool,
 }
 
 #[derive(Args)]
@@ -550,10 +556,10 @@ struct ExtractArgs {
     skip_existing: bool,
     /// Write a contig, or part of one, to stdout as FASTA: ACCESSION:CONTIG or
     /// ACCESSION:CONTIG:FROM-TO, counted from 1 with both ends included. May be repeated
-    #[arg(long, value_name = "REGION", conflicts_with_all = ["all", "taxon", "genome", "list", "where_", "sql", "outdir", "tar", "gzip", "nested", "verify", "null", "files", "set", "require_genes", "skip_existing", "caller_gc", "keep_going"])]
+    #[arg(long, value_name = "REGION", conflicts_with_all = ["all", "taxon", "genome", "list", "where_", "sql", "representatives", "outdir", "tar", "gzip", "nested", "verify", "null", "files", "set", "require_genes", "skip_existing", "caller_gc", "keep_going"])]
     region: Vec<String>,
     /// File of regions, one per line (see --region)
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "taxon", "genome", "list", "where_", "sql", "outdir", "tar", "gzip", "nested", "verify", "null", "files", "set", "require_genes", "skip_existing", "caller_gc", "keep_going"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "taxon", "genome", "list", "where_", "sql", "representatives", "outdir", "tar", "gzip", "nested", "verify", "null", "files", "set", "require_genes", "skip_existing", "caller_gc", "keep_going"])]
     regions: Option<PathBuf>,
     /// Write all selected genomes, concatenated, to stdout (see --tar and --tag-headers for
     /// ways to keep the genomes apart)
@@ -630,10 +636,11 @@ struct ListArgs {
 
 /// A GTDB rank prefix for `taxa -r`: d, p, c, o, f, g or s, with or without its `__`.
 fn parse_rank(s: &str) -> std::result::Result<String, String> {
-    let r = s.trim_end_matches('_');
-    match r {
+    let r = s.trim_end_matches('_').to_lowercase();
+    match r.as_str() {
         "d" | "p" | "c" | "o" | "f" | "g" | "s" => Ok(r.to_string()),
-        _ => Err(format!("{s:?} is not a rank prefix: d, p, c, o, f, g or s")),
+        "domain" | "phylum" | "class" | "order" | "family" | "genus" | "species" => Ok(r[..1].to_string()),
+        _ => Err(format!("{s:?} is not a rank: d, p, c, o, f, g or s, or domain, phylum, class, order, family, genus or species")),
     }
 }
 
@@ -702,7 +709,7 @@ fn readable_twice(path: &std::path::Path) -> bool {
 /// The accessions of a selection made only of `--genome` and `--list` (not `--list -`, which
 /// can be read once only), normalised; `None` for any other selection.
 fn accessions_only(sel: &Selection) -> Result<Option<Vec<String>>> {
-    if sel.all || !sel.taxon.is_empty() || sel.sql.is_some() || sel.where_.is_some() || sel.list.as_ref().is_some_and(|p| !readable_twice(p)) || (sel.genome.is_empty() && sel.list.is_none()) {
+    if sel.all || !sel.taxon.is_empty() || sel.sql.is_some() || sel.where_.is_some() || sel.representatives || sel.list.as_ref().is_some_and(|p| !readable_twice(p)) || (sel.genome.is_empty() && sel.list.is_none()) {
         return Ok(None);
     }
     let mut accs: Vec<String> = sel.genome.iter().map(|a| gcompress::catalog::normalize_accession(a).to_string()).collect();
@@ -731,7 +738,9 @@ fn open_archive_for(path: &std::path::Path, wanted: Option<Vec<String>>, misses_
 struct TaxaArgs {
     /// The archive (.gcz)
     archive: PathBuf,
-    /// Rank prefix: d, p, c, o, f, g or s
+    #[command(flatten)]
+    sel: Selection,
+    /// Rank: d, p, c, o, f, g or s, or its name (domain, phylum, ..., species)
     #[arg(short, long, default_value = "s", value_parser = parse_rank)]
     rank: String,
 }
@@ -891,6 +900,28 @@ fn report_listed<'a>(genomes: &[gcompress::plan::InputGenome], file: Option<&std
     Ok(())
 }
 
+/// Genomes with CRLF line ends are stored as they are, which costs space and contig access.
+fn warn_crlf(n: usize) {
+    if n > 0 {
+        warn!("{} CRLF line ends and {} stored byte for byte, which takes several times the space and leaves {} contigs out of `list --contigs` and --region; converted to LF (e.g. with dos2unix), {} would be stored like the others.", if n == 1 { "1 genome has".to_string() } else { format!("{} genomes have", commas(n as u64)) }, if n == 1 { "is" } else { "are" }, if n == 1 { "its" } else { "their" }, if n == 1 { "it" } else { "they" });
+    }
+}
+
+/// The name of a file, without the directories it is in: what an archive keeps of its inputs,
+/// since it may be published.
+fn file_name(p: &std::path::Path) -> String {
+    p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// `text` with every path in it cut to its file name, for archives that hold whole paths.
+fn without_dirs(text: &str) -> String {
+    let cut = |w: &str| match w.rfind('/') {
+        Some(at) => format!("{}{}", w.find('=').filter(|&i| i < at).map_or("", |i| &w[..=i]), &w[at + 1..]),
+        None => w.to_string(),
+    };
+    text.split_inclusive([' ', ';', ',']).map(cut).collect()
+}
+
 fn cmd_build(a: BuildArgs) -> Result<()> {
     if !a.dry_run {
         check_writable_output(&a.output, Some(a.force))?;
@@ -908,7 +939,7 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
     report_listed(&genomes, a.order.as_deref(), order.as_ref().map(|o| o.keys()), true)?;
     report_listed(&genomes, a.representatives.as_deref(), Some(representatives.iter()), true)?;
     check_pack_options(a.min_pack_bases, a.max_pack_bases)?;
-    let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases, representatives };
+    let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases, representatives: representatives.clone() };
     let packs = plan_packs(&genomes, order.as_ref(), &popts);
     info!("Planned {} packs (min {} / max {} bases).", commas(packs.len() as u64), a.min_pack_bases, a.max_pack_bases);
     if a.dry_run {
@@ -933,11 +964,11 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
         a.min_pack_bases,
         a.max_pack_bases,
         seq_desc,
-        a.order.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "taxonomy+accession".into()),
+        a.order.as_ref().map(|p| file_name(p)).unwrap_or_else(|| "taxonomy+accession".into()),
         if a.representatives.is_some() { " representatives=first" } else { "" }
     );
     info!("Encoding {} packs{}.", commas(packs.len() as u64), if a.verify { ", checking each against its input" } else { "" });
-    let s = build_archive(&genomes, &packs, &a.output, &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables, force: a.force, keep_going: a.keep_going })?;
+    let s = build_archive(&genomes, &packs, &a.output, &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables, force: a.force, keep_going: a.keep_going, representatives })?;
 
     info!("Wrote {}:", a.output.display());
     info!(
@@ -949,6 +980,7 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
         s.raw_bytes as f64 / s.archive_bytes as f64,
         s.raw_mode_genomes
     );
+    warn_crlf(s.crlf_genomes);
     for (i, name) in STREAM_NAMES.iter().enumerate() {
         info!(" - stream {:4}: {:>15} -> {:>13} bytes", name, s.stream_raw[i], s.stream_comp[i]);
     }
@@ -1056,14 +1088,27 @@ fn sentence(s: &str) -> String {
 /// their genomes for which it is true (of all genomes when it is given alone or with `--all`).
 fn select(ar: &Arc<Archive>, sel: &Selection, default_all: bool) -> Result<(Vec<u32>, usize)> {
     let sources = !sel.taxon.is_empty() || !sel.genome.is_empty() || sel.list.is_some() || sel.sql.is_some();
-    let any = sel.all || sources || sel.where_.is_some();
+    let any = sel.all || sources || sel.where_.is_some() || sel.representatives;
     if !any && !default_all {
-        bail!("nothing selected: use --all, --taxon, --genome, --list, --where or --sql");
+        bail!("nothing selected: use --all, --taxon, --genome, --list, --representatives, --where or --sql");
     }
+    if sel.representatives && !ar.catalog.has_representatives() {
+        // a metadata table may tell, as GTDB's does
+        let column = gcompress::table::view_columns(&ar.catalog.tables, &ar.catalog.gene_sets).into_iter().find(|(n, c)| matches!(c, ViewColumn::Table(..)) && n.to_lowercase().contains("representative"));
+        let hint = column.map_or(String::new(), |(n, _)| format!(", or select by the column of its metadata with --where {n}"));
+        bail!("the archive does not say which genomes are representatives; `gcompress append ARCHIVE --representatives FILE` stores it{hint}");
+    }
+    let reps = |ids: Vec<u32>| -> Vec<u32> {
+        match sel.representatives {
+            true => ids.into_iter().filter(|&id| ar.catalog.genomes[id as usize].representative).collect(),
+            false => ids,
+        }
+    };
     if !sources {
+        let all = || reps((0..ar.catalog.genomes.len() as u32).collect());
         return match &sel.where_ {
-            Some(w) => Ok((sql_where(ar, None, w)?, 0)),
-            None => Ok(((0..ar.catalog.genomes.len() as u32).collect(), 0)),
+            Some(w) => Ok((sql_where(ar, sel.representatives.then(all), w)?, 0)),
+            None => Ok((all(), 0)),
         };
     }
     let mut ids = Vec::new();
@@ -1091,7 +1136,7 @@ fn select(ar: &Arc<Archive>, sel: &Selection, default_all: bool) -> Result<(Vec<
     if let Some(q) = &sel.sql {
         let rows = sql_accessions(ar, q)?;
         if rows.is_empty() {
-            warn!("The query returned no genomes.");
+            warn!("The query returned no genomes{}.", no_match_hint(q));
         }
         // a first column of something else than accessions is a mistake, not a list of misses
         let (found, not_found) = ar.resolve_accessions(rows.iter().map(|s| s.as_str()));
@@ -1109,6 +1154,7 @@ fn select(ar: &Arc<Archive>, sel: &Selection, default_all: bool) -> Result<(Vec<
     ids.extend(found);
     ids.sort_unstable();
     ids.dedup();
+    ids = reps(ids);
     if let Some(w) = &sel.where_ {
         ids = sql_where(ar, Some(ids), w)?;
     }
@@ -1122,9 +1168,15 @@ fn sql_where(ar: &Arc<Archive>, ids: Option<Vec<u32>>, expr: &str) -> Result<Vec
     found.sort_unstable();
     found.dedup();
     if found.is_empty() {
-        warn!("No genomes match --where.");
+        warn!("No genomes match --where{}.", no_match_hint(expr));
     }
     Ok(found)
+}
+
+/// What to add to "nothing was found" for a query with a rank prefix where none belongs.
+#[cfg(feature = "sql")]
+fn no_match_hint(sql: &str) -> String {
+    gcompress::sql::prefix_hint(sql).map_or(String::new(), |h| format!("; {h}"))
 }
 
 #[cfg(feature = "sql")]
@@ -1272,6 +1324,9 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
         return extract_regions(&ar, &a);
     }
     let (ids, n_missing) = select(&ar, &a.sel, false)?;
+    if ids.is_empty() && n_missing == 0 {
+        bail!("no genomes selected");
+    }
     let to_stdout = a.stdout || a.tar;
     if a.outdir.is_none() && !to_stdout && !a.null {
         bail!("choose an output: -O <dir>, --stdout, --tar or --null");
@@ -1499,7 +1554,7 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
             losses.add(pack, lost.iter().copied(), None, &format!("{e:#}"));
             Ok(())
         };
-        let decoded = ar.par_for_each_or(&ids, a.verify, damaged, |g, data| {
+        let decoded = ar.par_for_each_or(&ids, gcompress::archive::Each { verify: a.verify, slow: want_genes, prepare: Some(&|p| gene_reader.iter().for_each(|r| r.prepare(p))), ..Default::default() }, damaged, |g, data| {
             progress.inc(1);
             let mut no_file = false;
             let files = match &gene_reader {
@@ -1656,7 +1711,7 @@ fn list_contigs(ar: &Archive, ids: &[u32], out: &mut impl Write) -> Result<()> {
     }
     out.flush()?;
     if verbatim > 0 {
-        info!("{verbatim} genome(s) are stored verbatim (their files are not FASTA) and have no contigs to list.");
+        info!("{verbatim} genome(s) are stored verbatim (their files are not plain FASTA; CRLF line ends are one cause) and have no contigs to list.");
     }
     Ok(())
 }
@@ -1666,12 +1721,16 @@ fn cmd_list(a: ListArgs) -> Result<()> {
     let tables = a.columns.iter().any(|n| !CATALOG_COLUMNS.iter().any(|c| c.0 == n.trim()));
     let ar = open_archive_for(&a.archive, if tables { None } else { accessions_only(&a.sel)? }, false)?;
     let (ids, n_missing) = select(&ar, &a.sel, true)?;
+    let ids_empty = ids.is_empty();
     // what was found is listed, as `extract` writes it, and the exit status tells of the rest
-    if n_missing == 0 || !ids.is_empty() {
+    if !ids_empty {
         list_genomes(&ar, &a, ids)?;
     }
     if n_missing > 0 {
         bail!("{n_missing} requested taxa or accessions not found in the archive");
+    }
+    if ids_empty {
+        bail!("no genomes selected");
     }
     Ok(())
 }
@@ -1952,7 +2011,7 @@ fn add_genes_from(archive: &std::path::Path, set: &str, file: &std::path::Path, 
     use gcompress::archive::{add_genes, GeneAddOptions, GenesRefused, Refused};
     let t0 = Instant::now();
     info!("Checking and storing the genes of {} genomes in gene set {set}.", commas(rows.len() as u64));
-    let opts = GeneAddOptions { set: set.to_string(), scores, replace, source: file.display().to_string(), profile, skip_refused };
+    let opts = GeneAddOptions { set: set.to_string(), scores, replace, source: file_name(file), profile, skip_refused };
     let write_refused = |r: &[Refused]| -> Result<()> {
         if let Some(path) = refused_out.filter(|_| !r.is_empty()) {
             let mut text = String::from(REFUSED_HEADER);
@@ -2165,7 +2224,7 @@ fn cmd_table_schema(a: TableSchemaArgs) -> Result<()> {
             for (name, col) in &cols {
                 let (ty, from) = match col {
                     ViewColumn::Catalog(CatColumn::Accession | CatColumn::Md5 | CatColumn::Taxonomy | CatColumn::Rank(_)) => ("text".to_string(), "catalogue".to_string()),
-                    ViewColumn::Catalog(CatColumn::Verbatim) => ("boolean".to_string(), "catalogue".to_string()),
+                    ViewColumn::Catalog(CatColumn::Verbatim | CatColumn::Representative) => ("boolean".to_string(), "catalogue".to_string()),
                     ViewColumn::Catalog(_) => ("integer".to_string(), "catalogue".to_string()),
                     ViewColumn::Table(t, i) => (c.tables[*t].columns[*i].ty.name().to_string(), format!("table {}", c.tables[*t].name)),
                 };
@@ -2218,6 +2277,7 @@ fn cmd_sql(a: SqlArgs) -> Result<()> {
     };
     let sep = if a.csv { ',' } else { '\t' };
     let (mut line, mut cell) = (String::new(), String::new());
+    let mut rows = 0u64;
     sql.query(
         &a.query,
         |names| {
@@ -2234,6 +2294,7 @@ fn cmd_sql(a: SqlArgs) -> Result<()> {
             Ok(())
         },
         |row| {
+            rows += 1;
             line.clear();
             for i in 0..row.as_ref().column_count() {
                 if i > 0 {
@@ -2249,6 +2310,9 @@ fn cmd_sql(a: SqlArgs) -> Result<()> {
         },
     )?;
     out.borrow_mut().flush()?;
+    if let (0, Some(h)) = (rows, gcompress::sql::prefix_hint(&a.query)) {
+        warn!("The query returned no rows; {h}.");
+    }
     Ok(())
 }
 
@@ -2259,9 +2323,11 @@ fn cmd_sql(_: SqlArgs) -> Result<()> {
 
 fn cmd_taxa(a: TaxaArgs) -> Result<()> {
     let ar = open_archive(&a.archive)?;
+    let (ids, n_missing) = select(&ar, &a.sel, true)?;
     let prefix = format!("{}__", a.rank.trim_end_matches('_'));
     let mut counts: BTreeMap<&str, (usize, std::collections::BTreeSet<u32>)> = BTreeMap::new();
-    for g in &ar.catalog.genomes {
+    for &id in &ids {
+        let g = &ar.catalog.genomes[id as usize];
         let t = &ar.catalog.taxa[g.taxon as usize];
         if let Some(r) = t.split(';').find(|r| r.starts_with(&prefix)) {
             let e = counts.entry(r).or_default();
@@ -2269,13 +2335,21 @@ fn cmd_taxa(a: TaxaArgs) -> Result<()> {
             e.1.insert(g.pack);
         }
     }
-    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-    writeln!(out, "taxon\tgenomes\tpacks")?;
-    for (t, (n, p)) in counts {
-        debug_assert!(ar.catalog.taxa.iter().any(|x| taxon_matches(x, t)));
-        writeln!(out, "{t}\t{n}\t{}", p.len())?;
+    if !ids.is_empty() {
+        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+        writeln!(out, "taxon\tgenomes\tpacks")?;
+        for (t, (n, p)) in counts {
+            debug_assert!(ar.catalog.taxa.iter().any(|x| taxon_matches(x, t)));
+            writeln!(out, "{t}\t{n}\t{}", p.len())?;
+        }
+        out.flush()?;
     }
-    out.flush()?;
+    if n_missing > 0 {
+        bail!("{n_missing} requested taxa or accessions not found in the archive");
+    }
+    if ids.is_empty() && !ar.catalog.genomes.is_empty() {
+        bail!("no genomes selected");
+    }
     Ok(())
 }
 
@@ -2371,6 +2445,7 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
         verbatim += u64::from(g.raw_mode);
     }
     let n_genomes = c.genomes.len() as u64;
+    let representatives = c.genomes.iter().filter(|g| g.representative).count() as u64;
 
     let mut names: [HashSet<&str>; RANKS.len()] = Default::default();
     let mut domains: BTreeMap<&str, u64> = BTreeMap::new();
@@ -2442,7 +2517,7 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
     let created = timestamp::parse(&c.created).map_or_else(|| c.created.clone(), timestamp::utc_iso);
     writeln!(o, "{:W$}{created}, by {} (container v{}, catalogue v{})", "Created", c.tool_version, ar.format_version, c.version)?;
     // the codec's tuning constants are in `stats`; here they would bury the options that matter
-    let params = elide_braces(&timestamp::humanize(&c.params));
+    let params = without_dirs(&elide_braces(&timestamp::humanize(&c.params)));
     let mut appends = 0u64;
     for (label, text) in param_steps(&params) {
         writeln!(o, "{:W$}{text}", label)?;
@@ -2463,6 +2538,9 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
         true => writeln!(o, "{:W$}{}", "Taxa", plural(largest.len() as u64, "lineage", "lineages"))?,
         false => writeln!(o, "{:W$}{}", "Taxa", ranks.join(", "))?,
     }
+    if representatives > 0 {
+        writeln!(o, "{:W$}{} (--representatives selects them)", "", plural(representatives, "species representative", "species representatives"))?;
+    }
     if largest.len() > 1 {
         let top: Vec<String> = largest.iter().take(3).map(|(n, t)| format!("{t} ({})", commas(*n))).collect();
         writeln!(o, "{:W$}{}", "Largest", top.join(", "))?;
@@ -2479,7 +2557,7 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
         scaled(ar.file_len / n_genomes.max(1), "B")
     )?;
     if verbatim > 0 {
-        writeln!(o, "{:W$}{} stored byte for byte (not plain nucleotide FASTA); not in the sequence and contig counts", "Verbatim", plural(verbatim, "genome", "genomes"))?;
+        writeln!(o, "{:W$}{} stored byte for byte (not plain nucleotide FASTA, or with CRLF line ends); not in the sequence and contig counts", "Verbatim", plural(verbatim, "genome", "genomes"))?;
     }
     for t in &c.tables {
         let added = timestamp::parse(&t.added).map_or_else(|| t.added.clone(), timestamp::utc_iso);
@@ -2507,7 +2585,7 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
                 (gcompress::gff::PROFILE_NCBI, _) => "NCBI's GFF",
                 _ => "GFF",
             },
-            s.source
+            without_dirs(&s.source)
         )?;
     }
     writeln!(o)?;
@@ -2611,7 +2689,7 @@ fn cmd_stats(a: StatsArgs) -> Result<()> {
     let mut o: Vec<u8> = Vec::new();
     writeln!(o, "archive\t{}", a.archive.display())?;
     writeln!(o, "tool\t{}", c.tool_version)?;
-    writeln!(o, "params\t{}", c.params)?;
+    writeln!(o, "params\t{}", without_dirs(&c.params))?;
     for (k, v) in &c.meta {
         writeln!(o, "meta.{k}\t{v}")?;
     }
@@ -2695,7 +2773,7 @@ fn cmd_verify(a: VerifyArgs) -> Result<()> {
             losses.add(pack, lost.iter().copied(), None, &format!("{e:#}"));
             Ok(())
         };
-        ar.par_for_each_or(&ids, true, damaged, |g, d| {
+        ar.par_for_each_or(&ids, gcompress::archive::Each { verify: true, slow: !ar.catalog.gene_sets.is_empty(), prepare: Some(&|p| readers.iter().for_each(|r| r.prepare(p))), ..Default::default() }, damaged, |g, d| {
             bytes.fetch_add(d.len() as u64, Ordering::Relaxed);
             for r in &readers {
                 match r.files(g, d, gcompress::genes::Want::ALL, true) {
@@ -3123,10 +3201,25 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         a.representatives.as_ref().map(|p| read_accessions(p)).transpose()?.unwrap_or_default().into_iter().collect();
     if !fresh.is_empty() {
         report_listed(&fresh, a.order.as_deref(), order.as_ref().map(|o| o.keys()), false)?;
-        report_listed(&fresh, a.representatives.as_deref(), Some(representatives.iter()), false)?;
+    }
+    if let Some(p) = &a.representatives {
+        // the file is the whole list: one that leaves out most of those marked is likely a
+        // list of the new genomes' only
+        let held: HashMap<&str, bool> = ar.catalog.genomes.iter().filter(|g| !removed.contains(g.accession.as_str())).map(|g| (g.accession.as_str(), g.representative)).collect();
+        let new: HashSet<&str> = fresh.iter().map(|g| gcompress::catalog::normalize_accession(&g.accession)).chain(restore.iter().map(|r| r.entry.accession.as_str())).collect();
+        let (old_hits, new_hits) = (representatives.iter().filter(|r| held.contains_key(r.as_str())).count(), representatives.iter().filter(|r| new.contains(r.as_str())).count());
+        if old_hits + new_hits == 0 {
+            bail!("none of the {} accessions of {} is in the archive or among the new genomes", commas(representatives.len() as u64), p.display());
+        }
+        info!("{}: {} representatives, {} of them in the archive and {} among the new genomes.", p.display(), commas(representatives.len() as u64), commas(old_hits as u64), commas(new_hits as u64));
+        let marked = held.values().filter(|&&r| r).count();
+        let kept = held.iter().filter(|(a, &r)| r && representatives.contains(**a)).count();
+        if kept * 2 < marked {
+            warn!("Only {} of the {} genomes now marked as representatives are in {}, which replaces them. Does it list the representatives of the whole archive?", commas(kept as u64), commas(marked as u64), p.display());
+        }
     }
     check_pack_options(a.min_pack_bases, a.max_pack_bases)?;
-    let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases, representatives };
+    let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases, representatives: representatives.clone() };
     let (packs, mut refs) = if a.no_reference || a.anchors > 0 {
         let p = plan_packs(&fresh, order.as_ref(), &popts);
         let n = p.len();
@@ -3167,7 +3260,7 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     let params = format!("min_pack_bases={} max_pack_bases={} seq_codec=gseq anchors={} {:?}{reps}", a.min_pack_bases, a.max_pack_bases, a.anchors, codec.gseq);
     check_pack_sizes(&fresh, &packs, &[])?;
     let table_rows: Vec<(String, u64)> = tables.iter().map(|t| (t.entry.name.clone(), t.entry.rows)).collect();
-    let aopts = AppendOptions { remove, retaxonomy, restore, tables, drop_tables: Vec::new(), base: Some(base) };
+    let aopts = AppendOptions { remove, retaxonomy, restore, tables, drop_tables: Vec::new(), base: Some(base), representatives: a.representatives.is_some().then_some(representatives) };
     let warn_not_found = |s: &gcompress::archive::AppendSummary| {
         if !s.not_found.is_empty() {
             let shown: Vec<&str> = s.not_found.iter().take(10).map(|a| a.as_str()).collect();
@@ -3206,6 +3299,9 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         for (name, rows) in &table_rows {
             writeln!(out, "table\t{name}\t-\t{rows} rows\t-")?;
         }
+        if s.marked + s.unmarked > 0 {
+            writeln!(out, "representatives\t-\t-\t{} marked, {} no longer\t-", s.marked, s.unmarked)?;
+        }
         if let (Some((set, _)), Some(rows)) = (&a.genes, &gene_rows) {
             writeln!(out, "genes\t{set}\t-\t{} genomes\t-", rows.len())?;
         }
@@ -3227,7 +3323,7 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         &fresh,
         &packs,
         &refs,
-        &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables: Vec::new(), force: false, keep_going: false },
+        &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables: Vec::new(), force: false, keep_going: false, representatives: Default::default() },
         &aopts,
     )?;
     warn_not_found(&s);
@@ -3239,6 +3335,10 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         info!("Nothing to add, restore, remove, reclassify or store: {} is unchanged.", a.archive.display());
         return Ok(());
     }
+    if s.marked + s.unmarked > 0 {
+        info!("Marked {} of the archive as representatives; {} no longer.", plural(s.marked as u64, "genome", "genomes"), if s.unmarked == 1 { "1 is".to_string() } else { format!("{} are", commas(s.unmarked as u64)) });
+    }
+    warn_crlf(s.build.crlf_genomes);
     info!(
         "Appended {} genomes in {} packs ({} with a reference pack; {:.3} GB raw), {} restored, {} removed, {} reclassified, {} tables stored; archive {:.3} -> {:.3} GB in {:.1} s",
         s.build.n_genomes,

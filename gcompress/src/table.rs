@@ -1722,6 +1722,8 @@ pub enum CatColumn {
     Bases,
     Md5,
     Verbatim,
+    /// A species representative; missing when the archive does not say.
+    Representative,
     Taxonomy,
     /// One rank of the taxonomy, by its prefix letter.
     Rank(char),
@@ -1729,7 +1731,7 @@ pub enum CatColumn {
     Genes(usize),
 }
 
-pub const CATALOG_COLUMNS: [(&str, CatColumn); 16] = [
+pub const CATALOG_COLUMNS: [(&str, CatColumn); 17] = [
     ("accession", CatColumn::Accession),
     ("pack", CatColumn::Pack),
     ("index", CatColumn::Index),
@@ -1738,6 +1740,7 @@ pub const CATALOG_COLUMNS: [(&str, CatColumn); 16] = [
     ("bases", CatColumn::Bases),
     ("md5", CatColumn::Md5),
     ("verbatim", CatColumn::Verbatim),
+    ("species_representative", CatColumn::Representative),
     ("taxonomy", CatColumn::Taxonomy),
     ("domain", CatColumn::Rank('d')),
     ("phylum", CatColumn::Rank('p')),
@@ -1770,6 +1773,7 @@ pub struct GenomeView {
     /// Per rank (in the order of [`RANKS`]) and taxon, where the rank's name is in the taxonomy
     /// string: a scan over a rank would otherwise split the string for every genome.
     ranks: [OnceLock<Vec<(u32, u32)>>; 7],
+    has_representatives: OnceLock<bool>,
 }
 
 const RANKS: [char; 7] = ['d', 'p', 'c', 'o', 'f', 'g', 's'];
@@ -1847,13 +1851,13 @@ impl GenomeView {
         let tables: Vec<LoadedTable> = archive.catalog.tables.par_iter().map(|e| LoadedTable::load(&archive, e)).collect::<Result<_>>()?;
         let columns = view_columns(&archive.catalog.tables, &archive.catalog.gene_sets);
         let gene_counts = archive.catalog.gene_sets.iter().map(|_| Default::default()).collect();
-        Ok(GenomeView { archive, tables, columns, gene_counts, ranks: Default::default() })
+        Ok(GenomeView { archive, tables, columns, gene_counts, ranks: Default::default(), has_representatives: Default::default() })
     }
 
     /// The catalogue's columns only; no table is read.
     pub fn catalog_only(archive: Arc<Archive>) -> GenomeView {
         let columns = view_columns(&[], &[]);
-        GenomeView { archive, tables: Vec::new(), columns, gene_counts: Vec::new(), ranks: Default::default() }
+        GenomeView { archive, tables: Vec::new(), columns, gene_counts: Vec::new(), ranks: Default::default(), has_representatives: Default::default() }
     }
 
     /// The value of column `col` for genome `id` as text, as `list` writes it (nothing when
@@ -1867,11 +1871,11 @@ impl GenomeView {
                     t.column(i)?.write_text(row as usize, out);
                 }
             }
-            ViewColumn::Catalog(CatColumn::Verbatim) => out.push_str(if self.archive.catalog.genomes[id as usize].raw_mode { "yes" } else { "no" }),
             ViewColumn::Catalog(_) => match self.cell(id, col)? {
                 Cell::Int(v) => out.push_str(&v.to_string()),
                 Cell::Text(s) => out.push_str(s),
                 Cell::Owned(s) => out.push_str(&s),
+                Cell::Bool(b) => out.push_str(if b { "yes" } else { "no" }),
                 _ => {}
             },
         }
@@ -1901,6 +1905,10 @@ impl GenomeView {
                 CatColumn::Bases => Cell::Int(g.seq_len as i64),
                 CatColumn::Md5 => Cell::Owned(g.md5.iter().map(|b| format!("{b:02x}")).collect()),
                 CatColumn::Verbatim => Cell::Bool(g.raw_mode),
+                CatColumn::Representative => match *self.has_representatives.get_or_init(|| cat.has_representatives()) {
+                    true => Cell::Bool(g.representative),
+                    false => Cell::Null,
+                },
                 CatColumn::Taxonomy => Cell::Text(&cat.taxa[g.taxon as usize]),
                 // the name without its "g__" prefix; empty when the taxonomy lacks the rank
                 CatColumn::Rank(r) => {

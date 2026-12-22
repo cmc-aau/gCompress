@@ -37,6 +37,25 @@ const GENE_VERSION_CR: u8 = 5;
 const FLAG_SCORES: u8 = 1;
 /// zstd level of the columns.
 pub(crate) const COLUMN_LEVEL: i32 = 19;
+
+/// Compress the columns of a gene blob, up to `at_once` side by side: the genes of a full pack
+/// are most of a minute's work at this level, and with only a few packs open other threads have
+/// time. A large column takes some 100 MB ([`COMPRESS_BYTES`]) while it is compressed.
+pub(crate) fn compress_columns(raws: &[Vec<u8>], at_once: usize) -> std::io::Result<Vec<Vec<u8>>> {
+    use rayon::prelude::*;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<std::sync::OnceLock<Vec<u8>>> = raws.iter().map(|_| Default::default()).collect();
+    (0..at_once.clamp(1, raws.len().max(1))).into_par_iter().with_max_len(1).try_for_each(|_| -> std::io::Result<()> {
+        while let Some(i) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).filter(|&i| i < raws.len()) {
+            let _ = done[i].set(zstd::bulk::compress(&raws[i], COLUMN_LEVEL)?);
+        }
+        Ok(())
+    })?;
+    Ok(done.into_iter().map(|c| c.into_inner().unwrap_or_default()).collect())
+}
+
+/// See [`compress_columns`].
+pub(crate) const COMPRESS_BYTES: u64 = 100 << 20;
 /// Upper bound on a decompressed column.
 const MAX_COLUMN_BYTES: u64 = 1 << 34;
 /// Profile of a gene set: what its GFF files look like.
@@ -1122,6 +1141,11 @@ const N_BASE_COLUMNS: usize = C_NEGZERO;
 
 /// Write the gene blob of some genomes of one pack.
 pub fn encode_blob(genomes: &[BlobGenome], scores: bool) -> Result<Vec<u8>> {
+    encode_blob_with(genomes, scores, rayon::current_num_threads())
+}
+
+/// [`encode_blob`], compressing up to `at_once` columns side by side.
+pub(crate) fn encode_blob_with(genomes: &[BlobGenome], scores: bool, at_once: usize) -> Result<Vec<u8>> {
     let mut text = Writer::new();
     let mut dict = Writer::new();
     let mut dict_ids: HashMap<&str, u64> = HashMap::new();
@@ -1219,7 +1243,7 @@ pub fn encode_blob(genomes: &[BlobGenome], scores: bool) -> Result<Vec<u8>> {
         w.uvar(bg.genes.genes.len() as u64);
         w.u64le(bg.hash);
     }
-    let frames: Vec<Vec<u8>> = raws.iter().map(|r| zstd::bulk::compress(r, COLUMN_LEVEL)).collect::<std::io::Result<_>>()?;
+    let frames = compress_columns(&raws, at_once)?;
     w.uvar(n_cols as u64);
     for (c, (raw, z)) in raws.iter().zip(&frames).enumerate() {
         w.str(COLUMNS[c]);

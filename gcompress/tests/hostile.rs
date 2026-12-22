@@ -401,6 +401,8 @@ fn mutation_fuzz() {
                 n_records: i,
                 md5: [i as u8; 16],
                 raw_mode: i % 9 == 0,
+                // and which are representatives (catalogue version 6)
+                representative: i % 7 == 0,
             })
             .collect(),
         // a table directory too (catalogue version 4)
@@ -465,7 +467,7 @@ fn mutation_fuzz() {
                         1 << 40,
                     ][r.below(6)]
                 }
-                1 => s[k].0 = r.below(7) as u8,
+                1 => s[k].0 = r.below(8) as u8,
                 2 => {
                     s.remove(k);
                     if s.is_empty() {

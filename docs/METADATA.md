@@ -50,9 +50,9 @@ R232's two GTDB metadata files (bacteria and archaea), joined:
 | Share of the 133 GB archive | 0.10% |
 
 The archive's catalogue already holds, per genome: accession, taxonomy, pack and index, FASTA bytes, bases,
-contigs, MD5 and whether it is stored verbatim. Those are available to SQL without any table (§5.2). It does
-not record which genomes are species representatives (`build --representatives` uses the list to order packs
-but does not store it); the GTDB table has that as `gtdb_representative`.
+contigs, MD5 and whether it is stored verbatim. Those are available to SQL without any table (§5.2). Since the
+third review it can also record which genomes are species representatives (`species_representative`, set by
+`--representatives FILE` of `build` or `append`); the GTDB table has that as `gtdb_representative`.
 
 ## 3. Choice of engine
 

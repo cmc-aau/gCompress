@@ -1809,7 +1809,7 @@ Queries on the R232 archive:
 | | Time | Peak memory |
 |---|---|---|
 | One genome's proteins, `extract --genome GCF_000005845.2 --files proteins -c` (4,319 proteins) | 1.2 s | 0.5 GB |
-| A genus's proteins, `extract --taxon g__Escherichia --files proteins -O`, 64 threads (37,464 files, 76 GB) | 171 s | 129 GB |
+| A genus's proteins, `extract --taxon g__Escherichia --files proteins -O`, 64 threads (37,464 files, 76 GB) | 171 s | 129 GB (20 GB since §25, E17) |
 
 The E. coli K-12 file is GTDB's byte for byte once `gc_cont` is set aside.
 
@@ -1893,3 +1893,38 @@ are read all the same, so damage of their own is named too.
 
 **Empty taxonomy fields (U16)** change nothing. A dry run on R232 with an empty column for its 2,903 Helicobacter
 reclassified them all before, and now none.
+
+**Memory for genes (E17, E18).** `Each` tells `par_for_each_or` what its work is like: slow per genome, how much it
+keeps until a pack is done, and how much it needs while it works on a genome.
+
+- *Fewer packs at once.* For slow work, 4 packs and one more for every ten threads are open, not one per thread.
+- *No thread waits for a pack.* A pack is decoded by one task, which puts its genomes in a queue and ends; the last
+  genome frees it. With a parallel loop over the genomes, a thread waiting at the end of the loop took up the next
+  pack, and its own stayed in memory and in the budget until that was done: the genus below took 65 s with 10 or 20
+  packs open. A pack's genes are also loaded before its genomes are queued; otherwise all threads waited for the first.
+- *Genes are packed as soon as they are checked.* `genes add` held each genome of a pack as parsed lines, about 20 MB
+  for *E. coli*. It now holds its columns, compressed, and joins them when the pack is complete. The blobs are the same
+  bytes.
+- *Columns of a blob are compressed side by side*, which was one thread's work.
+- *All of it is in the budget:* the genes held, the genomes being checked (about 25 times their FASTA size for the
+  `ncbi` and `gff` profiles) and the columns being compressed (100 MB each).
+
+| R232 | Before | After |
+|---|---|---|
+| Proteins of *Escherichia* (37,464 genomes), 64 threads, `--null` | 50 s, 129 GB | 52–54 s, 18–22 GB |
+| `verify` of 1,831 genomes with genes, 32 threads | 16–17 s, 49–55 GB | 17–19 s, 13–15 GB |
+| the same with `--max-memory 8G` | 30–38 s, 5.8 GB | 22–27 s, 7.7 GB |
+| `genes add --profile ncbi`, 120 *E. coli* of one pack, 24 threads | 56–58 s, 4.2 GB | 8–9 s, 4.3 GB |
+| the same with `--max-memory 1500M` | 57 s, 4.2 GB | 26 s, 1.8 GB |
+| the same on 1 thread | 92 s, 2.7 GB | 88 s, 1.3 GB |
+| `genes add` (Prodigal), 305 genomes in 32 packs, 32 threads | 10 s, 46 GB | 11 s, 12 GB |
+
+A full `verify` or `genes add` of R232 was not run again.
+
+**Catalogue version 6 (U17)** adds a last section with a bit per genome, set for species representatives. It is
+written only when a genome is marked, so other archives stay readable by older builds. The column is called
+`species_representative` so that it does not rename a `representative` column of a table.
+
+**File names, not paths (U20).** An archive keeps the names of its order file and genes table without their
+directories. `info` and `stats` cut the paths that older archives hold, but the bytes stay in those files, also after
+`subset` and `compact`.

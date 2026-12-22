@@ -75,6 +75,8 @@ pub struct GenomeMeta {
     pub n_records: u32,
     pub seq_len: u64,
     pub raw_mode: bool,
+    /// Stored verbatim because of its CRLF line ends.
+    pub crlf: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -238,13 +240,14 @@ where
                     n_records: l.n_records,
                     seq_len: p.seq.len() as u64,
                     raw_mode: false,
+                    crlf: false,
                 });
             }
             Layout::Raw => {
                 dir.u8(1);
                 dir.uvar(g.len() as u64);
                 raw.extend_from_slice(g);
-                metas.push(GenomeMeta { raw_size: g.len() as u64, md5, n_records: 0, seq_len: 0, raw_mode: true });
+                metas.push(GenomeMeta { raw_size: g.len() as u64, md5, n_records: 0, seq_len: 0, raw_mode: true, crlf: g.starts_with(b">") && memchr::memchr(b'\n', g).is_some_and(|i| g[..i].ends_with(b"\r")) });
             }
         }
     }

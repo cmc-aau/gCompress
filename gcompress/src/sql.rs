@@ -561,7 +561,7 @@ impl Sql {
             let view = self.view.columns.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, c)| match c {
                 ViewColumn::Table(t, i) => self.view.tables[*t].column_type(*i),
                 // `list` writes it as yes and no
-                ViewColumn::Catalog(crate::table::CatColumn::Verbatim) => crate::table::ColType::Boolean(4),
+                ViewColumn::Catalog(crate::table::CatColumn::Verbatim | crate::table::CatColumn::Representative) => crate::table::ColType::Boolean(4),
                 ViewColumn::Catalog(_) => crate::table::ColType::Text,
             });
             let own = self.view.tables.iter().flat_map(|t| (0..t.n_columns()).filter(|&i| t.column_name(i).eq_ignore_ascii_case(name)).map(|i| t.column_type(i)));
@@ -664,6 +664,37 @@ mod tests {
         }
         for q in ["SELECT count(*) FROM genomes", "SELECT bases * 2 FROM genomes", "SELECT accession FROM genomes", "SELECT recall*2 FROM t", "SELECT overall * 2 FROM t"] {
             assert!(!selects_all(q), "{q}");
+        }
+    }
+}
+
+/// For a query that found nothing: a name written with its rank prefix (`s__Helicobacter
+/// pylori`) where the columns of ranks hold names without it, with what to write instead.
+pub fn prefix_hint(sql: &str) -> Option<String> {
+    const RANKS: [(&str, &str); 7] = [("d__", "domain"), ("p__", "phylum"), ("c__", "class"), ("o__", "order"), ("f__", "family"), ("g__", "genus"), ("s__", "species")];
+    let mut parts = sql.split('\'');
+    let code: Vec<&str> = parts.clone().step_by(2).collect();
+    let word = |w: &str| code.iter().flat_map(|c| c.split(|c: char| !c.is_alphanumeric() && c != '_')).any(|x| x.eq_ignore_ascii_case(w));
+    // the column `taxonomy` does have the prefixes
+    if word("taxonomy") {
+        return None;
+    }
+    parts.next();
+    let (name, (prefix, column)) = parts.step_by(2).find_map(|t| RANKS.iter().find(|(p, c)| t.starts_with(p) && word(c)).map(|r| (t, *r)))?;
+    let bare = &name[prefix.len()..];
+    Some(format!("the column {column} holds names without their rank prefix: '{bare}', not '{name}' (--taxon takes the prefix)"))
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::prefix_hint;
+
+    #[test]
+    fn rank_prefixes_in_queries() {
+        assert!(prefix_hint("species = 's__Helicobacter pylori'").unwrap().contains("'Helicobacter pylori', not 's__Helicobacter pylori'"));
+        assert!(prefix_hint("SELECT accession FROM genomes WHERE contigs > 1 AND Genus IN ('Vibrio', 'g__Escherichia')").unwrap().contains("column genus"));
+        for q in ["species = 'Helicobacter pylori'", "taxonomy LIKE '%s__X'", "taxonomy LIKE 's__X' AND species = 's__X'", "note = 's__X'", "genus = 'it''s'", "genus = '", ""] {
+            assert_eq!(prefix_hint(q), None, "{q}");
         }
     }
 }

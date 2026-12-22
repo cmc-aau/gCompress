@@ -31,6 +31,7 @@ use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::time::Instant;
@@ -118,6 +119,9 @@ pub struct BuildOptions {
     /// its pack is encoded without it, and a pack with none left is not written.
     /// [`BuildSummary::failed`] lists them.
     pub keep_going: bool,
+    /// Accessions of the species representatives, which the catalogue then marks. `append`
+    /// takes them in [`AppendOptions`].
+    pub representatives: std::collections::HashSet<String>,
 }
 
 /// Estimated peak memory of encoding a pack of `bases` residues with `reference` reference
@@ -155,7 +159,6 @@ where
     C: Fn(&T) -> u64,
     F: Fn(&T) -> Result<()> + Sync,
 {
-    use std::sync::{Condvar, Mutex};
     let Some(budget) = budget else {
         return items.par_iter().try_for_each(&f);
     };
@@ -166,58 +169,236 @@ where
     if largest_together(items, &cost) <= budget {
         return items.par_iter().try_for_each(&f);
     }
-    type State = (u64, Option<anyhow::Error>);
-    struct Release<'a>(&'a Mutex<State>, &'a Condvar, u64);
-    impl Drop for Release<'_> {
-        fn drop(&mut self) {
-            self.0.lock().unwrap_or_else(|e| e.into_inner()).0 -= self.2;
-            self.1.notify_all();
-        }
-    }
-    let state: Mutex<State> = Mutex::new((0, None));
-    let cv = Condvar::new();
+    let gate = Gate::new(budget);
     rayon::in_place_scope(|s| {
         for item in items {
-            let c = cost(item).clamp(1, budget.max(1));
-            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if st.1.is_some() {
-                    return;
-                }
-                if st.0 == 0 || st.0 + c <= budget {
-                    break;
-                }
-                if rayon::current_thread_index().is_some() {
-                    // a pool thread must not sleep on work that only the pool can finish:
-                    // it runs queued tasks while it waits
-                    drop(st);
-                    if !matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                    st = state.lock().unwrap_or_else(|e| e.into_inner());
-                } else {
-                    st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                }
-            }
-            st.0 += c;
-            drop(st);
-            let (state, cv, f) = (&state, &cv, &f);
+            let Some(pass) = gate.enter(cost(item)) else { return };
+            let (gate, f) = (&gate, &f);
             s.spawn(move |_| {
-                let _release = Release(state, cv, c);
-                if state.lock().unwrap_or_else(|e| e.into_inner()).1.is_some() {
-                    return;
-                }
-                if let Err(e) = f(item) {
-                    state.lock().unwrap_or_else(|e| e.into_inner()).1.get_or_insert(e);
+                let _pass = pass;
+                if !gate.stopped() {
+                    gate.note(f(item));
                 }
             });
         }
     });
-    match state.into_inner().unwrap_or_else(|e| e.into_inner()).1 {
-        Some(e) => Err(e),
-        None => Ok(()),
+    gate.finish()
+}
+
+/// Lets work start while the memory of what is running stays within a budget, and keeps the
+/// first error, after which nothing starts.
+struct Gate {
+    state: std::sync::Mutex<(u64, Option<anyhow::Error>)>,
+    cv: std::sync::Condvar,
+    budget: u64,
+}
+
+/// The share of the budget one item holds, given back when it is dropped.
+struct Pass<'a>(&'a Gate, u64);
+
+impl Drop for Pass<'_> {
+    fn drop(&mut self) {
+        self.0.lock().0 -= self.1;
+        self.0.cv.notify_all();
     }
 }
+
+impl Gate {
+    fn new(budget: u64) -> Gate {
+        Gate { state: Default::default(), cv: Default::default(), budget: budget.max(1) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, Option<anyhow::Error>)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait until `cost` fits (an item over the budget runs alone); `None` after an error.
+    fn enter(&self, cost: u64) -> Option<Pass<'_>> {
+        let c = cost.clamp(1, self.budget);
+        let mut st = self.lock();
+        loop {
+            if st.1.is_some() {
+                return None;
+            }
+            if st.0 == 0 || st.0.saturating_add(c) <= self.budget {
+                st.0 += c;
+                return Some(Pass(self, c));
+            }
+            if rayon::current_thread_index().is_some() {
+                // a pool thread must not sleep on work that only the pool can finish: it runs
+                // queued tasks while it waits
+                drop(st);
+                if !matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                st = self.lock();
+            } else {
+                st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.lock().1.is_some()
+    }
+
+    fn note(&self, r: Result<()>) {
+        if let Err(e) = r {
+            self.lock().1.get_or_insert(e);
+            self.cv.notify_all();
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        self.state.into_inner().unwrap_or_else(|e| e.into_inner()).1.map_or(Ok(()), Err)
+    }
+}
+
+/// A pack, and the ids of the genomes wanted from it.
+type PackMembers = (u32, Vec<u32>);
+
+/// Genomes to render and pass on, with their decoded pack and its share of the budget, which
+/// are let go in this order.
+struct Batch<'s> {
+    ids: &'s [u32],
+    pack: Arc<DecodedPack>,
+    _pass: Arc<Pass<'s>>,
+}
+
+/// Decoding packs and passing on their genomes as tasks of a thread pool (see
+/// [`Archive::par_for_each_or`]). A pack is decoded by one task, which leaves its genomes to
+/// others and ends, and is freed by the last of them: no thread waits for a pack. A thread
+/// that waits in a parallel loop takes up other work meanwhile, here the next pack, and its own
+/// then stays in memory, and in the budget, until that one is done.
+struct PackWork<'a, 's, F, D> {
+    ar: &'a Archive,
+    verify: bool,
+    batch: u64,
+    prepare: Option<&'a (dyn Fn(u32) + Sync)>,
+    damaged: &'a D,
+    f: &'a F,
+    gate: &'s Gate,
+    /// How many tasks may work on genomes at once.
+    lanes: usize,
+    /// The genomes of the packs decoded so far, the oldest first, and how many tasks work
+    /// through them.
+    queue: std::sync::Mutex<(std::collections::VecDeque<Batch<'s>>, usize)>,
+    /// Buffers to render into, used again.
+    spare: std::sync::Mutex<Vec<Vec<Vec<u8>>>>,
+}
+
+impl<'s, F, D> PackWork<'_, 's, F, D>
+where
+    F: Fn(&GenomeEntry, &mut Vec<u8>) -> Result<()> + Sync,
+    D: Fn(u32, &[u32], anyhow::Error) -> Result<()> + Sync,
+{
+    /// The packs of one reference pack: `root` itself, if it is among them, and those that
+    /// need it.
+    fn group<'w>(&'w self, s: &rayon::Scope<'w>, root: u32, items: &'s [PackMembers], pass: Arc<Pass<'s>>) {
+        let has_deps = items.iter().any(|(p, _)| *p != root);
+        let mut root_syms = None;
+        if let Some((_, members)) = items.iter().find(|(p, _)| *p == root) {
+            if self.gate.stopped() {
+                return;
+            }
+            match self.ar.decode_for(root, members, has_deps, &[]) {
+                Ok(d) => {
+                    if has_deps {
+                        // an error is met again, and reported for the packs it affects, below
+                        root_syms = d.symbols().ok();
+                    }
+                    self.genomes(s, root, d, members, &pass);
+                }
+                Err(e) => self.gate.note((self.damaged)(root, members, e)),
+            }
+        }
+        if !has_deps || self.gate.stopped() {
+            return;
+        }
+        let syms = Arc::new(root_syms.map_or_else(|| self.ar.pack_symbols(root), Ok));
+        for (pack, members) in items.iter().filter(|(p, _)| *p != root) {
+            let (pass, syms) = (Arc::clone(&pass), Arc::clone(&syms));
+            s.spawn(move |s| {
+                // dropped in reverse order: the memory first, then its share of the budget
+                let (pass, syms) = (pass, syms);
+                if self.gate.stopped() {
+                    return;
+                }
+                let decoded = match &*syms {
+                    Ok(syms) => self.ar.decode_for(*pack, members, false, syms),
+                    Err(e) => Err(self.ar.damage_with_root(*pack, root, e)),
+                };
+                match decoded {
+                    Ok(d) => self.genomes(s, *pack, d, members, &pass),
+                    Err(e) => self.gate.note((self.damaged)(*pack, members, e)),
+                }
+            });
+        }
+    }
+
+    fn genomes<'w>(&'w self, s: &rayon::Scope<'w>, pack: u32, d: DecodedPack, members: &'s [u32], pass: &Arc<Pass<'s>>) {
+        if let Some(prepare) = self.prepare {
+            prepare(pack);
+        }
+        let d = Arc::new(d);
+        let batches = self.ar.batches(members, self.verify, self.batch);
+        let more = {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let more = batches.len().min(self.lanes - q.1);
+            q.0.extend(batches.into_iter().map(|ids| Batch { ids, pack: Arc::clone(&d), _pass: Arc::clone(pass) }));
+            q.1 += more;
+            more
+        };
+        drop(d);
+        for _ in 0..more {
+            s.spawn(|_| self.work_through());
+        }
+    }
+
+    /// Take genomes from the queue until it is empty.
+    fn work_through(&self) {
+        let mut bufs = self.spare.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default();
+        loop {
+            let next = {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                let next = q.0.pop_front();
+                q.1 -= next.is_none() as usize;
+                next
+            };
+            let Some(b) = next else { break };
+            if !self.gate.stopped() {
+                self.gate.note(self.ar.render_batch(&b.pack, b.ids, self.verify, &mut bufs, self.damaged, self.f));
+            }
+        }
+        self.spare.lock().unwrap_or_else(|e| e.into_inner()).push(bufs);
+    }
+}
+
+/// What [`Archive::par_for_each_or`] is told of its work.
+#[derive(Clone, Copy, Default)]
+pub struct Each<'a> {
+    /// Check each genome's size and MD5 before it is passed on.
+    pub verify: bool,
+    /// The function takes much longer per genome than decoding does, as writing its gene files
+    /// does: packs are then decoded a few at a time, and their genomes shared among all threads.
+    pub slow: bool,
+    /// Memory the function keeps for each genome until the last one of its pack is done, in
+    /// percent of the genome's FASTA size. It counts towards [`Archive::max_memory`].
+    pub held_percent: u64,
+    /// Memory the function takes while it works on a genome, in percent of its FASTA size
+    /// (0: little). Within a budget, only as many genomes are worked on at once as fit in half
+    /// of it.
+    pub work_percent: u64,
+    /// Called with each pack before any of its genomes is passed on, by the task that decoded
+    /// it: for what all of them need, which they would otherwise wait for one another to load.
+    pub prepare: Option<&'a (dyn Fn(u32) + Sync)>,
+}
+
+/// The memory of one full pack (`--max-pack-bases`' default, 2 Gbp) as it is decoded.
+const SLOW_PACK_BYTES: u64 = 2_500_000_000;
+
+/// FASTA rendered at a time to check MD5s where [`Each::slow`] is set: enough for a few genomes.
+const SLOW_BATCH_BYTES: u64 = 16 << 20;
 
 /// The estimated memory of the largest items when every thread of the pool has one of them.
 fn largest_together<T>(items: &[T], cost: impl Fn(&T) -> u64) -> u64 {
@@ -235,6 +416,8 @@ pub struct BuildSummary {
     pub stream_raw: [u64; pack::N_STREAMS],
     pub stream_comp: [u64; pack::N_STREAMS],
     pub raw_mode_genomes: usize,
+    /// Those of them with CRLF line ends.
+    pub crlf_genomes: usize,
     /// With [`BuildOptions::keep_going`]: the genomes left out (indices into the genome list,
     /// in order) and why.
     pub failed: Vec<(usize, String)>,
@@ -656,8 +839,10 @@ fn write_packs<W: Write>(
                     n_records: m.n_records,
                     md5: m.md5,
                     raw_mode: m.raw_mode,
+                    representative: opts.representatives.contains(crate::catalog::normalize_accession(&g.accession)),
                 });
                 summary.raw_mode_genomes += m.raw_mode as usize;
+                summary.crlf_genomes += m.crlf as usize;
             }
             for (i, info) in r.infos.iter().enumerate() {
                 summary.stream_raw[i] += info.raw_len;
@@ -728,6 +913,9 @@ pub struct AppendOptions {
     /// another one once it is locked, nothing is written: pack ids, a merged table or the
     /// genomes to restore could belong to an archive that is no longer there.
     pub base: Option<ArchiveState>,
+    /// Accessions of the species representatives: from now on these are the archive's, and no
+    /// others. `None` keeps those it has.
+    pub representatives: Option<std::collections::HashSet<String>>,
 }
 
 impl AppendOptions {
@@ -812,6 +1000,9 @@ pub struct AppendSummary {
     /// Tables written, and tables dropped.
     pub tables_written: usize,
     pub tables_dropped: usize,
+    /// Genomes already in the archive that became representatives, and those that no longer are.
+    pub marked: usize,
+    pub unmarked: usize,
 }
 
 /// Every table to drop must exist.
@@ -889,6 +1080,14 @@ fn edit_catalog(cat: &mut Catalog, aopts: &AppendOptions, sum: &mut AppendSummar
         }
     }
     sum.restored = aopts.restore.len();
+    if let Some(reps) = &aopts.representatives {
+        for g in cat.genomes.iter_mut() {
+            let is = reps.contains(&g.accession);
+            sum.marked += (is && !g.representative) as usize;
+            sum.unmarked += (!is && g.representative) as usize;
+            g.representative = is;
+        }
+    }
     if sum.restored > 0 {
         // keep the genome table in (pack, index) order
         cat.genomes.sort_by_key(|g| (g.pack, g.index));
@@ -912,7 +1111,7 @@ pub fn preview_append(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
     let mut cat = ar.catalog.clone();
     let mut sum = AppendSummary { old_bytes: ar.file_len, tables_written: aopts.tables.len(), tables_dropped: aopts.drop_tables.len(), ..Default::default() };
     edit_catalog(&mut cat, aopts, &mut sum, true);
-    sum.unchanged = genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0 && sum.restored == 0 && !aopts.changes_tables();
+    sum.unchanged = genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0 && sum.restored == 0 && sum.marked + sum.unmarked == 0 && !aopts.changes_tables();
     sum.build.n_genomes = genomes.len();
     sum.build.n_packs = packs.len();
     sum.build.archive_bytes = ar.file_len;
@@ -1122,7 +1321,7 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
     let mut taxon_id = edit_catalog(&mut cat, aopts, &mut sum, false);
     let old_meta = cat.meta.clone();
     merge_meta(&mut cat.meta, &opts.meta);
-    if genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0 && sum.restored == 0 && cat.meta == old_meta && !aopts.changes_tables() {
+    if genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0 && sum.restored == 0 && sum.marked + sum.unmarked == 0 && cat.meta == old_meta && !aopts.changes_tables() {
         // a new catalogue would only add dead space (31 MB each time on GTDB R232)
         sum.unchanged = true;
         sum.build.archive_bytes = old_len;
@@ -1164,6 +1363,9 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
         sum.with_reference = refs.iter().filter(|r| r.is_some()).count();
         let (pe, mut ge, pos) = write_packs(&mut w, old_len, genomes, packs, cat.packs.len(), &taxon_id, opts, &mut sum.build, Some((refs, &ar)))?;
         ge.sort_by_key(|g| (g.pack, g.index));
+        if let Some(reps) = &aopts.representatives {
+            ge.iter_mut().for_each(|g| g.representative = reps.contains(&g.accession));
+        }
         sum.build.n_genomes = ge.len();
         cat.packs.extend(pe);
         cat.genomes.extend(ge);
@@ -1774,7 +1976,7 @@ impl Archive {
         let r = GeneReader::new(self, si, ids)?;
         let with: Vec<u32> = ids.iter().copied().filter(|&id| self.catalog.genomes.get(id as usize).is_some_and(|g| r.has(g))).collect();
         let out = std::sync::Mutex::new(Vec::with_capacity(with.len()));
-        self.par_for_each(&with, false, |g, fasta| {
+        self.par_for_each_or(&with, Each { slow: true, prepare: Some(&|p| r.prepare(p)), ..Default::default() }, |_, _, e| Err(e), |g, fasta| {
             if let Some(f) = r.files(g, fasta, want, false)? {
                 out.lock().unwrap_or_else(|e| e.into_inner()).push((g.accession.clone(), f));
             }
@@ -1932,7 +2134,7 @@ impl Archive {
         for &(i, genome) in items {
             let r = &regions[i];
             let locate = || -> Result<(RegionSeq, (usize, usize))> {
-                let contigs = index.contigs(genome)?.with_context(|| format!("{} is stored verbatim (its file is not FASTA), so it has no contigs", r.accession))?;
+                let contigs = index.contigs(genome)?.with_context(|| format!("{} is stored verbatim (its file is not plain FASTA; CRLF line ends are one cause), so it has no contigs", r.accession))?;
                 let c = contigs.iter().find(|c| c.name() == r.contig.as_bytes()).with_context(|| format!("{} has no contig named '{}'", r.accession, r.contig))?;
                 let (from, to) = r.range.unwrap_or((1, c.len));
                 if r.range.is_some() && (from == 0 || from > to) {
@@ -2267,7 +2469,7 @@ impl Archive {
     where
         F: Fn(&GenomeEntry, &mut Vec<u8>) -> Result<()> + Sync,
     {
-        self.par_for_each_or(ids, verify, |_, _, e| Err(e), f)
+        self.par_for_each_or(ids, Each { verify, ..Default::default() }, |_, _, e| Err(e), f)
     }
 
     /// [`Archive::par_for_each`], with a say in what happens when genomes cannot be read: a pack
@@ -2275,11 +2477,12 @@ impl Archive {
     /// (with `verify`). `damaged` gets the pack, the ids of the selected genomes that are lost
     /// with it, and the error; when it returns `Ok`, the work goes on without them. An error of
     /// `f` always stops it.
-    pub fn par_for_each_or<F, D>(&self, ids: &[u32], verify: bool, damaged: D, f: F) -> Result<()>
+    pub fn par_for_each_or<F, D>(&self, ids: &[u32], how: Each<'_>, damaged: D, f: F) -> Result<()>
     where
         F: Fn(&GenomeEntry, &mut Vec<u8>) -> Result<()> + Sync,
         D: Fn(u32, &[u32], anyhow::Error) -> Result<()> + Sync,
     {
+        let Each { verify, slow, held_percent, work_percent, prepare } = how;
         let damaged = &damaged;
         let mut by_pack: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         for &id in ids {
@@ -2292,7 +2495,6 @@ impl Archive {
             let root = self.catalog.packs[pack as usize].ref_pack.unwrap_or(pack);
             by_root.entry(root).or_default().push((pack, members));
         }
-        type PackMembers = (u32, Vec<u32>);
         let groups: Vec<(u32, Vec<PackMembers>)> = by_root.into_iter().collect();
         let f = &f;
         // Render the genomes of a pack in parallel only when there are fewer packs than
@@ -2305,26 +2507,58 @@ impl Archive {
         let cost = |(root, items): &(u32, Vec<PackMembers>)| -> u64 {
             let packs: u64 = items.iter().map(|(pack, members)| self.decode_memory(*pack, members, *pack == *root && items.len() > 1)).sum();
             let root_only = if items.iter().any(|(p, _)| p == root) { 0 } else { self.catalog.packs[*root as usize].raw_bytes };
-            packs + root_only
+            let held: u64 = items.iter().flat_map(|i| &i.1).map(|&id| self.catalog.genomes[id as usize].raw_size).sum::<u64>() / 100 * held_percent;
+            packs + root_only + held
         };
         // When the memory budget holds packs back, threads are idle as well, and a pack is
         // only ever started within the budget: its genomes are rendered in parallel then too.
-        let held_back = self.max_memory.is_some_and(|budget| largest_together(&groups, cost) > budget);
         // Rendering in parallel holds a buffer per thread (a batch of genomes when verifying),
         // which comes out of the budget; where that would take more than a quarter of it, the
         // genomes of a pack are rendered one after another.
-        let render = rayon::current_num_threads() as u64 * if verify { VERIFY_BATCH_BYTES } else { 16 << 20 };
-        let (par, budget) = match self.max_memory {
-            Some(b) if held_back && render <= b / 4 => (true, Some(b - render)),
+        let batch = if slow { SLOW_BATCH_BYTES } else { VERIFY_BATCH_BYTES };
+        let threads = rayon::current_num_threads() as u64;
+        let largest = groups.iter().flat_map(|g| &g.1).flat_map(|i| &i.1).map(|&id| self.catalog.genomes[id as usize].raw_size).max().unwrap_or(0);
+        let work = (largest as u128 * work_percent as u128 / 100) as u64 + if verify { batch } else { 16 << 20 };
+        let lanes = match self.max_memory {
+            Some(b) if work_percent > 0 => (b / 2 / work).clamp(1, threads),
+            _ => threads,
+        };
+        let render = lanes * work;
+        // Where `f` takes most of the time, a few packs give every thread work, and a pack on
+        // each thread would only take memory: 129 GB for the proteins of a genus (review E17).
+        let budget = match self.max_memory {
+            b if !slow => b,
+            b => Some(b.unwrap_or(u64::MAX).min(render + (4 + threads / 10) * SLOW_PACK_BYTES)),
+        };
+        let held_back = budget.is_some_and(|budget| largest_together(&groups, cost) > budget);
+        let (par, budget) = match budget {
+            Some(b) if work_percent > 0 || ((held_back || slow) && render <= b / 4) => (true, Some(b.saturating_sub(render))),
             budget => (groups.len() < rayon::current_num_threads(), budget),
         };
+        if par {
+            let gate = Gate::new(budget.unwrap_or(u64::MAX));
+            let work = PackWork { ar: self, verify, batch, prepare, lanes: lanes as usize, queue: Default::default(), damaged, f, gate: &gate, spare: Default::default() };
+            rayon::in_place_scope(|s| {
+                for group in &groups {
+                    let Some(pass) = gate.enter(cost(group)) else { return };
+                    let work = &work;
+                    s.spawn(move |s| work.group(s, group.0, &group.1, Arc::new(pass)));
+                }
+            });
+            drop(work);
+            return gate.finish();
+        }
         par_budgeted(&groups, budget, cost, |(root, items)| -> Result<()> {
-            let deps: Vec<&(u32, Vec<u32>)> = items.iter().filter(|(p, _)| p != root).collect();
+            let render = |d: &DecodedPack, members: &[u32]| {
+                let mut bufs = Vec::new();
+                self.batches(members, verify, batch).into_iter().try_for_each(|ids| self.render_batch(d, ids, verify, &mut bufs, damaged, f))
+            };
+            let deps: Vec<&PackMembers> = items.iter().filter(|(p, _)| p != root).collect();
             let mut root_syms: Option<Vec<u8>> = None;
             if let Some((_, members)) = items.iter().find(|(p, _)| p == root) {
                 match self.decode_for(*root, members, !deps.is_empty(), &[]) {
                     Ok(d) => {
-                        self.render_members(&d, members, verify, par, damaged, f)?;
+                        render(&d, members)?;
                         if !deps.is_empty() {
                             // an error is met again, and reported for the packs it affects, below
                             root_syms = d.symbols().ok();
@@ -2336,21 +2570,12 @@ impl Archive {
             if deps.is_empty() {
                 return Ok(());
             }
-            let syms = match root_syms {
-                Some(s) => s,
-                None => match self.pack_symbols(*root) {
-                    Ok(s) => s,
-                    // the packs that need it are lost with it; damage of their own is told first
-                    Err(e) => {
-                        return deps.par_iter().try_for_each(|(pack, members)| {
-                            let own = self.read_pack_bytes(*pack).err();
-                            damaged(*pack, members, own.unwrap_or_else(|| anyhow!("its reference pack {root} cannot be read: {e:#}")))
-                        })
-                    }
-                },
+            let syms = match root_syms.map_or_else(|| self.pack_symbols(*root), Ok) {
+                Ok(s) => s,
+                Err(e) => return deps.par_iter().try_for_each(|(pack, members)| damaged(*pack, members, self.damage_with_root(*pack, *root, &e))),
             };
             deps.par_iter().try_for_each(|(pack, members)| match self.decode_for(*pack, members, false, &syms) {
-                Ok(d) => self.render_members(&d, members, verify, par, damaged, f),
+                Ok(d) => render(&d, members),
                 Err(e) => damaged(*pack, members, e),
             })
         })
@@ -2363,6 +2588,12 @@ impl Archive {
         let last = members.iter().map(|&id| self.catalog.genomes[id as usize].index as u64 + 1).max().unwrap_or(0);
         let share = if full || p.n_genomes == 0 { p.raw_bytes } else { (p.raw_bytes as u128 * last as u128 / p.n_genomes as u128) as u64 };
         p.len + share + share / 8 + (64 << 20)
+    }
+
+    /// The error of a pack whose reference pack `root` is lost with error `e`: damage of its own
+    /// is told first.
+    fn damage_with_root(&self, pack: u32, root: u32, e: &anyhow::Error) -> anyhow::Error {
+        self.read_pack_bytes(pack).err().unwrap_or_else(|| anyhow!("its reference pack {root} cannot be read: {e:#}"))
     }
 
     /// Decode a pack for `members`: only up to the last of them, unless they are the whole
@@ -2379,75 +2610,58 @@ impl Archive {
         pack::decode_pack_ref(&self.read_pack_bytes(pack)?, w, reference)
     }
 
-    fn render_members<F, D>(&self, d: &DecodedPack, members: &[u32], verify: bool, par: bool, damaged: &D, f: &F) -> Result<()>
+    fn render_batch<F, D>(&self, d: &DecodedPack, ids: &[u32], verify: bool, bufs: &mut Vec<Vec<u8>>, damaged: &D, f: &F) -> Result<()>
     where
         F: Fn(&GenomeEntry, &mut Vec<u8>) -> Result<()> + Sync,
         D: Fn(u32, &[u32], anyhow::Error) -> Result<()> + Sync,
     {
         let lost = |id: u32, e: anyhow::Error| damaged(self.catalog.genomes[id as usize].pack, &[id], e);
-        // rendering, MD5 and the sink (gzip, file write) are per genome and independent
-        if verify {
-            // MD5 is checked a batch of genomes at a time: eight buffers hash together several
-            // times faster than one after another (see `md5mb`)
-            let mut batches: Vec<&[u32]> = Vec::new();
-            let (mut start, mut bytes) = (0, 0u64);
-            for (i, &id) in members.iter().enumerate() {
-                bytes += self.catalog.genomes[id as usize].raw_size;
-                if bytes >= VERIFY_BATCH_BYTES || i + 1 - start == VERIFY_BATCH_GENOMES {
-                    batches.push(&members[start..=i]);
-                    (start, bytes) = (i + 1, 0);
-                }
-            }
-            if start < members.len() {
-                batches.push(&members[start..]);
-            }
-            let one = |bufs: &mut Vec<Vec<u8>>, ids: &[u32]| -> Result<()> {
-                if bufs.len() < ids.len() {
-                    bufs.resize_with(ids.len(), Vec::new);
-                }
-                let mut skip = [false; VERIFY_BATCH_GENOMES];
-                for ((buf, &id), skip) in bufs.iter_mut().zip(ids).zip(&mut skip) {
-                    buf.clear();
-                    if let Err(e) = d.render_genome(self.catalog.genomes[id as usize].index as usize, buf) {
-                        lost(id, e)?;
-                        *skip = true;
-                    }
-                }
-                let digests = crate::md5mb::md5_many(&bufs[..ids.len()].iter().map(|b| &b[..]).collect::<Vec<_>>());
-                for (((buf, &id), md5), skip) in bufs.iter_mut().zip(ids).zip(digests).zip(skip) {
-                    let g = &self.catalog.genomes[id as usize];
-                    if skip {
-                        continue;
-                    }
-                    if buf.len() as u64 != g.raw_size || md5 != g.md5 {
-                        lost(id, anyhow!("verification failed for {}", g.accession))?;
-                        continue;
-                    }
-                    f(g, buf)?;
-                }
-                Ok(())
-            };
-            return if par {
-                batches.par_iter().try_for_each_init(Vec::new, |bufs, ids| one(bufs, ids))
-            } else {
-                let mut bufs = Vec::new();
-                batches.iter().try_for_each(|ids| one(&mut bufs, ids))
-            };
+        if bufs.len() < ids.len() {
+            bufs.resize_with(ids.len(), Vec::new);
         }
-        let one = |buf: &mut Vec<u8>, id: u32| -> Result<()> {
-            let g = &self.catalog.genomes[id as usize];
+        let mut skip = [false; VERIFY_BATCH_GENOMES];
+        for ((buf, &id), skip) in bufs.iter_mut().zip(ids).zip(&mut skip) {
             buf.clear();
-            match d.render_genome(g.index as usize, buf) {
-                Ok(()) => f(g, buf),
-                Err(e) => lost(id, e),
+            if let Err(e) = d.render_genome(self.catalog.genomes[id as usize].index as usize, buf) {
+                lost(id, e)?;
+                *skip = true;
             }
-        };
-        if par {
-            members.par_iter().try_for_each_init(Vec::new, |buf, &id| one(buf, id))
-        } else {
-            let mut buf = Vec::new();
-            members.iter().try_for_each(|&id| one(&mut buf, id))
         }
+        let digests = if verify { crate::md5mb::md5_many(&bufs[..ids.len()].iter().map(|b| &b[..]).collect::<Vec<_>>()) } else { Vec::new() };
+        for (k, (buf, &id)) in bufs.iter_mut().zip(ids).enumerate() {
+            let g = &self.catalog.genomes[id as usize];
+            if skip[k] {
+                continue;
+            }
+            if verify && (buf.len() as u64 != g.raw_size || digests[k] != g.md5) {
+                lost(id, anyhow!("verification failed for {}", g.accession))?;
+                continue;
+            }
+            f(g, buf)?;
+        }
+        Ok(())
+    }
+
+    /// The genomes of a pack in the batches they are rendered in: one at a time, or with
+    /// `verify` up to `bytes` of FASTA, since eight buffers hash together several times faster
+    /// than one after another (see `md5mb`).
+    fn batches<'a>(&self, members: &'a [u32], verify: bool, bytes: u64) -> Vec<&'a [u32]> {
+        if !verify {
+            return members.chunks(1).collect();
+        }
+        let mut batches: Vec<&[u32]> = Vec::new();
+        let (mut start, mut sum) = (0, 0u64);
+        for (i, &id) in members.iter().enumerate() {
+            sum += self.catalog.genomes[id as usize].raw_size;
+            if sum >= bytes || i + 1 - start == VERIFY_BATCH_GENOMES {
+                batches.push(&members[start..=i]);
+                (start, sum) = (i + 1, 0);
+            }
+        }
+        if start < members.len() {
+            batches.push(&members[start..]);
+        }
+        batches
     }
 }
 
@@ -2542,9 +2756,14 @@ struct CheckedGenes {
     kind: Checked,
 }
 
+/// [`Each::held_percent`] and [`Each::work_percent`] of adding genes, by profile (measured on
+/// *E. coli*; DESIGN.md §25).
+const MEMORY_GFF: (u64, u64) = (70, 2500);
+const MEMORY_PRODIGAL: (u64, u64) = (20, 800);
+
 enum Checked {
     Prodigal { genes: genes::GenomeGenes, start_k: Vec<u32>, start_types: Vec<[u8; 4]> },
-    Gff { genes: crate::gff::GffGenome, names: Vec<Vec<u8>> },
+    Gff(crate::gff::PackedGenome),
 }
 
 /// Add the genes of `rows` to the gene set `opts.set` of the archive at `path`, in place, like
@@ -2619,9 +2838,13 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
         out.seek(SeekFrom::Start(old_len))?;
     }
     let writer: Mutex<(BufWriter<File>, u64, Vec<BlobRef>)> = Mutex::new((BufWriter::with_capacity(8 << 20, out), old_len, Vec::new()));
+    // the genes of a pack's genomes wait for the last of them, and are then joined
+    // the columns of a pack are compressed side by side, in a quarter of the budget
+    let at_once = max_memory.map_or(usize::MAX, |b| (b / 4 / genes::COMPRESS_BYTES) as usize).clamp(1, rayon::current_num_threads());
+    let (held_percent, work_percent) = if crate::gff::is_generic(opts.profile) { MEMORY_GFF } else { MEMORY_PRODIGAL };
     let progress = crate::progress::Progress::new("Adding genes", ids.len() as u64, crate::progress::Unit::Items);
     let result = (|| -> Result<GeneAddSummary> {
-        ar.par_for_each(&ids, false, |g, data| -> Result<()> {
+        ar.par_for_each_or(&ids, Each { slow: true, held_percent, work_percent, ..Default::default() }, |_, _, e| Err(e), |g, data| -> Result<()> {
             progress.inc(1);
             let row = by_acc[g.accession.as_str()];
             let checked = (|| -> Result<CheckedGenes> {
@@ -2638,10 +2861,11 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
                     let count = |f: &Option<Vec<u8>>| f.as_deref().map_or(0, |f| f.starts_with(b">") as u64 + memchr::memmem::find_iter(f, b"\n>").count() as u64);
                     let records = count(&fna) + count(&faa);
                     let fixed = gg.fixed_records();
+                    let names: Vec<Vec<u8>> = raw.into_iter().map(|c| c.name).collect();
                     if gg.foreign_fasta {
                         mismatched.lock().unwrap_or_else(|e| e.into_inner()).push(g.accession.clone());
                     }
-                    return Ok(CheckedGenes { index: g.index, hash, n_genes, records, fixed, kind: Checked::Gff { genes: gg, names: raw.into_iter().map(|c| c.name).collect() } });
+                    return Ok(CheckedGenes { index: g.index, hash, n_genes, records, fixed, kind: Checked::Gff(crate::gff::PackedGenome::new(g.index, &gg, hash, &names)?) });
                 }
                 let (gg, hash) = genes::parse_prodigal(&input, &contigs, scores)?;
                 for d in genes::caller_differences(&gg) {
@@ -2695,15 +2919,8 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
                 f.1 += members.iter().map(|c| c.fixed).sum::<u64>();
             }
             let blob = if crate::gff::is_generic(opts.profile) {
-                let mut bgs = Vec::with_capacity(members.len());
-                let mut names = Vec::with_capacity(members.len());
-                for c in &members {
-                    if let Checked::Gff { genes, names: n } = &c.kind {
-                        bgs.push(crate::gff::BlobGenome { index: c.index, genes, hash: c.hash });
-                        names.push(n.clone());
-                    }
-                }
-                crate::gff::encode_blob(&bgs, &names, opts.profile)?
+                let packed: Vec<crate::gff::PackedGenome> = members.into_iter().filter_map(|c| if let Checked::Gff(p) = c.kind { Some(p) } else { None }).collect();
+                crate::gff::encode_packed(&packed, opts.profile, at_once)?
             } else {
                 let mut bgs = Vec::with_capacity(members.len());
                 for c in members.iter_mut() {
@@ -2711,13 +2928,13 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
                         bgs.push(genes::BlobGenome { index: c.index, genes, hash: c.hash, start_k: std::mem::take(start_k), start_types: std::mem::take(start_types) });
                     }
                 }
-                genes::encode_blob(&bgs, scores)?
+                genes::encode_blob_with(&bgs, scores, at_once)?
             };
             let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
             let offset = w.1;
             w.0.write_all(&blob).context("writing gene blob")?;
             w.1 += blob.len() as u64;
-            w.2.push(BlobRef { pack: g.pack, offset, len: blob.len() as u64, xxh3: xxh3_64(&blob), slots: members.len() as u32, live });
+            w.2.push(BlobRef { pack: g.pack, offset, len: blob.len() as u64, xxh3: xxh3_64(&blob), slots: live.len() as u32, live });
             Ok(())
         })?;
         drop(progress);
@@ -2879,6 +3096,19 @@ impl<'a> GeneReader<'a> {
         self.ar.catalog.gene_sets[self.set].profile
     }
 
+    /// Load the genes of `pack`, for [`Each::prepare`]. An error is met again by its genomes.
+    pub fn prepare(&self, pack: u32) {
+        let blobs = &self.ar.catalog.gene_sets[self.set].blobs;
+        let cells: Vec<(usize, _)> = self.cache.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(&b, _)| blobs[b].pack == pack).map(|(&b, e)| (b, e.0.clone())).collect();
+        for (b, cell) in cells {
+            cell.get_or_init(|| self.load(b));
+        }
+    }
+
+    fn load(&self, blob: usize) -> std::result::Result<Arc<genes::AnyBlob>, String> {
+        self.ar.read_gene_blob(&self.ar.catalog.gene_sets[self.set].blobs[blob]).map(Arc::new).map_err(|e| format!("{e:#}"))
+    }
+
     /// The genome has genes in the set.
     pub fn has(&self, g: &GenomeEntry) -> bool {
         self.located.contains_key(&(g.pack, g.index))
@@ -2890,7 +3120,7 @@ impl<'a> GeneReader<'a> {
     pub fn files(&self, g: &GenomeEntry, fasta: &[u8], want: genes::Want, verify: bool) -> Result<Option<genes::Files>> {
         let Some(&(bi, slot, _)) = self.located.get(&(g.pack, g.index)) else { return Ok(None) };
         let cell = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&bi).map(|e| e.0.clone()).context("gene blob not planned")?;
-        let blob = cell.get_or_init(|| self.ar.read_gene_blob(&self.ar.catalog.gene_sets[self.set].blobs[bi]).map(std::sync::Arc::new).map_err(|e| format!("{e:#}")));
+        let blob = cell.get_or_init(|| self.load(bi));
         let result = (|| -> Result<genes::Files> {
             let blob = blob.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
             let files = blob.files(slot as usize, fasta, if verify { genes::Want::ALL } else { want })?;

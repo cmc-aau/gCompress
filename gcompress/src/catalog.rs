@@ -7,6 +7,8 @@
 //! of metadata (`crate::table`); an archive without tables is still written as version 3.
 //! Version 5 adds, last, the gene set directory (`crate::genes`), after the table directory
 //! if there is one; an archive without genes is written as version 3 or 4.
+//! Version 6 adds, last, which genomes are species representatives (a bit each); an archive
+//! that does not say is written as version 3, 4 or 5.
 //! Versions 1 and 2 are one zstd frame over a single record stream; they are still read.
 
 use crate::genes::GeneSet;
@@ -22,6 +24,7 @@ pub const CATALOG_MAGIC: &[u8; 4] = b"GCZC";
 pub const CATALOG_VERSION: u8 = 3;
 pub const CATALOG_VERSION_TABLES: u8 = 4;
 pub const CATALOG_VERSION_GENES: u8 = 5;
+pub const CATALOG_VERSION_REPS: u8 = 6;
 
 const SEC_HEAD: u8 = 1;
 const SEC_PACKS: u8 = 2;
@@ -29,6 +32,7 @@ const SEC_TAXA: u8 = 3;
 const SEC_GENOMES: u8 = 4;
 const SEC_TABLES: u8 = 5;
 const SEC_GENES: u8 = 6;
+const SEC_REPS: u8 = 7;
 /// Entries per taxonomy and per genome chunk.
 const TAXA_CHUNK: usize = 16_384;
 const GENOME_CHUNK: usize = 32_768;
@@ -64,6 +68,9 @@ pub struct GenomeEntry {
     pub n_records: u32,
     pub md5: [u8; 16],
     pub raw_mode: bool,
+    /// A species representative, as `build` or `append --representatives` was told. When no
+    /// genome is one, the archive does not say ([`Catalog::has_representatives`]).
+    pub representative: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -116,7 +123,9 @@ fn pack_sections_after(sections: &[(u8, u64, Vec<u8>)], previous: &[u8]) -> Resu
         .collect::<std::io::Result<_>>()?;
     let mut w = Writer::new();
     w.fixed(CATALOG_MAGIC);
-    w.u8(if sections.iter().any(|s| s.0 == SEC_GENES) {
+    w.u8(if sections.iter().any(|s| s.0 == SEC_REPS) {
+        CATALOG_VERSION_REPS
+    } else if sections.iter().any(|s| s.0 == SEC_GENES) {
         CATALOG_VERSION_GENES
     } else if sections.iter().any(|s| s.0 == SEC_TABLES) {
         CATALOG_VERSION_TABLES
@@ -138,12 +147,16 @@ fn pack_sections_after(sections: &[(u8, u64, Vec<u8>)], previous: &[u8]) -> Resu
 /// The sections of a stored catalogue, version 3 or later: kind, entries, stored bytes.
 fn stored_sections(data: &[u8]) -> Result<Vec<(u8, u64, &[u8])>> {
     let mut r = Reader::new(data);
-    if r.fixed(4)? != CATALOG_MAGIC || !(CATALOG_VERSION..=CATALOG_VERSION_GENES).contains(&r.u8()?) {
+    if r.fixed(4)? != CATALOG_MAGIC || !(CATALOG_VERSION..=CATALOG_VERSION_REPS).contains(&r.u8()?) {
         bail!("not a sectioned catalogue");
     }
     let n = r.count(3)?;
     let table: Vec<(u8, u64, u64)> = (0..n).map(|_| Ok((r.u8()?, r.uvar()?, r.uvar()?))).collect::<Result<_>>()?;
     table.into_iter().map(|(kind, items, len)| Ok((kind, items, r.fixed(usize::try_from(len)?)?))).collect()
+}
+
+fn bit(bits: &[u8], i: usize) -> bool {
+    bits[i / 8] >> (i % 8) & 1 != 0
 }
 
 /// The gene set directory, stored as `z` with `items` sets, of a catalogue of `n_packs` packs.
@@ -271,6 +284,13 @@ impl Catalog {
             crate::genes::write_sets(&self.gene_sets, &mut w);
             sections.push((SEC_GENES, self.gene_sets.len() as u64, w.buf));
         }
+        if self.has_representatives() {
+            let mut bits = vec![0u8; self.genomes.len().div_ceil(8)];
+            for (i, _) in self.genomes.iter().enumerate().filter(|(_, g)| g.representative) {
+                bits[i / 8] |= 1 << (i % 8);
+            }
+            sections.push((SEC_REPS, self.genomes.len() as u64, bits));
+        }
         sections
     }
 
@@ -300,7 +320,7 @@ impl Catalog {
         let mut r = Reader::new(data);
         r.fixed(4)?;
         let v = r.u8()?;
-        if !(CATALOG_VERSION..=CATALOG_VERSION_GENES).contains(&v) {
+        if !(CATALOG_VERSION..=CATALOG_VERSION_REPS).contains(&v) {
             bail!("unsupported catalogue version {v}");
         }
         // the section table: kind, items, stored length (3 bytes at least per section)
@@ -322,9 +342,19 @@ impl Catalog {
         if !r.is_empty() {
             bail!("trailing bytes in catalogue");
         }
+        // version 6 ends with the representatives, after what version 3, 4 or 5 has;
         // version 5 ends with the gene set directory, version 4 with the table directory, which
         // version 5 has before its gene sets when there are tables
-        let gene_sec = if v == CATALOG_VERSION_GENES {
+        let reps_sec = if v == CATALOG_VERSION_REPS {
+            match sections.pop() {
+                Some((SEC_REPS, items, z)) => Some((items, z)),
+                _ => bail!("unexpected catalogue sections"),
+            }
+        } else {
+            None
+        };
+        let last = |sections: &[(u8, u64, &[u8])], kind: u8| sections.last().is_some_and(|s| s.0 == kind);
+        let gene_sec = if v == CATALOG_VERSION_GENES || (v == CATALOG_VERSION_REPS && last(&sections, SEC_GENES)) {
             match sections.pop() {
                 Some((SEC_GENES, items, z)) => Some((items, z)),
                 _ => bail!("unexpected catalogue sections"),
@@ -332,7 +362,7 @@ impl Catalog {
         } else {
             None
         };
-        let table_sec = if v == CATALOG_VERSION_TABLES || (v == CATALOG_VERSION_GENES && sections.last().is_some_and(|s| s.0 == SEC_TABLES)) {
+        let table_sec = if v == CATALOG_VERSION_TABLES || (v >= CATALOG_VERSION_GENES && last(&sections, SEC_TABLES)) {
             match sections.pop() {
                 Some((SEC_TABLES, items, z)) => Some((items, z)),
                 _ => bail!("unexpected catalogue sections"),
@@ -399,8 +429,18 @@ impl Catalog {
         // on a machine with many cores, spreading them over all the threads costs more in the
         // allocator than it saves.
         const TASKS: usize = 12;
+        let reps = reps_sec.map(|(items, z)| -> Result<Vec<u8>> {
+            let bits = unzstd(z)?;
+            // a bit for each genome, none past the last, and one set at least
+            let past = ng % 8 != 0 && bits.last().is_some_and(|b| b >> (ng % 8) != 0);
+            if items != ng || bits.len() as u64 != ng.div_ceil(8) || past || bits.iter().all(|&b| b == 0) {
+                bail!("bad catalogue section of representatives");
+            }
+            Ok(bits)
+        });
+        let reps = reps.transpose()?;
         if let Some(only) = only {
-            return c.parse_only(only, &raw, &sections, n_taxa_sec, gene_sec, table_sec);
+            return c.parse_only(only, &raw, &sections, n_taxa_sec, gene_sec, table_sec, reps.as_deref());
         }
         let taxa: Vec<Vec<String>> = (2..2 + n_taxa_sec)
             .into_par_iter()
@@ -478,6 +518,9 @@ impl Catalog {
         let (parsed, gene_sets) = rayon::join(parse_genomes, parse_genes);
         parsed?;
         c.gene_sets = gene_sets?;
+        if let Some(bits) = &reps {
+            genomes.iter_mut().enumerate().for_each(|(i, g)| g.representative = bit(bits, i));
+        }
         c.genomes = genomes;
         c.read_tables(table_sec)?;
         Ok(c)
@@ -509,6 +552,7 @@ impl Catalog {
 
     /// The rest of [`Self::from_stored_only`], after the head and the packs: the genomes of
     /// `only` and their taxa, then the tables and gene sets.
+    #[allow(clippy::too_many_arguments)]
     fn parse_only(
         mut self,
         only: &std::collections::HashSet<&str>,
@@ -517,6 +561,7 @@ impl Catalog {
         n_taxa_sec: usize,
         gene_sec: Option<(u64, &[u8])>,
         table_sec: Option<(u64, &[u8])>,
+        reps: Option<&[u8]>,
     ) -> Result<Catalog> {
         // the taxa as slices of the sections; only those used become strings
         let mut taxa: Vec<&str> = Vec::new();
@@ -530,6 +575,8 @@ impl Catalog {
             }
         }
         let n_packs = self.packs.len();
+        // where each genome chunk starts in the genome table
+        let starts: Vec<usize> = sections.iter().scan(0, |at, s| Some(std::mem::replace(at, *at + if s.0 == SEC_GENOMES { s.1 as usize } else { 0 }))).collect();
         let chunks: Vec<Vec<GenomeEntry>> = (2 + n_taxa_sec..sections.len())
             .into_par_iter()
             .map(|i| -> Result<Vec<GenomeEntry>> {
@@ -567,6 +614,7 @@ impl Catalog {
                 }
                 for (k, g) in hits.iter_mut() {
                     g.raw_mode = flags[*k] != 0;
+                    g.representative = reps.is_some_and(|bits| bit(bits, starts[i] + *k));
                     g.md5.copy_from_slice(&md5[16 * *k..16 * *k + 16]);
                     if g.taxon as usize >= taxa.len() || g.pack as usize >= n_packs {
                         bail!("catalogue entry out of range for {}", g.accession);
@@ -606,6 +654,11 @@ impl Catalog {
             g.taxon = used[t];
         }
         self.taxa = kept;
+    }
+
+    /// Whether the archive says which genomes are species representatives.
+    pub fn has_representatives(&self) -> bool {
+        self.genomes.iter().any(|g| g.representative)
     }
 
     fn check_references(&self) -> Result<()> {
@@ -702,6 +755,7 @@ impl Catalog {
                 n_records: r.u32()?,
                 md5: r.fixed(16)?.try_into().unwrap(),
                 raw_mode: r.u8()? != 0,
+                representative: false,
             });
         }
         if !r.is_empty() {
@@ -1002,6 +1056,7 @@ mod tests {
                 n_records: (i % 400) as u32,
                 md5: std::array::from_fn(|k| (i * 31 + k * 7) as u8),
                 raw_mode: i % 11 == 0,
+                representative: false,
             })
             .collect();
         Catalog {
@@ -1141,6 +1196,43 @@ mod tests {
             let q: Vec<&str> = asked[asked.len() - n..].iter().map(|s| s.as_str()).collect();
             let expect: Vec<Option<u32>> = q.iter().map(|a| idx.get(normalize_accession(a)).copied()).collect();
             assert_eq!(c.lookup(&q), expect, "{n} accessions");
+        }
+    }
+
+    /// Third review, U17: the representatives are read back with every other section beside
+    /// them, whole or for a few accessions, and a bad section is refused.
+    #[test]
+    fn representatives_are_stored() {
+        for n in [1, 8, 9, GENOME_CHUNK + 13] {
+            let mut c = sample(n);
+            let plain = c.to_stored().unwrap();
+            assert!(!Catalog::from_stored(&plain).unwrap().has_representatives());
+            for i in (0..n).step_by(3) {
+                c.genomes[i].representative = true;
+            }
+            let stored = c.to_stored().unwrap();
+            assert_eq!(stored[4], CATALOG_VERSION_REPS);
+            let d = Catalog::from_stored(&stored).unwrap();
+            assert!(d.genomes.iter().zip(&c.genomes).all(|(a, b)| a.representative == b.representative && a.accession == b.accession));
+            let some: std::collections::HashSet<&str> = [0, n / 2, n - 1].iter().map(|&i| c.genomes[i].accession.as_str()).collect();
+            let few = Catalog::from_stored_only(&stored, &some).unwrap();
+            assert_eq!(few.genomes.len(), some.len());
+            for g in &few.genomes {
+                assert_eq!(g.representative, c.genomes.iter().find(|x| x.accession == g.accession).unwrap().representative, "{}", g.accession);
+            }
+            let good = c.sections();
+            type Section = (u8, u64, Vec<u8>);
+            let with = |f: &dyn Fn(&mut Section)| {
+                let mut s = good.clone();
+                f(s.last_mut().unwrap());
+                Catalog::from_stored(&pack_sections(&s).unwrap())
+            };
+            assert!(with(&|_| ()).is_ok());
+            assert!(with(&|s| s.2.push(0)).is_err() && with(&|s| s.1 += 1).is_err() && with(&|s| s.2.fill(0)).is_err());
+            assert!(with(&|s| { s.2.pop(); }).is_err());
+            if n % 8 != 0 {
+                assert!(with(&|s| *s.2.last_mut().unwrap() |= 0x80).is_err(), "a bit past the last genome");
+            }
         }
     }
 }

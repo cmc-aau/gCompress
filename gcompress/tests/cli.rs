@@ -883,7 +883,7 @@ fn tables_where_sql_and_their_lifecycle() {
     std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"GCF_000000004.1\nRS_GCF_000000005.1\n").unwrap();
     assert_eq!(String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap(), "GCF_000000004.1\n");
     let none = gcompress(&["list", &a, "--where", "completeness > 1000"]);
-    assert!(none.status.success() && none.stdout.is_empty() && String::from_utf8_lossy(&none.stderr).contains("No genomes match"));
+    assert!(none.status.code() == Some(1) && none.stdout.is_empty() && String::from_utf8_lossy(&none.stderr).contains("No genomes match"));
 
     // sql: grouping, window functions, CSV
     assert_eq!(text_of(&["sql", &a, "SELECT genus, count(*) AS n, sum(rep) FROM genomes GROUP BY genus ORDER BY genus"]), "genus\tn\tsum(rep)\nG1\t8\t2\nG9\t4\t1\n");
@@ -1898,9 +1898,52 @@ fn damage_is_listed_and_the_rest_extracted() {
     if plain.len() > 1 {
         cases.push(plain);
     }
+    // the library, however it schedules the packs: every genome once, or reported lost once
+    let every = |file: &str, lost: &std::collections::BTreeSet<String>| {
+        use gcompress::archive::Each;
+        use std::sync::Mutex;
+        for threads in [1, 5] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            for (k, max_memory) in [None, Some(1), Some(200 << 20), Some(1 << 40)].into_iter().enumerate() {
+                for how in [Each::default(), Each { verify: true, ..Default::default() }, Each { slow: true, ..Default::default() }, Each { slow: true, verify: true, held_percent: 70, ..Default::default() }, Each { slow: true, work_percent: 2500, ..Default::default() }] {
+                    let mut ar = Archive::open(Path::new(file)).unwrap();
+                    ar.max_memory = max_memory;
+                    let ids: Vec<u32> = (0..12).collect();
+                    let (got, bad) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+                    let go = || {
+                        ar.par_for_each_or(
+                            &ids,
+                            how,
+                            |_, ids, _| {
+                                bad.lock().unwrap().extend(ids.iter().map(|&i| ar.catalog.genomes[i as usize].accession.clone()));
+                                Ok(())
+                            },
+                            |g, fasta| {
+                                assert!(fasta == &genomes[&g.accession], "{}", g.accession);
+                                got.lock().unwrap().push(g.accession.clone());
+                                Ok(())
+                            },
+                        )
+                    };
+                    // from outside the pool, and from one of its threads
+                    if k % 2 == 0 { pool.install(go) } else { pool.in_place_scope(|_| go()) }.unwrap();
+                    let (mut got, mut bad) = (got.into_inner().unwrap(), bad.into_inner().unwrap());
+                    got.sort();
+                    bad.sort();
+                    assert_eq!(bad, lost.iter().cloned().collect::<Vec<_>>(), "{} {} {threads} {max_memory:?}", how.slow, how.verify);
+                    assert_eq!(got, genomes.keys().filter(|a| !lost.contains(*a)).cloned().collect::<Vec<_>>(), "{} {} {threads} {max_memory:?}", how.slow, how.verify);
+                    // an error of the caller's own ends the work, and is the one returned
+                    let e = pool.install(|| ar.par_for_each_or(&ids, how, |_, _, _| Ok(()), |_, _| anyhow::bail!("disk full")));
+                    assert!(lost.len() == 12 || e.unwrap_err().to_string() == "disk full");
+                }
+            }
+        }
+    };
+    every(&good, &Default::default());
     for packs in cases {
         damage(&packs.iter().map(|&i| middle(i)).collect::<Vec<_>>());
         let want = in_packs(&packs);
+        every(&bad, &want);
         for quick in [&["--quick"][..], &[]] {
             let (done, e) = run(&[&["verify", &bad, "--damaged", &p("lost.tsv"), "-q"], quick].concat());
             assert!(!done && e.contains(&format!("{} of 12 genomes are intact", 12 - want.len())), "{e}");
@@ -2009,4 +2052,134 @@ fn an_empty_taxonomy_keeps_the_stored_one() {
     with(&|_, t| t.rsplit(';').next().unwrap().to_string());
     let (_, e) = append(&["--dry-run"]);
     assert!(e.contains("6 of the 6 genomes it shares with the archive another taxonomy (first: GCF_") && e.contains("Is it the right table"), "{e}");
+}
+
+/// Third review, U17: `build` and `append --representatives` mark genomes, which are then
+/// selected and listed, through every change of the archive.
+#[test]
+fn representatives_are_marked_and_selected() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let genomes = write_genomes(d, 0..6, "g.tsv");
+    let acc = |i: usize| format!("GCF_{i:09}.1");
+    let list = |f: &str, ids: &[usize]| std::fs::write(p(f), ids.iter().map(|&i| format!("RS_{}\n", acc(i))).collect::<String>()).unwrap();
+    let listed = |file: &str, more: &[&str]| -> Vec<usize> {
+        let mut v: Vec<usize> = text_of(&[&["list", file, "-q"], more].concat()).lines().map(|l| l[4..13].parse().unwrap()).collect();
+        v.sort();
+        v
+    };
+    let a = p("a.gcz");
+    ok(&["build", "-g", &p("g.tsv"), "-o", &a, "-q"]);
+    // not said: an error that tells how, and a column with nothing in it
+    fails(&["list", &a, "--representatives"], "does not say which genomes are representatives");
+    fails(&["extract", &a, "--reps", "--null"], "append ARCHIVE --representatives FILE");
+    assert_eq!(text_of(&["sql", &a, "--no-header", "SELECT count(species_representative) FROM genomes"]), "0\n");
+    std::fs::write(p("m.tsv"), format!("accession\tgtdb_representative\n{}\tt\n{}\tf\n", acc(0), acc(1))).unwrap();
+    ok(&["table", "add", &a, "metadata", &p("m.tsv"), "-q"]);
+    fails(&["list", &a, "--representatives"], "--where gtdb_representative");
+
+    // marked afterwards, without new genomes
+    list("r.txt", &[0, 1, 2, 77]);
+    assert!(text_of(&["append", &a, "--representatives", &p("r.txt"), "--dry-run", "-q"]).contains("representatives\t-\t-\t3 marked, 0 no longer"));
+    assert!(gcompress(&["list", &a, "--representatives"]).status.code() == Some(1));
+    ok(&["append", &a, "--representatives", &p("r.txt"), "-q"]);
+    let reps = &["--representatives"][..];
+    assert_eq!(listed(&a, reps), [0, 1, 2]);
+    let same = std::fs::read(&a).unwrap();
+    ok(&["append", &a, "--representatives", &p("r.txt"), "-q"]);
+    assert!(std::fs::read(&a).unwrap() == same, "the same list again changes nothing");
+    // among others, and with every other selection
+    assert_eq!(listed(&a, &["--reps", "--taxon", "s__G1 beta"]), [1]);
+    assert_eq!(listed(&a, &["--reps", "--genome", &format!("{},{}", acc(2), acc(5))]), [2]);
+    assert_eq!(listed(&a, &["--reps", "--where", "accession > 'GCF_000000000.1'"]), [1, 2]);
+    assert_eq!(listed(&a, &["--where", "species_representative AND domain = 'Archaea'"]), [2]);
+    assert_eq!(text_of(&["list", &a, "--columns", "accession,species_representative", "--no-header", "--genome", &acc(0), "--genome", &acc(3)]), format!("{}\tyes\n{}\tno\n", acc(0), acc(3)));
+    assert!(text_of(&["info", &a]).contains("3 species representatives"));
+    assert!(text_of(&["table", "schema", &a, "genomes"]).contains("species_representative\tboolean\tcatalogue"));
+    let got = untar(&ok(&["extract", &a, "--reps", "--tar", "-q"]));
+    assert!(got.len() == 3 && got.values().all(|f| genomes.values().any(|g| g == f)));
+
+    // kept by an append that says nothing, by tables, a subset, a compact and a restore
+    write_genomes(d, 6..9, "g2.tsv");
+    ok(&["append", &a, "-g", &p("g2.tsv"), "-q"]);
+    ok(&["subset", &a, "--genome", &format!("{},{}", acc(1), acc(4)), "-o", &p("s.gcz"), "-q"]);
+    assert_eq!(listed(&p("s.gcz"), reps), [1]);
+    std::fs::write(p("rm.txt"), format!("{}\n", acc(2))).unwrap();
+    ok(&["append", &a, "--remove", &p("rm.txt"), "-q"]);
+    assert_eq!(listed(&a, reps), [0, 1]);
+    write_genomes(d, 0..6, "g.tsv");
+    ok(&["append", &a, "-g", &p("g.tsv"), "-q"]);
+    ok(&["compact", &a, "-o", &p("c.gcz"), "-q"]);
+    assert_eq!((listed(&a, reps), listed(&p("c.gcz"), reps)), (vec![0, 1, 2], vec![0, 1, 2]));
+
+    // a new list replaces the old one, over new genomes too; one that loses most says so
+    write_genomes(d, 9..12, "g3.tsv");
+    list("r2.txt", &[0, 1, 10]);
+    let o = gcompress(&["append", &a, "-g", &p("g3.tsv"), "--representatives", &p("r2.txt")]);
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && e.contains("1 is no longer") && !e.contains("Does it list"), "{e}");
+    assert_eq!(listed(&a, reps), [0, 1, 10]);
+    list("r3.txt", &[11]);
+    let o = gcompress(&["append", &a, "--representatives", &p("r3.txt"), "--dry-run"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("Only 0 of the 3 genomes now marked"));
+    list("r4.txt", &[88]);
+    fails(&["append", &a, "--representatives", &p("r4.txt"), "-q"], "is in the archive or among the new genomes");
+    // and from the start
+    ok(&["build", "-g", &p("g.tsv"), "-o", &p("b.gcz"), "--representatives", &p("r.txt"), "--verify", "-q"]);
+    assert_eq!(listed(&p("b.gcz"), reps), [0, 1, 2]);
+    ok(&["verify", &p("b.gcz"), "-q"]);
+    ok(&["verify", &a, "-q"]);
+}
+
+/// Third review, U19 and U20: hints where nothing is found, one exit status for it, ranks by
+/// name, `taxa` of a selection, several accessions at once, CRLF files, and no paths.
+#[test]
+fn hints_and_small_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let genomes = write_genomes(d, 0..6, "g.tsv");
+    let crlf = genomes["GCF_000000003.1"].iter().flat_map(|&b| if b == b'\n' { vec![b'\r', b'\n'] } else { vec![b] }).collect::<Vec<u8>>();
+    std::fs::write(p("GCF_000000003.1.fna"), &crlf).unwrap();
+    std::fs::write(p("order.txt"), genomes.keys().rev().map(|a| format!("{a}\n")).collect::<String>()).unwrap();
+    let a = p("a.gcz");
+    let o = gcompress(&["build", "-g", &p("g.tsv"), "-o", &a, "--order", &p("order.txt")]);
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && e.contains("1 genome has CRLF line ends and is stored byte for byte"), "{e}");
+    assert!(ok(&["extract", &a, "--genome", "GCF_000000003.1", "--stdout", "-q"]) == crlf);
+    let e = String::from_utf8_lossy(&gcompress(&["list", &a, "--contigs", "--genome", "GCF_000000003.1"]).stderr).into_owned();
+    assert!(e.contains("CRLF line ends are one cause"), "{e}");
+
+    // U19: the same exit status for every selection without a genome
+    let hint = "holds names without their rank prefix: 'G1 beta', not 's__G1 beta'";
+    for w in ["species = 's__G1 beta'", "species = 'nothing'"] {
+        for args in [&["list", &a, "--where", w][..], &["extract", &a, "--null", "--where", w], &["taxa", &a, "--where", w], &["extract", &a, "--null", "--sql", &format!("SELECT accession FROM genomes WHERE {w}")]] {
+            let o = gcompress(args);
+            let e = String::from_utf8_lossy(&o.stderr);
+            assert!(o.status.code() == Some(1) && o.stdout.is_empty() && e.contains("o genomes selected"), "{args:?}: {e}");
+            assert_eq!(e.contains(hint), w.contains("s__"), "{args:?}: {e}");
+        }
+    }
+    let o = gcompress(&["sql", &a, "SELECT * FROM genomes WHERE species = 's__G1 beta'"]);
+    assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains(hint));
+    let o = gcompress(&["sql", &a, "SELECT * FROM genomes WHERE species = 'G1 beta'"]);
+    assert!(o.status.success() && !String::from_utf8_lossy(&o.stderr).contains("prefix"));
+
+    // U20
+    let t = text_of(&["taxa", &a, "-r", "species", "--taxon", "d__Bacteria"]);
+    assert_eq!(t, "taxon\tgenomes\tpacks\ns__G1 alpha\t2\t1\ns__G1 beta\t2\t1\n");
+    assert_eq!(text_of(&["taxa", &a, "-r", "Domain"]), text_of(&["taxa", &a, "-r", "d__"]));
+    fails(&["taxa", &a, "-r", "strain"], "is not a rank");
+    fails(&["taxa", &a, "--taxon", "g__Nope"], "not found in the archive");
+    assert_eq!(text_of(&["list", &a, "--genome", "GCF_000000001.1,GCF_000000004.1"]), "GCF_000000004.1\nGCF_000000001.1\n", "in archive order");
+    std::fs::write(p("0.gff"), orf_gff(&genomes["GCF_000000000.1"])).unwrap();
+    std::fs::write(p("genes.tsv"), format!("GCF_000000000.1\t{}\n", p("0.gff"))).unwrap();
+    ok(&["genes", "add", &a, "n", &p("genes.tsv"), "--profile", "ncbi", "-q"]);
+    let (dir_name, bytes) = (d.to_str().unwrap(), std::fs::read(&a).unwrap());
+    assert!(memchr::memmem::find(&bytes, dir_name.as_bytes()).is_none());
+    let info = text_of(&["info", &a]);
+    let params = text_of(&["stats", &a]);
+    assert!(info.contains("order=order.txt") && info.contains("from genes.tsv") && params.contains("order=order.txt"), "{info}");
+    assert!(!info.replace(&a, "").contains(dir_name) && !params.replace(&a, "").contains(dir_name), "{info}{params}");
 }
