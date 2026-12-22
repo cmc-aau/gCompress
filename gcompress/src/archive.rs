@@ -1131,7 +1131,7 @@ pub fn preview_append(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
 /// together), that is the pack of the nearest old genome of the same species in that order.
 /// Otherwise, or if its species has no old genome, it is the pack holding the most bases of its
 /// species, failing that genus, then family. Genomes sharing a home form new packs that reference
-/// it (split at `max_pack_bases`); genomes without a home are planned as in `build`.
+/// it (split at [`crate::plan::PlanOptions::ref_pack_bases`]); genomes without a home are planned as in `build`.
 /// `retaxonomy` gives the current taxonomy of old genomes (others keep the catalogue's).
 pub fn plan_append(
     cat: &Catalog,
@@ -1231,7 +1231,7 @@ pub fn plan_append(
         }
     }
 
-    // 3. group by home, in order; split each group at max_pack_bases (and the codec limit)
+    // 3. group by home, in order; split each group at ref_pack_bases (and the codec limit)
     const LIMIT: u64 = 4_000_000_000;
     let rank = |i: usize| order.and_then(|o| o.get(crate::catalog::normalize_accession(&genomes[i].accession)).copied()).unwrap_or(usize::MAX);
     let mut idx: Vec<usize> = (0..genomes.len()).collect();
@@ -1254,7 +1254,8 @@ pub fn plan_append(
     let mut packs = Vec::new();
     let mut refs = Vec::new();
     for (p, members) in groups {
-        let cap = opts.max_pack_bases.min(LIMIT - cat.packs[p as usize].raw_bytes).max(1);
+        let split_at = opts.ref_pack_bases.unwrap_or_else(|| cat.packs[p as usize].raw_bytes.max(crate::plan::MIN_REF_PACK_BASES).min(opts.max_pack_bases));
+        let cap = split_at.min(LIMIT - cat.packs[p as usize].raw_bytes).max(1);
         let mut cur: Vec<usize> = Vec::new();
         let mut bases = 0u64;
         for i in members {

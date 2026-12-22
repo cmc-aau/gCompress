@@ -517,7 +517,8 @@ decode: it says so and asks for a rebuild. (Their catalogue versions 1 and 2, on
 over a single record stream, are still parsed.)
 
 A **pack** holds the genomes of one species, or of several small, taxonomically adjacent species
-(pooled until `--min-pack-bases`; large species are split at `--max-pack-bases`). Each pack stores
+(pooled until `--min-pack-bases`; large species are split at `--max-pack-bases`; a pack that `append` adds with a reference pack is
+split at the size of that pack, or at 250 Mbp if it is smaller, unless `--max-pack-bases` is given). Each pack stores
 five separately compressed streams:
 
 | stream | contents |

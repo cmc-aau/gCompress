@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-22 01:55, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-22 09:12, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -36,6 +36,7 @@ reviewed.
 | 6. Features (24) | all 24 | none |
 | 9. Second review (2026-12-21) | E1, E2: decoding about a quarter and encoding about a fifth faster on pooled packs, same format. E3 and C1 were measured and not adopted. All 29 bugs, B20–B48, are fixed. E4–E12 and U1–U14 are done (R232 plans 2.5–3.8x faster, build memory 12–32% lower, point lookups a quarter faster with 40% less memory) | none |
 | 10. Third review (2026-12-22) | all 24 bugs, B49–B72, and the smaller ones of §10.1; E13–E20 (pooled packs encode about 16% faster, gzip output at nearly the speed of plain, a genus's proteins in 20 GB, not 129); U15–U20 | none |
+| 11. Timing and size against earlier versions (2026-12-23) | no unexplained loss of speed or size | none: P1 (indexing reference packs) and P2 (smaller packs in `append`) are done |
 
 How far the addressed items were taken:
 
@@ -625,3 +626,89 @@ installed here), and the progress bar on a terminal.
 ### 10.5 What is left, in suggested order
 
 Nothing: every item of this review is fixed or done. `genes add` was not measured again on all of R232 after E17 and E18.
+
+## 11. Timing and size against earlier versions (2026-12-23)
+
+gCompress has no tagged releases, so eight commits stand for them. All were built with the same compiler (Rust 1.100.1)
+and run on the same data with 32 threads, one run at a time, the versions in turn, with the CPU use of other
+programs recorded (`bench/review/timing/`: scripts, `results.tsv`). The reads use R232's whole catalogue (901,341
+genomes) and every 60th pack (14,539 genomes, 55 GB of FASTA). An operation that a version lacks, or an archive
+that it cannot read, is a dash; the runs of the first version on archives of its own are in `results.tsv`.
+
+| Seconds (median) | 2b029d8 first | 2984869 format | 1d0116b genes | c4b56d3 | 971893d 2nd review | cfed13f 3rd review | 7651d16 E17 | 5f63138 now |
+|---|---|---|---|---|---|---|---|---|
+| Build 1,500 genomes (5 Gbp) | 39.0 | 38.4 | 38.1 | 24.4 | 23.9 | 24.4 | 24.0 | 24.8 |
+| Append 750 genomes to 750 | 105.9 | 95.3 | 95.3 | 74.8 | 73.6 | 64.1 | 63.6 | 64.4 |
+| `genes add`, Prodigal, 1,500 genomes | – | – | 9.24 | 8.98 | 6.47 | 6.62 | 5.03 | 4.92 |
+| `genes add`, NCBI, 119 *E. coli* | – | – | – | 33.0 | 32.7 | 33.5 | 9.21 | 8.44 |
+| `table add`, R232 metadata | – | – | 33.7 | 33.8 | 24.2 | 19.9 | 19.8 | 19.5 |
+| Extract 14,539 genomes, no output | – | – | – | 9.09 | – | 9.66 | – | 8.85 |
+| `verify`, 14,539 genomes | – | – | – | 10.2 | – | 10.2 | – | 10.3 |
+| `verify` with genes | – | – | 61.4 | 64.8 | 28.6 | 24.4 | 25.5 | 19.0 |
+| Proteins of 14,539 genomes | – | – | 63.0 | 57.5 | 23.6 | 19.4 | 21.7 | 16.6 |
+| 200 random genomes | – | 3.26 | 3.31 | 2.50 | 2.43 | 2.43 | 2.46 | 2.42 |
+| *Helicobacter* to files | – | 5.33 | 5.24 | 4.98 | 4.91 | 4.93 | 4.98 | 5.00 |
+| *Helicobacter* to a pipe | – | 5.78 | 5.75 | 5.59 | 5.38 | 5.45 | 5.52 | 5.43 |
+| *Helicobacter*, gzip | – | 11.3 | 11.2 | 11.3 | 11.2 | 5.03 | 5.04 | 5.02 |
+| One genome, front of its pack | – | 0.29 | 0.29 | 0.25 | 0.17 | 0.17 | 0.17 | 0.17 |
+| One genome, end of its pack | – | 0.96 | 0.95 | 0.82 | 0.74 | 0.74 | 0.75 | 0.73 |
+| `list` one genome | – | 0.17 | 0.17 | 0.16 | 0.09 | 0.09 | 0.09 | 0.09 |
+| `taxa -r g` | – | 0.43 | 0.41 | 0.41 | 0.35 | 0.35 | 0.37 | 0.37 |
+| `sql`, genomes per genus | – | – | 0.73 | 0.70 | 0.75 | 0.67 | 0.67 | 0.67 |
+| `subset` by genus | – | 0.79 | 0.79 | 0.79 | 0.73 | 0.73 | 0.77 | 0.76 |
+
+**No operation is slower than in an earlier version** by more than the runs of one version differ. The table's
+rows for extraction and `verify` without genes are repeats, since another job used about 54 cores during the first
+runs. All of R232, `verify` with genes at 64 threads, is in [DESIGN.md](DESIGN.md) §25.
+
+### 11.1 Size
+
+The same 1,500 genomes (three *E. coli* packs, 13 pooled ones):
+
+| Commit | Archive | Reason |
+|---|---|---|
+| 2b029d8 to 074715b | 319.68–319.69 MB | |
+| e3824e0 to ce95802 | 320.84 MB, +0.36% | the single-table literal model (S4), chosen for decoding speed |
+| 29bf3c2 to now | 320.91 MB, +0.02% | the seed index without rounding up to a power of two (E11), chosen for build memory |
+
+Both steps come from changes made on purpose, and nothing else changed the size by more than a few bytes. Two findings
+differ from what was recorded then:
+
+- S4 was expected to leave pooled packs the same size or smaller. Here all 13 grew, by 0.14–1.30%; these are
+  *Helicobacter*, Lachnospiraceae and Thermoproteota. R232 as a whole became 0.36% smaller between its two builds,
+  which also differ in the order of representatives.
+- E11 made the archives it was measured on smaller. Here the two large *E. coli* packs grew by 0.28%, and pooled
+  packs changed by −0.10% to +0.01%. Packs of one species are 9% of R232.
+
+After an append, the archives show the same steps (308.15, 309.08 and 309.20 MB). Prodigal's genes add 5.69 MB and
+the NCBI genes 6.56 MB in every version that has them; the metadata table shrank from 320 to 289 KB.
+
+### 11.2 What can still be faster
+
+| ID | Finding | Measured | Gain |
+|---|---|---|---|
+| P1 | **Indexing a reference pack** (`gseq/matcher.rs:499-502`) misses the cache at every entry. The loop below it does the same in batches with prefetching (E2), but this one was left out. | confirmed, `index_reference_in_batches.patch`: append 204 to 168 CPU-seconds, 63.9 to 60.1 s, the same packs | 18% less CPU for an append with reference packs. **Done** |
+| P2 | **An append lasts as long as its largest pack**, which is encoded on one thread: threads were idle in 80% of samples. Smaller new packs help, and they still refer to the old ones. | confirmed with the option that exists, with P1: `--max-pack-bases` of 2000M, 400M, 250M and 120M takes 61.9, 50.7, 36.3 and 25.0 s, for +0, +0.16, +0.31 and +0.89% in size, 9, 15, 18 and 31 GB, and 177, 186, 193 and 368 CPU-seconds. Extracting all of it takes 7.7, 7.0, 5.7 and 4.8 s | **Done**, but not with 250M for all: see below |
+
+P2 was first proposed as a default of 250M. On a larger append (3,000 *E. coli* and 600 other genomes to 1,000) that took
+the same 59 s as 2000M, with 1,457 against 591 CPU-seconds and an archive 3.1% larger: every new pack indexes its whole
+reference again, up to 2 Gbp for *E. coli*. Splitting at an eighth of the new sequence kept the large append as it was, but
+saved 3 of 27.5 s on a small one for 63% more CPU. A new pack is now split at the size of its reference pack, but not below
+250 Mbp, so that indexing does not outweigh encoding. `--max-pack-bases` is still taken as it is given, and packs without a
+reference are split as before (test `check_append_split`). Two runs each, with P1, 32 threads:
+
+| Append | 2000M | New default |
+|---|---|---|
+| the 750 genomes of the table above | 61 s, 174 CPU-seconds, 9.2 GB, 309.20 MB | 37 s, 178 CPU-seconds, 9.6 GB, 309.83 MB (+0.21%) |
+| 300 *E. coli* and 300 others to 1,000 genomes | 28 s, 128 CPU-seconds, 7.3 GB, 341.76 MB | 21–22 s, 137 CPU-seconds, 10–11 GB, 342.35 MB (+0.17%) |
+| 3,000 *E. coli* and 600 others to 1,000 genomes | 56–60 s, 507 CPU-seconds, 48 GB, 476.14 MB | 38–48 s, 680 CPU-seconds, 64 GB, 482.19 MB (+1.3%) |
+
+Large species of R232 have reference packs of about 2 Gbp, which are not split any further than before. An append of a whole
+release was not run.
+
+Measured and not worth it: reading and hashing the input on other threads (a build 3% faster, an append 3% on top of P1);
+counting GC and complementing genes many bases at a time (`verify` with genes 1–3% less CPU, no less time).
+
+Where the rest of the time goes: extraction is 96% sequence decoding (literals 55%, range coder 26%), which E1 and E13
+have already worked on. `verify` with genes spends 57% on rebuilding genes, spread over many lines, none above
+4%. From 8 to 64 threads, extraction runs 4.4 times as fast and `verify` with genes 4.1 times.

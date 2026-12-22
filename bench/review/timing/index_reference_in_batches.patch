@@ -1,0 +1,23 @@
+--- a/gcompress/src/gseq/matcher.rs
++++ b/gcompress/src/gseq/matcher.rs
+@@ -495,11 +495,6 @@
+         0
+     };
+     let mut own = Index::new(if anchored { max_blk } else { 0 }, p.step as usize, p.slots.max(1));
+-    let mut pre = 0usize;
+-    while pre + k <= prefix {
+-        idx.insert(kmer_at(s, pre, k) & smask, pre as u32);
+-        pre += p.step as usize;
+-    }
+ 
+     for b in 0..blocks.starts.len() {
+         let bs = blocks.starts[b];
+@@ -512,7 +507,7 @@
+         let mut next_ins = if anchored && b > 0 {
+             bs
+         } else if b == 0 && prefix > 0 {
+-            pre
++            0 // the reference is indexed by the loop below, a batch at a time
+         } else {
+             next_ins_carry(bs, p.step as usize)
+         };

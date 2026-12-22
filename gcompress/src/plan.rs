@@ -229,14 +229,23 @@ pub struct PlanOptions {
     pub min_pack_bases: u64,
     /// Packs are split so that they do not exceed this size (a single genome may).
     pub max_pack_bases: u64,
+    /// Split the packs that [`crate::archive::plan_append`] gives a reference pack at this many
+    /// bases. `None`: at the size of the reference pack, but at least [`MIN_REF_PACK_BASES`] and
+    /// at most `max_pack_bases`. One thread encodes a pack, so an append can take as long as its
+    /// largest one; but each pack indexes its whole reference again, which must not become most
+    /// of the work (review P2).
+    pub ref_pack_bases: Option<u64>,
     /// The species representatives. They go to the front of their pack, ahead of every other
     /// genome in it, so that the genomes asked for most often need the least decoding.
     pub representatives: HashSet<String>,
 }
 
+/// See [`PlanOptions::ref_pack_bases`].
+pub const MIN_REF_PACK_BASES: u64 = 250_000_000;
+
 impl Default for PlanOptions {
     fn default() -> Self {
-        PlanOptions { min_pack_bases: 200_000_000, max_pack_bases: 2_000_000_000, representatives: HashSet::new() }
+        PlanOptions { min_pack_bases: 200_000_000, max_pack_bases: 2_000_000_000, ref_pack_bases: None, representatives: HashSet::new() }
     }
 }
 

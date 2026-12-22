@@ -1,0 +1,211 @@
+operation	version	runs	min_s	median_s	cpu_s	peak_mb	other_cores_max
+build 1,500 genomes	v01_first	3	38.755	38.97	421.9	13137	36.5
+build 1,500 genomes	v02_format	3	38.297	38.42	392.1	13197	12.1
+build 1,500 genomes	v03_genes	3	36.984	38.08	378.9	13116	11.4
+build 1,500 genomes	v04_prerev2	3	23.576	24.42	277.6	12906	7.0
+build 1,500 genomes	v05_rev2	3	23.417	23.87	277.3	9444	4.4
+build 1,500 genomes	v06_preE17	3	24.246	24.45	278.3	9887	0.2
+build 1,500 genomes	v07_E17	3	23.97	23.97	273.8	9446	5.7
+build 1,500 genomes	v08_now	3	24.683	24.77	276.0	9670	12.6
+append 750 to 750	v01_first	3	104.212	105.9	324.6	12199	30.0
+append 750 to 750	v02_format	3	94.846	95.3	292.6	12427	12.9
+append 750 to 750	v03_genes	3	93.793	95.32	289.1	12223	3.0
+append 750 to 750	v04_prerev2	3	73.192	74.75	224.4	12210	5.6
+append 750 to 750	v05_rev2	3	73.318	73.59	226.7	9435	4.5
+append 750 to 750	v06_preE17	3	63.485	64.14	206.9	9420	3.4
+append 750 to 750	v07_E17	3	63.594	63.6	208.3	9496	4.0
+append 750 to 750	v08_now	3	64.065	64.36	211.6	9430	12.5
+genes add prodigal 1,500	v03_genes	3	9.224	9.24	190.2	6327	2.8
+genes add prodigal 1,500	v04_prerev2	3	8.709	8.98	188.1	6341	1.1
+genes add prodigal 1,500	v05_rev2	3	6.442	6.47	108.1	6304	11.7
+genes add prodigal 1,500	v06_preE17	3	6.156	6.62	112.9	6287	5.0
+genes add prodigal 1,500	v07_E17	3	4.474	5.03	117.9	5934	7.1
+genes add prodigal 1,500	v08_now	3	4.18	4.92	110.2	5770	10.3
+genes add ncbi 119	v04_prerev2	3	32.856	32.96	121.3	5166	6.3
+genes add ncbi 119	v05_rev2	3	32.648	32.73	113.5	5062	1.1
+genes add ncbi 119	v06_preE17	3	32.889	33.51	109.6	5048	5.6
+genes add ncbi 119	v07_E17	3	8.172	9.21	120.8	5657	3.1
+genes add ncbi 119	v08_now	3	8.285	8.44	114.0	5522	2.3
+table add R232 metadata	v03_genes	2	30.797	33.74	187.7	4285	0.1
+table add R232 metadata	v04_prerev2	2	32.478	33.82	193.6	4258	0.0
+table add R232 metadata	v05_rev2	2	24.067	24.21	125.3	3798	0.0
+table add R232 metadata	v06_preE17	2	19.863	19.88	97.8	3799	0.0
+table add R232 metadata	v07_E17	2	19.706	19.77	96.6	3751	0.0
+table add R232 metadata	v08_now	2	19.318	19.49	98.7	3817	0.0
+200 random genomes	v02_format	3	3.234	3.26	11.4	2568	0.2
+200 random genomes	v03_genes	3	3.285	3.31	11.4	2730	0.3
+200 random genomes	v04_prerev2	3	2.486	2.5	9.3	2886	0.1
+200 random genomes	v05_rev2	3	2.401	2.43	8.8	2545	0.1
+200 random genomes	v06_preE17	3	2.411	2.43	8.8	2542	0.1
+200 random genomes	v07_E17	3	2.452	2.46	8.8	2535	0.1
+200 random genomes	v08_now	3	2.413	2.42	8.7	2561	0.1
+genus Helicobacter to files	v02_format	3	5.327	5.33	32.3	2616	0.1
+genus Helicobacter to files	v03_genes	3	5.2	5.24	30.8	2622	0.1
+genus Helicobacter to files	v04_prerev2	3	4.975	4.98	29.9	2550	0.2
+genus Helicobacter to files	v05_rev2	3	4.875	4.91	28.3	2581	0.1
+genus Helicobacter to files	v06_preE17	3	4.922	4.93	28.7	2584	0.1
+genus Helicobacter to files	v07_E17	3	4.916	4.98	29.2	2578	0.1
+genus Helicobacter to files	v08_now	3	4.821	5.0	27.8	2548	0.1
+genus Helicobacter to pipe	v02_format	3	5.759	5.78	25.7	3428	0.2
+genus Helicobacter to pipe	v03_genes	3	5.692	5.75	25.5	3665	0.2
+genus Helicobacter to pipe	v04_prerev2	3	5.463	5.59	24.9	3228	0.1
+genus Helicobacter to pipe	v05_rev2	3	5.299	5.38	23.8	3694	0.2
+genus Helicobacter to pipe	v06_preE17	3	5.367	5.45	24.6	3522	0.2
+genus Helicobacter to pipe	v07_E17	3	5.442	5.52	23.9	2742	0.2
+genus Helicobacter to pipe	v08_now	3	5.346	5.43	23.8	2890	0.2
+genus Helicobacter gzip	v02_format	3	11.213	11.25	333.0	4953	53.8
+genus Helicobacter gzip	v03_genes	3	11.146	11.21	331.5	4929	0.5
+genus Helicobacter gzip	v04_prerev2	3	11.134	11.3	338.9	4955	70.2
+genus Helicobacter gzip	v05_rev2	3	11.042	11.18	335.7	4977	54.3
+genus Helicobacter gzip	v06_preE17	3	4.911	5.03	34.4	3222	55.1
+genus Helicobacter gzip	v07_E17	3	4.978	5.04	34.0	2726	53.8
+genus Helicobacter gzip	v08_now	3	4.864	5.02	33.8	2905	55.1
+14,539 genomes, no output	v02_format	3	11.509	11.78	318.6	15187	54.3
+14,539 genomes, no output	v03_genes	3	11.739	11.79	309.6	11608	54.4
+14,539 genomes, no output	v04_prerev2	3	8.694	9.41	249.6	16869	54.5
+14,539 genomes, no output	v05_rev2	3	9.352	9.39	262.9	15918	54.4
+14,539 genomes, no output	v06_preE17	3	8.94	9.08	242.6	16173	54.1
+14,539 genomes, no output	v07_E17	3	8.952	9.82	265.8	15573	54.2
+14,539 genomes, no output	v08_now	3	9.485	10.38	274.7	15796	53.4
+verify 14,539 genomes	v02_format	3	12.09	12.4	329.8	20742	47.5
+verify 14,539 genomes	v03_genes	3	12.148	13.71	342.4	18257	54.3
+verify 14,539 genomes	v04_prerev2	3	9.646	10.29	261.8	16590	52.3
+verify 14,539 genomes	v05_rev2	3	10.248	10.94	292.5	19355	54.4
+verify 14,539 genomes	v06_preE17	3	9.757	10.72	290.4	21366	53.7
+verify 14,539 genomes	v07_E17	3	10.008	10.87	276.2	18669	54.1
+verify 14,539 genomes	v08_now	3	9.772	11.42	309.5	18769	53.3
+verify 14,539 with genes	v03_genes	3	61.056	61.39	1217.0	31911	28.9
+verify 14,539 with genes	v04_prerev2	3	64.63	64.83	1193.5	31943	32.7
+verify 14,539 with genes	v05_rev2	3	27.394	28.58	589.1	29218	55.4
+verify 14,539 with genes	v06_preE17	3	24.293	24.41	501.8	27993	4.2
+verify 14,539 with genes	v07_E17	3	24.864	25.5	654.5	14745	3.5
+verify 14,539 with genes	v08_now	3	18.919	18.98	517.4	14132	1.7
+proteins of 14,539	v03_genes	3	59.575	63.01	1189.1	29848	5.6
+proteins of 14,539	v04_prerev2	3	53.068	57.53	1096.8	29964	10.2
+proteins of 14,539	v05_rev2	3	21.367	23.62	525.2	27240	3.0
+proteins of 14,539	v06_preE17	3	16.641	19.39	452.3	23727	6.2
+proteins of 14,539	v07_E17	3	19.827	21.67	552.3	14205	7.6
+proteins of 14,539	v08_now	3	15.254	16.59	429.0	13270	13.8
+own archive: extract all	v01_first	3	7.68	9.29	95.6	3624	51.3
+own archive: extract all	v02_format	3	3.219	3.24	40.6	4311	77.2
+own archive: extract all	v03_genes	3	3.208	3.33	41.4	4248	5.0
+own archive: extract all	v04_prerev2	3	2.289	2.41	31.7	4357	3.1
+own archive: extract all	v05_rev2	3	2.383	3.11	34.9	4432	2.6
+own archive: extract all	v06_preE17	3	2.65	2.99	34.2	4215	1.8
+own archive: extract all	v07_E17	3	2.303	2.52	31.6	4393	3.5
+own archive: extract all	v08_now	3	2.279	2.33	30.6	4347	2.5
+own archive: verify	v01_first	3	7.778	8.43	94.1	3769	61.3
+own archive: verify	v02_format	3	3.462	3.49	41.0	5588	51.2
+own archive: verify	v03_genes	3	3.361	4.13	44.3	5917	72.1
+own archive: verify	v04_prerev2	3	2.616	3.11	35.1	6087	66.8
+own archive: verify	v05_rev2	3	2.478	2.55	31.8	5806	65.3
+own archive: verify	v06_preE17	3	2.627	3.0	34.7	6004	65.0
+own archive: verify	v07_E17	3	2.589	3.0	33.7	6966	66.5
+own archive: verify	v08_now	3	2.596	3.24	36.7	6581	65.0
+list all R232	v02_format	7	0.183	0.2	1.5	256	44.3
+list all R232	v03_genes	7	0.176	0.18	1.5	246	44.3
+list all R232	v04_prerev2	7	0.177	0.18	1.5	246	44.4
+list all R232	v05_rev2	7	0.129	0.13	0.4	238	44.2
+list all R232	v06_preE17	7	0.135	0.14	0.4	239	44.3
+list all R232	v07_E17	7	0.132	0.14	0.4	238	44.2
+list all R232	v08_now	7	0.132	0.14	0.4	237	44.2
+list 1 genome	v02_format	7	0.157	0.17	1.4	253	44.2
+list 1 genome	v03_genes	7	0.16	0.17	1.5	246	44.0
+list 1 genome	v04_prerev2	7	0.155	0.16	1.5	246	44.3
+list 1 genome	v05_rev2	7	0.08	0.09	0.3	136	44.5
+list 1 genome	v06_preE17	7	0.087	0.09	0.3	135	44.3
+list 1 genome	v07_E17	7	0.086	0.09	0.3	138	44.1
+list 1 genome	v08_now	7	0.087	0.09	0.3	135	44.4
+taxa genus	v02_format	7	0.42	0.43	1.8	293	44.3
+taxa genus	v03_genes	7	0.395	0.41	1.8	246	44.1
+taxa genus	v04_prerev2	7	0.39	0.41	1.8	246	44.1
+taxa genus	v05_rev2	7	0.353	0.35	0.7	237	44.1
+taxa genus	v06_preE17	7	0.35	0.35	0.7	237	44.1
+taxa genus	v07_E17	7	0.352	0.37	0.7	237	44.2
+taxa genus	v08_now	7	0.368	0.37	0.7	237	49.5
+info	v02_format	7	0.374	0.4	1.8	253	44.1
+info	v03_genes	7	0.368	0.38	1.7	245	44.2
+info	v04_prerev2	7	0.363	0.39	1.7	247	44.3
+info	v05_rev2	7	0.336	0.34	0.6	237	44.2
+info	v06_preE17	7	0.33	0.34	0.6	237	44.1
+info	v07_E17	7	0.339	0.35	0.6	237	44.3
+info	v08_now	7	0.33	0.34	0.7	238	44.1
+get 1, front of pack	v02_format	7	0.28	0.29	1.7	254	44.3
+get 1, front of pack	v03_genes	7	0.283	0.29	1.6	246	44.3
+get 1, front of pack	v04_prerev2	7	0.247	0.25	1.6	246	44.2
+get 1, front of pack	v05_rev2	7	0.167	0.17	0.4	133	44.3
+get 1, front of pack	v06_preE17	7	0.168	0.17	0.4	134	44.2
+get 1, front of pack	v07_E17	7	0.172	0.17	0.4	136	44.0
+get 1, front of pack	v08_now	7	0.172	0.17	0.4	134	44.1
+get 1, end of pack	v02_format	7	0.952	0.96	2.4	423	42.4
+get 1, end of pack	v03_genes	7	0.943	0.95	2.3	425	31.9
+get 1, end of pack	v04_prerev2	7	0.802	0.82	2.2	421	32.0
+get 1, end of pack	v05_rev2	7	0.73	0.74	1.0	315	31.9
+get 1, end of pack	v06_preE17	7	0.728	0.74	1.0	320	31.9
+get 1, end of pack	v07_E17	7	0.743	0.75	1.0	308	31.8
+get 1, end of pack	v08_now	7	0.73	0.73	1.0	319	32.0
+region	v02_format	7	0.286	0.29	1.6	255	10.0
+region	v03_genes	7	0.272	0.29	1.7	294	7.4
+region	v04_prerev2	7	0.242	0.25	1.6	246	27.4
+region	v05_rev2	7	0.166	0.17	0.4	135	19.7
+region	v06_preE17	7	0.167	0.17	0.4	134	15.9
+region	v07_E17	7	0.168	0.17	0.4	135	13.4
+region	v08_now	7	0.17	0.17	0.4	135	12.0
+proteins of 1 genome	v03_genes	7	1.129	1.14	2.5	456	4.1
+proteins of 1 genome	v04_prerev2	7	0.993	1.0	2.5	456	3.2
+proteins of 1 genome	v05_rev2	7	0.785	0.8	1.0	326	7.1
+proteins of 1 genome	v06_preE17	7	0.78	0.79	1.0	324	6.4
+proteins of 1 genome	v07_E17	7	0.791	0.8	1.0	326	6.0
+proteins of 1 genome	v08_now	7	0.778	0.78	1.0	319	5.6
+sql group by genus	v03_genes	7	0.705	0.73	2.0	262	2.9
+sql group by genus	v04_prerev2	7	0.696	0.7	2.0	260	2.2
+sql group by genus	v05_rev2	7	0.74	0.75	1.1	253	3.1
+sql group by genus	v06_preE17	7	0.655	0.67	1.0	254	3.0
+sql group by genus	v07_E17	7	0.651	0.67	1.0	255	3.1
+sql group by genus	v08_now	7	0.66	0.67	1.0	256	3.1
+R 14,539 genomes, no output	v04_prerev2	6	8.621	9.09	236.2	14634	0.3
+R 14,539 genomes, no output	v06_preE17	6	9.042	9.66	252.0	19782	6.1
+R 14,539 genomes, no output	v08_now	6	8.769	8.85	238.4	14788	0.4
+R verify 14,539 genomes	v04_prerev2	6	9.782	10.18	265.0	22423	9.2
+R verify 14,539 genomes	v06_preE17	6	9.591	10.23	267.9	18797	1.6
+R verify 14,539 genomes	v08_now	6	9.72	10.26	264.8	17426	5.7
+R stats	v02_format	5	0.025	0.03	0.3	17	3.0
+R stats	v03_genes	5	0.024	0.03	0.2	19	4.1
+R stats	v04_prerev2	5	0.024	0.03	0.2	19	3.8
+R stats	v05_rev2	5	0.021	0.02	0.1	18	2.8
+R stats	v06_preE17	5	0.02	0.02	0.1	18	4.1
+R stats	v07_E17	5	0.021	0.02	0.1	20	3.3
+R stats	v08_now	5	0.022	0.02	0.1	18	2.6
+R subset by taxon	v02_format	5	0.731	0.79	1.7	305	1.2
+R subset by taxon	v03_genes	5	0.732	0.79	1.7	307	1.2
+R subset by taxon	v04_prerev2	5	0.723	0.79	1.7	337	1.3
+R subset by taxon	v05_rev2	5	0.671	0.73	0.7	350	2.0
+R subset by taxon	v06_preE17	5	0.701	0.73	0.7	349	1.7
+R subset by taxon	v07_E17	5	0.739	0.77	0.7	350	2.1
+R subset by taxon	v08_now	5	0.738	0.76	0.7	349	1.9
+scale extract t1	v08_now	1	7.863	7.86	7.8	1821	0.0
+scale extract t8	v08_now	1	28.81	28.81	222.0	6096	0.1
+scale verify+genes t8	v08_now	1	59.541	59.54	458.3	8312	0.2
+scale extract t16	v08_now	1	15.724	15.72	224.3	6847	0.7
+scale verify+genes t16	v08_now	1	31.051	31.05	467.0	10581	1.4
+scale extract t32	v08_now	1	9.908	9.91	250.2	19269	1.2
+scale verify+genes t32	v08_now	1	19.703	19.7	497.8	14410	1.4
+scale extract t64	v08_now	1	6.599	6.6	291.8	19015	1.3
+scale verify+genes t64	v08_now	1	14.624	14.62	634.5	21052	1.7
+Q append	v08_now	2	63.778	63.87	206.1	9429	5.1
+Q append	p1	2	59.902	60.06	170.5	9427	6.8
+Q append	p2	2	58.159	58.22	174.4	9739	3.8
+Q build	v08_now	2	23.915	24.31	275.2	9670	2.9
+Q build	p2	2	23.22	23.47	282.8	10903	10.2
+Q verify with genes	v08_now	4	18.63	21.91	582.6	14422	53.5
+Q verify with genes	p3	4	18.482	19.67	506.7	14591	42.4
+Q proteins	v08_now	4	15.063	16.22	444.4	13781	47.1
+Q proteins	p3	4	15.658	15.85	420.6	13452	29.0
+append max 2000M	p1	1	61.895	61.9	176.8	9421	25.3
+read max 2000M	v08_now	1	7.718	7.72	36.8	5406	6.0
+append max 400M	p1	1	50.722	50.72	185.8	15063	4.3
+read max 400M	v08_now	1	7.006	7.01	36.3	7382	2.1
+append max 250M	p1	1	36.324	36.32	193.2	18116	1.5
+read max 250M	v08_now	1	5.732	5.73	37.9	8967	0.3
+append max 120M	p1	1	24.972	24.97	367.6	31694	1.1
+read max 120M	v08_now	1	4.763	4.76	40.1	12128	1.2

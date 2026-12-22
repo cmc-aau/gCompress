@@ -85,6 +85,30 @@ fn build_extract_roundtrip() {
     check_append(&dir, &genomes, &expected);
 }
 
+/// Packs that get a reference pack are split at its size, between 250 Mbp and the largest pack;
+/// a stated size is taken as it is; packs without a reference are not split.
+fn check_append_split(cat: &gcompress::catalog::Catalog, like: &gcompress::plan::InputGenome) {
+    let none = HashMap::new();
+    let largest = |reference: u64, taxonomy: &str, ref_pack_bases: Option<u64>| {
+        let mut cat = cat.clone();
+        cat.packs.iter_mut().for_each(|p| p.raw_bytes = reference);
+        let n = 500; // 2.5 Gbp
+        let new: Vec<_> = (0..n).map(|i| gcompress::plan::InputGenome { accession: format!("NEW_{i}"), taxonomy: taxonomy.into(), est_bases: 5_000_000, ..like.clone() }).collect();
+        let (packs, refs) = gcompress::archive::plan_append(&cat, &none, &new, None, &PlanOptions { ref_pack_bases, ..Default::default() });
+        assert_eq!(packs.iter().map(Vec::len).sum::<usize>(), n);
+        (packs.iter().map(Vec::len).max().unwrap() * 5, refs.iter().all(Option::is_some))
+    };
+    let new_phylum = "d__Bacteria;p__P9;c__C9;o__O9;f__F9;g__G9;s__G9 nova";
+    assert_eq!(largest(1_000_000, &like.taxonomy, None), (250, true));
+    assert_eq!(largest(600_000_000, &like.taxonomy, None), (600, true));
+    assert_eq!(largest(2_000_000_000, &like.taxonomy, None), (2000, true));
+    // a pack and its reference have 4 Gbp together
+    assert_eq!(largest(2_100_000_000, &like.taxonomy, None), (1900, true));
+    assert_eq!(largest(1_000_000, &like.taxonomy, Some(1_000_000_000)), (1000, true));
+    // no relative in the archive: split evenly, and only above the largest pack
+    assert_eq!(largest(1_000_000, new_phylum, None), (1250, false));
+}
+
 /// Build from the first 16 genomes, then append the rest while removing one genome and
 /// reclassifying the G2 species; the archive must then match a fresh catalogue.
 fn check_append(dir: &tempfile::TempDir, genomes: &[gcompress::plan::InputGenome], expected: &HashMap<String, Vec<u8>>) {
@@ -120,6 +144,7 @@ fn check_append(dir: &tempfile::TempDir, genomes: &[gcompress::plan::InputGenome
         gcompress::archive::plan_append(&ar.catalog, &retaxonomy, &fresh, None, &popts)
     };
     assert_eq!(packs.iter().map(|p| p.len()).sum::<usize>(), 8);
+    check_append_split(&Archive::open(&out).unwrap().catalog, &genomes[0]);
     let aopts = AppendOptions { remove: vec!["RS_GCF_000000003.1".into()], retaxonomy, ..Default::default() };
     let s = append_archive(&out, &fresh, &packs, &refs, &opts, &aopts).unwrap();
     assert_eq!((s.build.n_genomes, s.removed), (8, 1));

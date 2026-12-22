@@ -343,9 +343,11 @@ struct AppendArgs {
     representatives: Option<PathBuf>,
     #[arg(long, default_value_t = 200_000_000)]
     min_pack_bases: u64,
-    /// Split packs larger than this many bases (at most 4,000,000,000)
-    #[arg(long, default_value_t = 2_000_000_000, value_parser = clap::value_parser!(u64).range(1..=MAX_PACK_BASES))]
-    max_pack_bases: u64,
+    /// Split packs larger than this many bases (at most 4,000,000,000) [default: 2000000000;
+    /// a pack that refers to one in the archive is split at the size of that one, but not below
+    /// 250000000, so that the append does not wait for one large pack]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=MAX_PACK_BASES))]
+    max_pack_bases: Option<u64>,
     #[arg(long, default_value_t = 0)]
     anchors: usize,
     /// Do not let new packs reference existing packs (larger, but every pack stays independent)
@@ -939,7 +941,7 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
     report_listed(&genomes, a.order.as_deref(), order.as_ref().map(|o| o.keys()), true)?;
     report_listed(&genomes, a.representatives.as_deref(), Some(representatives.iter()), true)?;
     check_pack_options(a.min_pack_bases, a.max_pack_bases)?;
-    let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases, representatives: representatives.clone() };
+    let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases, representatives: representatives.clone(), ..Default::default() };
     let packs = plan_packs(&genomes, order.as_ref(), &popts);
     info!("Planned {} packs (min {} / max {} bases).", commas(packs.len() as u64), a.min_pack_bases, a.max_pack_bases);
     if a.dry_run {
@@ -3218,8 +3220,9 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
             warn!("Only {} of the {} genomes now marked as representatives are in {}, which replaces them. Does it list the representatives of the whole archive?", commas(kept as u64), commas(marked as u64), p.display());
         }
     }
-    check_pack_options(a.min_pack_bases, a.max_pack_bases)?;
-    let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases, representatives: representatives.clone() };
+    let max_pack_bases = a.max_pack_bases.unwrap_or(PlanOptions::default().max_pack_bases);
+    check_pack_options(a.min_pack_bases, max_pack_bases)?;
+    let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases, ref_pack_bases: a.max_pack_bases, representatives: representatives.clone() };
     let (packs, mut refs) = if a.no_reference || a.anchors > 0 {
         let p = plan_packs(&fresh, order.as_ref(), &popts);
         let n = p.len();
@@ -3257,7 +3260,7 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     }
     let codec = CodecOptions { anchors: a.anchors, ..Default::default() };
     let reps = if a.representatives.is_some() { " representatives=first" } else { "" };
-    let params = format!("min_pack_bases={} max_pack_bases={} seq_codec=gseq anchors={} {:?}{reps}", a.min_pack_bases, a.max_pack_bases, a.anchors, codec.gseq);
+    let params = format!("min_pack_bases={} max_pack_bases={} seq_codec=gseq anchors={} {:?}{reps}", a.min_pack_bases, max_pack_bases, a.anchors, codec.gseq);
     check_pack_sizes(&fresh, &packs, &[])?;
     let table_rows: Vec<(String, u64)> = tables.iter().map(|t| (t.entry.name.clone(), t.entry.rows)).collect();
     let aopts = AppendOptions { remove, retaxonomy, restore, tables, drop_tables: Vec::new(), base: Some(base), representatives: a.representatives.is_some().then_some(representatives) };
