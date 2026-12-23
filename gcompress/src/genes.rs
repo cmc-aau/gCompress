@@ -1756,6 +1756,30 @@ pub struct GeneRow {
     pub faa: Option<String>,
 }
 
+/// Check the rows of a genes table: there are some, no genome is named twice (`RS_GCF_1.1` and
+/// `GCF_1.1` are the same genome), and `known` has each of them.
+pub fn check_gene_rows(rows: &[GeneRow], known: &dyn Fn(&str) -> bool) -> Result<()> {
+    if rows.is_empty() {
+        bail!("the genes table lists no genomes");
+    }
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    let mut unknown = Vec::new();
+    for r in rows {
+        let a = crate::catalog::normalize_accession(&r.accession);
+        if !seen.insert(a) {
+            bail!("the genes table lists {a} twice");
+        }
+        if !known(a) {
+            unknown.push(r.accession.as_str());
+        }
+    }
+    if !unknown.is_empty() {
+        let n = unknown.len();
+        bail!("{n} genome{} of the genes table {} not in the genome table or the archive: {}{}", if n == 1 { "" } else { "s" }, if n == 1 { "is" } else { "are" }, unknown[..n.min(10)].join(", "), if n > 10 { ", ..." } else { "" });
+    }
+    Ok(())
+}
+
 /// Read a genes table: tab-separated accession, GFF path, and optionally the translation table
 /// and the gene and protein FASTA paths (for the check at build). Empty fields are left out;
 /// lines starting with `#`, and a header row (first column `accession`), are skipped.

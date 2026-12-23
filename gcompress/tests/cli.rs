@@ -2506,3 +2506,167 @@ fn outside_review_two() {
     ok(&["table", "add", &b, "t", &p("m.tsv"), "--replace", "-q"]);
     assert_eq!(first, stored());
 }
+
+/// Review 4 (REVIEW.md section 14): merging several files with different columns, the types of
+/// a table merged into, a genes table checked before the build, a `##FASTA` section without a
+/// final newline or with long lines, and what `info` says of a build with genes.
+#[test]
+fn fourth_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let acc = |i: usize| format!("GCF_{i:09}.1");
+    let genomes = write_genomes(d, 0..12, "all.tsv");
+    let rows = std::fs::read_to_string(p("all.tsv")).unwrap();
+    let part = |name: &str, r: std::ops::Range<usize>| std::fs::write(p(name), rows.lines().skip(r.start).take(r.len()).map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+    part("g.tsv", 0..3);
+    part("g2.tsv", 3..5);
+    part("g3.tsv", 5..6);
+    let a = p("a.gcz");
+    ok(&["build", "-g", &p("g.tsv"), "-o", &a, "-q"]);
+    // the rows are in the order of the archive: by accession here
+    let export = |t: &str| {
+        let text = text_of(&["table", "export", &a, t, "-q"]);
+        let (header, rows) = text.split_once('\n').unwrap();
+        let mut rows: Vec<&str> = rows.split_inclusive('\n').collect();
+        rows.sort_unstable();
+        format!("{header}\n{}", rows.concat())
+    };
+
+    // B73: each file of a merge changes the columns it has, and only for its own rows
+    std::fs::write(p("s.tsv"), format!("accession\tx\ty\tflag\tday\tn\tr\n{}\t1\t10\tt\t2021-03-05\t5\t0.5\n{}\t2\t20\tf\t2021-03-06\t6\t1.5\n{}\t3\t30\tt\t2021-03-07\t7\t2.5\n", acc(0), acc(1), acc(2))).unwrap();
+    ok(&["table", "add", &a, "m", &p("s.tsv"), "-q"]);
+    std::fs::write(p("f1.tsv"), format!("accession\tx\n{}\t100\n", acc(0))).unwrap();
+    std::fs::write(p("f2.csv"), format!("accession,y\n{},200\n", acc(1))).unwrap();
+    ok(&["table", "add", &a, "m", &p("f1.tsv"), &p("f2.csv"), "--merge", "-q"]);
+    let merged = format!("accession\tx\ty\tflag\tday\tn\tr\n{}\t100\t10\tt\t2021-03-05\t5\t0.5\n{}\t2\t200\tf\t2021-03-06\t6\t1.5\n{}\t3\t30\tt\t2021-03-07\t7\t2.5\n", acc(0), acc(1), acc(2));
+    assert_eq!(export("m"), merged);
+    // a genome that is new to the table has no value in the columns its file lacks
+    std::fs::write(p("f3.tsv"), format!("accession\tx\n{}\t4\n{}\t\n", acc(2), acc(1))).unwrap();
+    let before = std::fs::read(&a).unwrap();
+
+    // B74: a column keeps its type, and a value that does not fit is refused, with where it is
+    for (column, value, message) in [
+        ("flag", "true", "column \"flag\", line 2: \"true\" is not a boolean written t or f"),
+        ("day", "2021-3-05", "\"2021-3-05\" is not a date (YYYY-MM-DD)"),
+        ("n", "many", "\"many\" is not a number, as the values the archive has for this column are; correct the value, or make the column text with --types n=text"),
+        ("r", "high", "\"high\" is not a number"),
+    ] {
+        std::fs::write(p("bad.tsv"), format!("accession\t{column}\n{}\t{value}\n", acc(0))).unwrap();
+        fails(&["table", "add", &a, "m", &p("bad.tsv"), "--merge", "-q"], message);
+    }
+    assert!(std::fs::read(&a).unwrap() == before);
+    assert_eq!(text_of(&["list", &a, "--where", "flag = 1", "-q"]).lines().count(), 2);
+    // an empty value in a file that has the column does replace
+    ok(&["table", "add", &a, "m", &p("f3.tsv"), "--merge", "-q"]);
+    assert_eq!(export("m"), merged.replace("\t3\t30", "\t4\t30").replace("\t2\t200", "\t\t200"));
+    // B75: the spelling a number column gives up is told, as when the table was first added
+    std::fs::write(p("r.tsv"), format!("accession\tr\tn\n{}\t0.10\t7.5\n", acc(0))).unwrap();
+    let o = gcompress(&["table", "add", &a, "m", &p("r.tsv"), "--merge"]);
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && e.contains("\"0.10\" is written back as 0.1"), "{e}");
+    let schema = text_of(&["table", "schema", &a, "m", "-q"]);
+    for line in ["x\tinteger\t1", "y\tinteger\t0", "flag\tboolean\t0", "day\tdate\t0", "n\treal\t0", "r\treal\t0"] {
+        assert!(schema.lines().any(|l| l == line), "{line}: {schema}");
+    }
+    // and --types still makes a column text
+    std::fs::write(p("bad.tsv"), format!("accession\tn\n{}\tmany\n", acc(0))).unwrap();
+    ok(&["table", "add", &a, "m", &p("bad.tsv"), "--merge", "--types", "n=text", "-q"]);
+
+    // B82: a byte order mark before a quoted header; B83: a header that starts like bzip2
+    std::fs::write(p("q.csv"), format!("\u{feff}\"accession\",\"n,1\"\n{},4\n", acc(0))).unwrap();
+    ok(&["table", "add", &a, "q", &p("q.csv"), "-q"]);
+    assert_eq!(export("q"), format!("accession\tn,1\n{}\t4\n", acc(0)));
+    std::fs::write(p("bz.tsv"), format!("BZhang_id\tv\n{}\t4\n", acc(0))).unwrap();
+    ok(&["table", "add", &a, "bz", &p("bz.tsv"), "-q"]);
+    std::fs::write(p("bz1.tsv"), format!("BZh1_id\tv\n{}\t4\n", acc(0))).unwrap();
+    ok(&["table", "add", &a, "bz1", &p("bz1.tsv"), "-q"]);
+    std::fs::write(p("real.tsv"), b"BZh91AY&SY\x00\x00").unwrap();
+    fails(&["table", "add", &a, "bz2", &p("real.tsv"), "-q"], "bzip2-compressed");
+    // a quote inside a quoted name
+    fails(&["sql", &a, "SELECT \"n\"\"1\" FROM q"], "no such column: n\"1");
+
+    // B77: the genes table is checked by --dry-run and before anything is encoded
+    let mut table = String::new();
+    for i in 0..6 {
+        std::fs::write(p(&format!("{i}.gff")), orf_gff(&genomes[&acc(i)])).unwrap();
+        table += &format!("{}\t{}\n", acc(i), p(&format!("{i}.gff")));
+    }
+    let lines: Vec<&str> = table.lines().collect();
+    std::fs::write(p("genes.tsv"), lines[..3].join("\n")).unwrap();
+    std::fs::write(p("genes2.tsv"), lines[3..5].join("\n")).unwrap();
+    std::fs::write(p("genes3.tsv"), lines[5]).unwrap();
+    std::fs::write(p("twice.tsv"), format!("{}\nRS_{}\n", lines[..3].join("\n"), lines[0])).unwrap();
+    let b = p("b.gcz");
+    for dry in [&["--dry-run"][..], &[]] {
+        let build = |genes: &str, profile: &str| [&["build", "-g", &p("g.tsv"), "-o", &b, "--genes", &format!("x={}", p(genes)), "--gene-profile", profile], dry].concat().iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let run = |args: Vec<String>, message: &str| fails(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>(), message);
+        run(build("twice.tsv", "ncbi"), &format!("the genes table lists {} twice", acc(0)));
+        run(build("genes.tsv", "prodigal"), &format!("the genes of {} ({}) do not fit its genome with --gene-profile prodigal", acc(0), p("0.gff")));
+        assert_eq!(std::fs::read_dir(d).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("b.")).count(), 0);
+    }
+    // B84: the genes of a build are no change made to the archive
+    ok(&["build", "-g", &p("g.tsv"), "-o", &b, "--genes", &format!("x={}", p("genes.tsv")), "--gene-profile", "ncbi", "-q"]);
+    let info = text_of(&["info", &b]);
+    assert!(info.lines().any(|l| l.starts_with("Gene set") && l.contains(" build x ")) && !info.contains("earlier catalogues"), "{info}");
+    for args in [&["--dry-run"][..], &[]] {
+        let append = |genes: &str, profile: &str| [&["append", &b, "-g", &p("g2.tsv"), "--genes", &format!("y={}", p(genes)), "--gene-profile", profile], args].concat().iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let run = |args: Vec<String>, message: &str| fails(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>(), message);
+        run(append("genes2.tsv", "prodigal"), &format!("the genes of {} ", acc(3)));
+        // a genome of the archive is checked as it is stored
+        run(append("genes.tsv", "prodigal"), &format!("the genes of {} ", acc(0)));
+    }
+    ok(&["append", &b, "-g", &p("g2.tsv"), "-q"]);
+    let info = text_of(&["info", &b]);
+    assert!(info.contains("of earlier catalogues, from 1 change\n"), "{info}");
+    // an append with genes is two: the genomes, then their genes
+    ok(&["append", &b, "-g", &p("g3.tsv"), "--genes", &format!("x={}", p("genes3.tsv")), "--gene-profile", "ncbi", "-q"]);
+    let info = text_of(&["info", &b]);
+    assert!(info.contains("of earlier catalogues, from 3 changes\n"), "{info}");
+    ok(&["verify", &b, "-q"]);
+    assert_eq!(text_of(&["extract", &b, "--genome", &acc(5), "--files", "gff", "-c", "-q"]), orf_gff(&genomes[&acc(5)]));
+    // an archive that marks its representatives and has none says so
+    std::fs::write(p("reps.txt"), acc(0)).unwrap();
+    ok(&["build", "-g", &p("g.tsv"), "-o", &p("r.gcz"), "--representatives", &p("reps.txt"), "-q"]);
+    ok(&["subset", &p("r.gcz"), "--genome", &acc(1), "-o", &p("r1.gcz"), "-q"]);
+    assert!(text_of(&["info", &p("r1.gcz")]).contains("no species representatives: the archive marks them"));
+    assert!(!text_of(&["info", &a]).contains("species representatives"));
+
+    // B81: a ##FASTA section whose last line has no newline; B80: lines longer than can be kept
+    let fasta = String::from_utf8(genomes[&acc(0)].clone()).unwrap();
+    let seqs: Vec<(String, String)> = fasta[1..].split("\n>").map(|r| (r.lines().next().unwrap().to_string(), r.lines().skip(1).collect::<String>())).collect();
+    let section = |width: usize| seqs.iter().map(|(h, s)| format!(">{h}\n{}", s.as_bytes().chunks(width).map(|c| format!("{}\n", std::str::from_utf8(c).unwrap())).collect::<String>())).collect::<String>();
+    std::fs::write(p("f.tsv"), format!("{}\t{}\n", acc(0), p("f.gff"))).unwrap();
+    for (i, width) in [80, 255, usize::MAX].into_iter().enumerate() {
+        let gff = format!("{}##FASTA\n{}", orf_gff(&genomes[&acc(0)]), section(width));
+        let gff = gff.strip_suffix('\n').unwrap();
+        std::fs::write(p("f.gff"), gff).unwrap();
+        let set = format!("f{i}");
+        ok(&["genes", "add", &a, &set, &p("f.tsv"), "--profile", "ncbi", "-q"]);
+        assert_eq!(text_of(&["extract", &a, "--genome", &acc(0), "--files", "gff", "--set", &set, "-c", "-q"]), gff);
+    }
+    std::fs::write(p("f.gff"), format!("{}##FASTA\n{}", orf_gff(&genomes[&acc(0)]), section(300))).unwrap();
+    fails(&["genes", "add", &a, "wide", &p("f.tsv"), "--profile", "ncbi", "-q"], "the ##FASTA section has lines of 300 letters");
+    ok(&["verify", &a, "-q"]);
+
+    // B76: packs that share a reference pack, one at a time within a budget too small for two
+    let c = p("c.gcz");
+    let small = ["--min-pack-bases", "1", "--max-pack-bases", "1"];
+    part("first.tsv", 0..6);
+    part("rest.tsv", 6..12);
+    ok(&[&["build", "-g", &p("first.tsv"), "-o", &c, "-q"], &small[..]].concat());
+    let o = gcompress(&[&["append", &c, "-g", &p("rest.tsv")], &small[..]].concat());
+    assert!(o.status.success() && !String::from_utf8_lossy(&o.stderr).contains("(0 with a reference pack"), "{}", String::from_utf8_lossy(&o.stderr));
+    let sorted = |budget: &str, threads: &str| {
+        let text = text_of(&["-t", threads, "--max-memory", budget, "extract", &c, "--all", "-c", "-q"]);
+        let mut records: Vec<&str> = text.split_inclusive('\n').collect();
+        records.sort_unstable();
+        records.concat()
+    };
+    let all = sorted("0", "4");
+    assert_eq!(all.len(), genomes.values().map(|g| g.len()).sum::<usize>());
+    for (budget, threads) in [("1", "4"), ("100K", "4"), ("65M", "8"), ("100M", "2"), ("100M", "1"), ("1", "1")] {
+        assert!(all == sorted(budget, threads), "--max-memory {budget}, {threads} threads");
+        ok(&["-t", threads, "--max-memory", budget, "verify", &c, "-q"]);
+    }
+}

@@ -283,6 +283,8 @@ impl Default for PlanOptions {
 /// `min_pack_bases` form their own pack(s), split evenly so none exceeds `max_pack_bases`.
 /// Smaller species are pooled greedily in taxonomy order until `min_pack_bases`.
 pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>>, opts: &PlanOptions) -> Vec<Vec<usize>> {
+    let order = order.map(normalized_order);
+    let order = order.as_ref();
     let mut idx: Vec<usize> = (0..genomes.len()).collect();
     // every key is computed once per genome, so the sort compares integers and, last, accessions;
     // a taxonomy's id is its place in sorted order, so ids sort as the strings do
@@ -358,6 +360,16 @@ pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>
         representatives_first(p, |g| !later[g]);
     }
     packs
+}
+
+/// An order with its accessions as archives store them (without GTDB's `RS_` or `GB_`); of two
+/// that name the same genome, the earlier place counts.
+pub(crate) fn normalized_order(order: &HashMap<String, usize>) -> HashMap<&str, usize> {
+    let mut out: HashMap<&str, usize> = HashMap::with_capacity(order.len());
+    for (k, &v) in order {
+        out.entry(crate::catalog::normalize_accession(k)).and_modify(|r| *r = v.min(*r)).or_insert(v);
+    }
+    out
 }
 
 /// Move the representatives of `pack` to its front. They keep their order, and so do the others.

@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-23 06:41, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-23 08:16, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -39,6 +39,7 @@ reviewed.
 | 11. Timing and size against earlier versions (2026-12-23) | no unexplained loss of speed or size | none: P1 (indexing reference packs), P2 (smaller packs in `append`) and P3 (extracting an updated archive in half the time) are done |
 | 12. Outside review (2026-12-23) | 21 of its 22 bugs are fixed or documented and one cannot happen; C2 makes R232 about 1.9% smaller in all, without a format change | the larger and untested items of §12.3 |
 | 13. Second outside review (2026-12-23) | all 11 bugs, B1–B11, as far as they were real; the halves of E3 and E6 that measured well | none needed for a release (§13.2) |
+| 14. Fourth review (2026-12-24) | 11 of its 12 findings fixed (B73–B78, B80–B84), each with a test; five of the six smaller notes | B79: `--anchors` can make an archive larger since literals are priced; to be measured on more species. The default (no anchors) is not affected |
 
 How far the addressed items were taken:
 
@@ -828,3 +829,92 @@ and 1.91) pass.
 
 E5, E9, C3–C5 and C7 were only read, or are the open items of §12.3 again. Of the features, `iter_gene_files` was done before. `--json` for
 `info`, `stats` and `table schema`, and more metadata in the Python wheel, are **open** and optional.
+
+## 14. Fourth review (2026-12-24)
+
+A review of everything the two outside reviews changed (commits 5a4b538, 342c427, cdd8417 and 33434ad; 2,261 lines added in 29
+files) and of the code those changes rely on. Three independent reviewers read one part each (the sequence codec and packs; the
+archive, catalogue and commands; tables, SQL, genes and Python) and tested what they suspected. Every finding below that is
+marked confirmed was then run again here. The review changed nothing; the fixes followed it and are in the last column, with
+how they work in [DESIGN.md](DESIGN.md) §30.
+
+### 14.1 Findings
+
+"Since" says whether the outside reviews' changes brought the finding in, or whether it was there before them (checked with the
+build of ffd37fd).
+
+| ID | Finding | Evidence | Since | Now |
+|---|---|---|---|---|
+| B73 | `table add --merge` with several files that have different columns empties stored values: a file's rows get an empty cell for the columns only another file has, and the merge takes that for a value. `table add a.gcz t f1.tsv f2.tsv --merge`, where `f1` has column `x` and `f2` column `y`, loses the stored `y` of `f1`'s genomes and the stored `x` of `f2`'s. No warning. Two commands, one file each, are right. GTDB's two metadata files have the same columns. | confirmed | before | **fixed**: a file changes only the columns it has, for its own rows; the repro keeps every stored value. A column a file lacks is still empty for a genome that is new to the table |
+| B74 | A merge turns a stored boolean, date or integer column into text when one new value is spelt another way (`true` where `t` is stored, `2021-3-05`), and says so only in the list of column types. `--where "is_rep = 1"` then finds nothing: 3 genomes before, 0 after. | confirmed | before | **fixed**, as agreed: the column keeps its type and the value is refused, with its file and line and `--types COLUMN=text` as the way to make the column text. Nothing is written. Integers still become real with a number that is none, since no value changes |
+| B75 | A merge into a column of real numbers that all had the same decimals writes `0.10` back as `0.1` without the warning that a plain `table add` gives. The values are the same. | confirmed | 33434ad (§13, B5) | **fixed**: the warning is back (`"0.10" is written back as 0.1`) |
+| B76 | `--max-memory` does not hold within a group of packs that share a reference pack: all of them are decoded at once, each behind its copy of the reference. Nine packs on one reference of R226 updated to R232, 8 threads: 2.9 GB with a budget of 1 GB and with none. The estimate (§13, B7) is right; nothing acts on it inside the group. | confirmed | before | **fixed**: a group that is over the budget by itself still runs alone, and its packs are then decoded only as they fit. The same nine packs, 8 threads, budget 1 GB: 0.98 GB instead of 2.85 GB, in 22 s instead of 7 s; without a budget as before (2.9 GB, 6.8 s). 109,297 sequences, the same from both |
+| B77 | A genes table that lists a genome twice, or `--gene-profile` left at `prodigal` for other GFF files, passes `build --dry-run` ("the dry run found no problems") and is found when the genomes are all encoded. Since §13 B2 the archive is then kept without genes, so the work is not lost. The same for `append --genes`. | confirmed for the duplicate | before | **fixed**: the table is checked for a genome given twice (in any spelling) and the genes of its first genome are read with the profile, before anything is encoded and in `--dry-run`, for `build` and `append`, and by `build_archive` in the library |
+| B78 | Library: `plan_packs` and `plan_append` look an order up by the accession without `RS_`/`GB_`, but do not strip the order's own keys, so an order keyed like its genomes is ignored without a word. `plan_append` also reads new taxonomies by the raw key, where `edit_catalog` now strips it. The command-line tool strips both when it reads the files. | a reviewer's test; read here | 33434ad (§13, B1) | **fixed**: both strip the order's keys (of two for one genome the earlier place counts), and `plan_append` the keys of the new taxonomies |
+| B79 | With `--anchors`, pricing literals (§12.2, C2) can make an archive larger. 200 *H. pylori*: +3.6% with 3 anchors (+0.1% with 1, +0.6% with 8); 120 *E. coli*: +0.3%; 120 *S. aureus*: −2.8%. Without anchors the same genomes are 6.0%, 3.5% and 6.0% smaller. Holding matches back (§28) is not the cause: it takes 0.05–1.0% off again. Anchors were not measured when C2 was built. | confirmed | 5a4b538 | **open**; the default (no anchors) and R232 are not affected |
+| B80 | A GFF whose `##FASTA` section is wrapped at more than 255 letters is refused as before, but with a line-by-line difference instead of "lines longer than 255". | a reviewer's run; expected from the code | 33434ad (§13, B3) | **fixed**: "the ##FASTA section has lines of 300 letters: a section is stored with lines of up to 255 letters, or with each sequence on one line" |
+| B81 | A GFF whose `##FASTA` section ends without a newline is refused, with a message that shows an empty line. | a reviewer's run | before | **fixed**: such a section is stored and comes back without the newline (bit 3 of `trailer_how`; earlier builds refuse a gene blob that has it) |
+| B82 | A byte order mark before a quoted CSV header leaves the quotes in the column's name (`"n"`); `--key` then does not find such a column by its name. R's `write.csv` and pandas write such files. | confirmed | before (§12.1 B21 fixed the mark before a space) | **fixed**: the mark is taken off before the header is split |
+| B83 | A plain table whose first header starts with `BZh` is refused as bzip2-compressed. | confirmed | 342c427 (§12.3) | **fixed**: bzip2 is `BZh`, a digit 1–9 and the start of a block or of the end of an empty stream |
+| B84 | `info` counts the gene step of `build --genes` as a change that left an earlier catalogue: "from 2 changes" after one append. | confirmed | 33434ad (§13, B2) | **fixed**: the step is recorded as `genes build` and not counted. Archives built with genes by 33434ad keep the old count |
+
+Smaller, all read or seen in passing:
+
+- `info` does not say that an archive marks representatives when none of its genomes is one (a subset, §13 B10). **Fixed**: it
+  says "no species representatives: the archive marks them, and none of its genomes is one".
+- With `--force`, the archive kept as `NAME.without-genes.gcz` replaces a file of that name without checking that no other
+  process has it open for change. **Fixed**: the build refuses at its start if another gcompress process is changing that file.
+  If the file is locked, or has appeared, by the time the genes fail, the archive is kept as `NAME.without-genes.2.gcz`.
+- `build --genes` writes its final catalogue over the first one and relies on the new one being longer; nothing cuts the file
+  after the new footer. No way to make it shorter was found. **Fixed**: the file is cut at the new footer.
+- The help of `build --genes` and of `table add --null` does not say what §13 changed (all or nothing; the new file only).
+  **Fixed**, with the new rules of `--merge`.
+- "no such column" cuts a quoted name at a quote inside it. **Fixed.**
+- A job whose control group is at its memory limit gets a budget of 0, which decodes one pack at a time. **Left**: with no
+  memory to plan with, one pack at a time is the right plan.
+
+### 14.2 Checked and found sound
+
+- **The R232 archive** (`r232_reps.gcz`, built before both reviews) verifies with the current build: 901,341 genomes and the
+  genes of 901,340, 64 threads, 15 min 27 s, 28.8 GB. So does R226 updated to R232 (`update.gcz`, 6,506 reference packs):
+  901,341 genomes, 12 min 4 s, 54.3 GB.
+- **Decoder.** The bounds of copies in anchor mode against their definition, 2,622 cases, both directions. About 70,000
+  generated packs (anchors 0–4, with and without a reference, six parameter sets): full, prefix and range decoding agree with
+  the input, with the reference borrowed, handed over and shared. 2.8 million damaged streams: no panic, and a partial decode
+  never gives other bytes than the full one.
+- **Partial decoding on real genomes.** 200–260 *H. pylori* without anchors, with 3 anchors and with an appended pack on a
+  reference: 133 single genomes and 2,400 random regions are those of a full extraction.
+- **Old and new.** The build of ffd37fd verifies archives written now (plain, anchors, appended, Prodigal genes, and its own
+  archive appended to and given genes by the current build), and the current build verifies its archives. Gene files come out
+  the same from both.
+- **Encoder.** No encoder state gives the decoder something it refuses; 30 Mb of one base, of short repeats or of N take
+  0.3–0.9 s. Same plan, sizes without anchors 3.5–6.0% below ffd37fd on three species.
+- **`build --genes`.** Refused genes, an I/O error midway and SIGINT, SIGTERM and SIGKILL in the gene step leave an archive at
+  the output path as it was; only SIGKILL leaves the temporary file, which the next build replaces. `--keep-going`, `--force`
+  and a kept file in the way behave as documented. `genes add` in place is as before, also over an interrupted append.
+- **Shared reference packs.** A damaged reference pack reaches each of its dependants with `--keep-going`, at 1 to 96 threads.
+- **Accessions** with `RS_`/`GB_` or spaces, in every file the command-line tool reads. **Representatives** through subset,
+  append, compact and a partial open. **`extract`** of gene files alone with `--verify`, `--skip-existing`, `--require-genes`,
+  `--keep-going` and `--tar`.
+- **After the fixes**: the test `fourth_review` (command line) and `library_order_and_gene_rows` (library) hold one case for
+  each finding fixed; packs that share a reference come out the same with budgets of 1 byte to 100 MB at 1 to 8 threads. 152 tests, the fuzz tests with overflow checks and
+  the Python test pass; clippy 1.100.1 and 1.91 are clean. The builds of ffd37fd and cdd8417 verify an archive with genes
+  written now (60 *H. pylori*), and its 240 genome and gene files are those 33434ad writes.
+- **Tables.** A randomised merge test (about 2,400 rounds) found no other change to a cell the merge should not touch than
+  B75. `--null`, error origins, keys and types as §13 says.
+- **SQL.** Preloading, `--where` (nothing escapes its parentheses), accessions compared with numbers.
+- **GFF.** Every accepted `##FASTA` layout comes back byte for byte; 12,000 changed GFF files and 300,000 changed blob columns:
+  no panic.
+- **Python.** `KeyError` for empty and missing accessions, iterators and `set_threads` across `fork`, `close()` during calls,
+  `gcompress.pyi` against every real signature.
+
+### 14.3 Suggested order
+
+Items 1 to 4 are done; B79 is open.
+
+1. B73 and B74, with B75: decide what a merge may do to a stored column (keep its type and refuse a value that does not fit, or
+   warn), and treat a column a file lacks as not given.
+2. B77: check the genes table for duplicates and read one GFF with the profile before the build, and in `--dry-run`.
+3. B78, B82, B83, B84 and the messages of B80 and B81: small.
+4. B76: a pass for each dependant pack, or a limit on how many of a group run at once.
+5. B79: measure more species, then price literals as before in anchor mode, or leave it.

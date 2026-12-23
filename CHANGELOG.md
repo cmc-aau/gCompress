@@ -40,7 +40,14 @@ No version has been released yet. Until one is, the archive format may change wi
 - Archives are smaller: about 1.9% on a sample of R232, and more for species with many varied genomes (8% for
   the Campylobacterales). The format is the same. Building takes about 5 to 15% more CPU time, and a pack of a large, varied
   species takes up to three quarters longer.
-- `table add --merge` keeps the type of a column stored as text or as real, so `--types` need not be repeated.
+- `table add --merge` keeps the type of every column stored, so `--types` need not be repeated. A new value that
+  does not fit the type is refused, with its file and line; `--types COLUMN=text` makes the column text. With several
+  files, each changes only the columns it has.
+- `--max-memory` also holds among packs that share a reference pack, as in an archive updated with `append`: nine
+  such packs under a budget of 1 GB take 1.0 GB instead of 2.9 GB, and 22 s instead of 7 s.
+- `build --genes` and `append --genes` check the genes table, and the genes of its first genome, before any genome is
+  encoded, and with `--dry-run`: a genome listed twice or the wrong `--gene-profile` is told at the start.
+- A GFF file whose `##FASTA` section ends without a newline can be stored.
 - The default memory budget leaves out what other programs in the same Slurm job or control group use.
 - `build --genes` and `append --genes` check their gene files on all threads, which saves hours for all of GTDB on a
   network file system.

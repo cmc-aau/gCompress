@@ -221,7 +221,9 @@ gives one name a meaning. `metadata` is used for GTDB's table in these examples.
 - `table add` refuses a name that is already in the archive unless `--replace` or `--merge` is given.
   `--replace` swaps the table. `--merge` keeps the old rows for genomes the new file does not mention, takes
   the new file's values for the rest, and has the union of the columns. A column the new file lacks keeps its
-  old values (before the third review, B57, the genomes in the new file lost them). With GTDB, where every release ships a full
+  old values (before the third review, B57, the genomes in the new file lost them); with several new files, that holds
+  for each file and its rows. A column keeps its stored type, and a new value that does not fit is refused unless `--types`
+  changes the type (REVIEW §14, B73 and B74). With GTDB, where every release ships a full
   table, `--replace` is the right choice. `append --table` and `build --table` replace.
 - `append` leaves tables as they are. Keeping a table in step with a new release is the user's job (`append
   --table`, or `table add --replace`); rows for genomes the append removes read as nothing, since `genomes`

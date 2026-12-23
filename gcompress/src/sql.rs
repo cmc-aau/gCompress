@@ -520,10 +520,11 @@ impl Sql {
         let msg = e.to_string();
         if let Some(rest) = msg.strip_prefix("no such column: ") {
             // SQLite adds a hint after a name in double quotes: they are for names, not text
-            let (name, quoted) = match rest.strip_prefix('"').and_then(|r| r.split_once('"')) {
-                Some((n, _)) => (n, true),
-                None => (rest.split_whitespace().next().unwrap_or(rest), false),
-            };
+            // the name as it is, up to its last quote: one may have quotes inside
+            let in_quotes = rest.strip_prefix('"').and_then(|r| r.split(" - should this be").next().unwrap_or(r).rsplit_once('"')).map(|(n, _)| n.to_string());
+            let quoted = in_quotes.is_some();
+            let name = in_quotes.unwrap_or_else(|| rest.split_whitespace().next().unwrap_or(rest).to_string());
+            let name = name.as_str();
             let near = self.view.closest(name.rsplit('.').next().unwrap_or(name));
             let quotes = if quoted { "; text goes in single quotes, e.g. 'Denmark'" } else { "" };
             let hint = if near.is_empty() { String::new() } else { format!("; did you mean {}?", near.join(", ")) };

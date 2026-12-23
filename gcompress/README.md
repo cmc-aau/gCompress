@@ -228,10 +228,13 @@ gcompress table schema gtdb.gcz [NAME | genomes] [--summary]   # also `table lis
   column compares as text (`"100" < "95"`).
 - `table add` refuses a name already in the archive unless `--replace` (swap it) or `--merge`
   is given. `--merge` takes the new file's values for the genomes and columns it has, and keeps
-  every other value: a file with `accession` and one new column adds that column. An empty cell
-  in the new file does replace the old value. `--null VALUE` applies to the new file only. A column stored as text stays text,
-  and a column of real numbers stays that as long as its values are numbers (a warning says when new ones are rounded), so `--types`
-  need not be repeated; `--types col=TYPE` changes it. `build --table NAME=FILE[,FILE...]` and `append --table` add or replace one. Like an
+  every other value: a file with `accession` and one new column adds that column. With several files, each
+  changes only the columns it has, for the genomes it lists. An empty cell
+  in the new file does replace the old value. `--null VALUE` applies to the new files only. A column keeps the type it is
+  stored with, so `--types` need not be repeated: text stays text, and numbers stay numbers (integers become real with a
+  number that is none, and a warning says when new ones are rounded). A new value that does not fit, such as `true` in a
+  column of `t` and `f`, a date written another way or a word among numbers, is refused with its file and line, and
+  nothing is written; `--types col=text` makes the column text, and `--types col=TYPE` changes it otherwise. `build --table NAME=FILE[,FILE...]` and `append --table` add or replace one. Like an
   `append`, a table write goes after the last footer, so an interrupted one changes nothing.
 - `append` leaves tables alone: bringing them up to a new release is the user's job. The row of
   a genome that an append removes is hidden from queries and `table export`, and is back if
@@ -307,8 +310,9 @@ gcompress extract    gtdb.gcz ... --files genome,gff,genes,proteins [--set SET] 
   end (`--refused` writes them all, to a new file or over an earlier such list), and nothing is written. With `--skip-refused`, the genes of
   the other genomes are stored and the refused genomes are skipped (with `--replace`, they keep
   their old genes).
-- `build --genes SET=genes.tsv` stores the genes with the genomes. The archive gets its name only once both
-  are in it. If the genes are refused, an archive already at the output path stays as it is, even with
+- `build --genes SET=genes.tsv` stores the genes with the genomes. The genes table, and the genes of its first
+  genome, are checked before any genome is encoded (and by `--dry-run`): a genome listed twice or the wrong
+  `--gene-profile` is told at the start. The archive gets its name only once both are in it. If the genes are refused, an archive already at the output path stays as it is, even with
   `--force`, and the new one is kept without genes as `NAME.without-genes.gcz`, for `genes add` once
   they are corrected. With `append --genes`, the append stands if the genes are refused, without genes.
 - Proteins are translated with NCBI's genetic codes, all 27 of them (tables 1–6, 9–16 and
@@ -418,6 +422,8 @@ kernel's `MemAvailable` and what is left under the memory limits of the process'
 groups above it: a Slurm job's or a systemd unit's limit, cgroup v1 or v2, less what other programs in
 it use; on macOS, half of the installed memory counts as available), or `--max-memory SIZE`
 (`64G`, `800M`; `0` for no limit). A pack that exceeds the budget on its own still runs, alone.
+Packs that share a reference pack are decoded together; where they exceed the budget together, they run
+alone and a few at a time, as they fit.
 The budget is a plan, not an enforced limit: the estimates are measured averages.
 
 Writing, checking and adding genes takes much longer per genome than decoding, so a few packs at

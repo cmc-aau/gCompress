@@ -89,7 +89,9 @@ pub fn input_compression(head: &[u8]) -> InputCompression {
     } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) || (head.len() >= 4 && head[0] & 0xf0 == 0x50 && head[1..4] == [0x2a, 0x4d, 0x18]) {
         // a frame, or a skippable frame before it (pzstd writes one first)
         InputCompression::Zstd
-    } else if head.starts_with(b"BZh") {
+    } else if head.starts_with(b"BZh") && head.get(3).is_some_and(|b| (b'1'..=b'9').contains(b)) && (head.len() < 6 || head[4..6] == *b"1A" || head[4..6] == [0x17, 0x72]) {
+        // "BZh", the block size, and the start of a block or of the end of an empty stream: a
+        // table whose first column is named BZhang_id is none
         InputCompression::Unsupported("bzip2")
     } else if head.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
         InputCompression::Unsupported("xz")
@@ -165,14 +167,72 @@ pub fn without_genes_path(out: &Path) -> std::path::PathBuf {
     out.with_file_name(format!("{}.without-genes.gcz", name.strip_suffix(".gcz").unwrap_or(&name)))
 }
 
+/// Check the genes table of a build against its genomes before anything is encoded: every row
+/// names one of the genomes, none of them twice, and the genes of the first row fit its genome
+/// and the profile (the wrong profile fails for every genome, so for the first).
+pub fn check_build_genes(genomes: &[InputGenome], genes: &BuildGenes) -> Result<()> {
+    let paths: HashMap<&str, &str> = genomes.iter().map(|g| (crate::catalog::normalize_accession(&g.accession), g.path.as_str())).collect();
+    genes::check_gene_rows(&genes.rows, &|a| paths.contains_key(a))?;
+    let o = &genes.options;
+    if o.profile != genes::PROFILE_PRODIGAL && o.scores == Some(true) {
+        bail!("--gene-scores applies to Prodigal's GFF files; other profiles keep every attribute");
+    }
+    let Some(first) = genes.rows.first() else { return Ok(()) };
+    let data = read_genome_file(paths[crate::catalog::normalize_accession(&first.accession)])?;
+    check_genes_of(&data, first, o.profile, o.scores.unwrap_or(false))
+}
+
+/// Check the genes of one row of a genes table against `data`, the FASTA text of its genome, as
+/// adding them does.
+pub fn check_genes_of(data: &[u8], row: &GeneRow, profile: u8, scores: bool) -> Result<()> {
+    (|| -> Result<()> {
+        let gff = genes::read_text_file(&row.gff)?;
+        let fna = row.fna.as_deref().map(genes::read_text_file).transpose()?;
+        let faa = row.faa.as_deref().map(genes::read_text_file).transpose()?;
+        let input = genes::GeneInput { gff: &gff, fna: fna.as_deref(), faa: faa.as_deref(), table: row.table };
+        if crate::gff::is_generic(profile) {
+            crate::gff::parse_gff(&input, &crate::gff::raw_contigs(data), profile)?;
+        } else {
+            let contigs = genes::contigs_of(data);
+            let (gg, hash) = genes::parse_prodigal(&input, &contigs, scores)?;
+            genes::BlobGenome::new(0, &gg, hash, &contigs)?;
+        }
+        Ok(())
+    })()
+    .with_context(|| format!("the genes of {} ({}) do not fit its genome with --gene-profile {}", row.accession, row.gff, genes::profile_name(profile)))
+}
+
 /// Check, before a build with genes, that [`without_genes_path`] is free or may be replaced.
 pub fn check_without_genes(out: &Path, force: bool) -> Result<()> {
     let kept = without_genes_path(out);
     match kept.symlink_metadata() {
         Ok(m) if m.is_dir() => bail!("{} is a directory; the build would keep its archive there if the genes did not fit", kept.display()),
         Ok(_) if !force => bail!("{} exists, kept by a build whose genes could not be stored; add its genes with `gcompress genes add`, remove it, or replace it with --force", kept.display()),
+        Ok(_) => match File::open(&kept).map(|f| f.try_lock()) {
+            Ok(Err(std::fs::TryLockError::WouldBlock)) => bail!("{} is being modified by another gcompress process; --force would replace it if the genes did not fit", kept.display()),
+            _ => Ok(()),
+        },
         _ => Ok(()),
     }
+}
+
+/// Move the archive at `tmp` to [`without_genes_path`], or to a numbered name beside it where
+/// that one may not be replaced: it appeared during the build, or a process is at work on it.
+fn keep_without_genes(tmp: &Path, out: &Path, force: bool) -> std::io::Result<std::path::PathBuf> {
+    let kept = without_genes_path(out);
+    let busy = |p: &Path| File::open(p).is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+    let mut to = kept.clone();
+    let mut n = 1;
+    while to.symlink_metadata().is_ok() && !(n == 1 && force && !busy(&to)) {
+        n += 1;
+        if n > 1000 {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free name"));
+        }
+        let name = kept.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        to = kept.with_file_name(format!("{}.{n}.gcz", name.strip_suffix(".gcz").unwrap_or(&name)));
+    }
+    std::fs::rename(tmp, &to)?;
+    Ok(to)
 }
 
 /// Estimated peak memory of encoding a pack of `bases` residues with `reference` reference
@@ -244,8 +304,9 @@ struct Gate {
     budget: u64,
 }
 
-/// The share of the budget one item holds, given back when it is dropped.
-struct Pass<'a>(&'a Gate, u64);
+/// The share of the budget one item holds, given back when it is dropped; then the share it
+/// was let in under, if any, is let go of.
+struct Pass<'a>(&'a Gate, u64, Option<Arc<Pass<'a>>>);
 
 impl Drop for Pass<'_> {
     fn drop(&mut self) {
@@ -273,7 +334,7 @@ impl Gate {
             }
             if st.0 == 0 || st.0.saturating_add(c) <= self.budget {
                 st.0 += c;
-                return Some(Pass(self, c));
+                return Some(Pass(self, c, None));
             }
             if rayon::current_thread_index().is_some() {
                 // a pool thread must not sleep on work that only the pool can finish: it runs
@@ -329,6 +390,10 @@ struct PackWork<'a, 's, F, D> {
     damaged: &'a D,
     f: &'a F,
     gate: &'s Gate,
+    /// For the packs of a group that is over the budget by itself. Such a group runs alone,
+    /// and its packs are decoded only as they fit in the budget, counted here.
+    within: Option<&'s Gate>,
+    held_percent: u64,
     /// How many tasks may work on genomes at once.
     lanes: usize,
     /// The genomes of the packs decoded so far, the oldest first, and how many tasks work
@@ -349,11 +414,20 @@ where
     /// need it.
     fn group<'w>(&'w self, s: &rayon::Scope<'w>, root: u32, items: &'s [PackMembers], pass: Arc<Pass<'s>>) {
         let has_deps = items.iter().any(|(p, _)| *p != root);
+        // the share of one pack: the group's, or its own of a group that is over the budget
+        let over = self.within.filter(|_| self.ar.group_cost(root, items, self.held_percent) > self.gate.budget);
+        let share_of = |pack: u32, members: &[u32]| -> Option<Arc<Pass<'s>>> {
+            let Some(within) = over else { return Some(Arc::clone(&pass)) };
+            let mut own = within.enter(self.ar.pack_cost(pack, members, root, has_deps, self.held_percent))?;
+            own.2 = Some(Arc::clone(&pass));
+            Some(Arc::new(own))
+        };
         let mut root_syms = None;
         if let Some((_, members)) = items.iter().find(|(p, _)| *p == root) {
             if self.gate.stopped() {
                 return;
             }
+            let Some(pass) = share_of(root, members) else { return };
             match self.ar.decode_for(root, members, has_deps, Reference::default()) {
                 Ok(d) => {
                     if has_deps {
@@ -371,7 +445,11 @@ where
         let deps: Vec<&'s PackMembers> = items.iter().filter(|(p, _)| *p != root).collect();
         let syms = share(root_syms.map_or_else(|| self.ar.pack_symbols(root), Ok), deps.len());
         for ((pack, members), syms) in deps.into_iter().zip(syms) {
-            let pass = Arc::clone(&pass);
+            // waits here, at work on what is queued, until the pack fits
+            let Some(pass) = share_of(*pack, members) else { return };
+            if self.gate.stopped() {
+                return;
+            }
             s.spawn(move |s| {
                 // dropped in reverse order: the memory first, then its share of the budget
                 let (pass, syms) = (pass, syms);
@@ -511,7 +589,9 @@ pub fn build_archive(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, 
         }
     }
     crate::table::check_view_width(&opts.tables.iter().map(|t| t.entry.clone()).collect::<Vec<_>>(), &[])?;
-    if opts.genes.is_some() {
+    if let Some(genes) = &opts.genes {
+        // before the genomes are encoded, which may take hours
+        check_build_genes(genomes, genes)?;
         check_without_genes(out, opts.force)?;
     }
     write_then_rename(out, opts.force, |tmp| {
@@ -536,10 +616,10 @@ pub fn build_archive(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, 
             }
             // the genomes may have taken hours to encode
             Err(source) if Archive::open(tmp).is_ok() => {
-                let kept = without_genes_path(out);
-                if let Err(e) = std::fs::rename(tmp, &kept) {
-                    return Err(source.context(format!("the genes could not be stored, and the archive without them could not be kept as {} ({e})", kept.display())));
-                }
+                let kept = match keep_without_genes(tmp, out, opts.force) {
+                    Ok(kept) => kept,
+                    Err(e) => return Err(source.context(format!("the genes could not be stored, and the archive without them could not be kept as {} ({e})", without_genes_path(out).display()))),
+                };
                 sync_dir_of(&kept);
                 Err(GenesNotStored { out: out.to_path_buf(), kept, summary, source }.into())
             }
@@ -1272,7 +1352,12 @@ pub fn plan_append(
             _ => t.find(";g__").map(|i| &t[..i]),
         }
     }
-    let tax_of = |g: &GenomeEntry| -> &str { retaxonomy.get(&g.accession).map(|s| s.as_str()).filter(|t| !t.is_empty()).unwrap_or(&cat.taxa[g.taxon as usize]) };
+    // callers may name genomes as GTDB does (RS_GCF_...), the catalogue never does
+    let retaxonomy: HashMap<&str, &str> = retaxonomy.iter().map(|(k, v)| (crate::catalog::normalize_accession(k), v.as_str())).collect();
+    let order_given = order;
+    let order = order.map(crate::plan::normalized_order);
+    let order = order.as_ref();
+    let tax_of = |g: &GenomeEntry| -> &str { retaxonomy.get(g.accession.as_str()).copied().filter(|t| !t.is_empty()).unwrap_or(&cat.taxa[g.taxon as usize]) };
     let usable = |g: &GenomeEntry| cat.packs[g.pack as usize].ref_pack.is_none();
     let mut home: Vec<Option<u32>> = vec![None; genomes.len()];
 
@@ -1281,7 +1366,7 @@ pub fn plan_append(
         // (rank, Some(old genome) | None(new genome index))
         let mut seq: Vec<(usize, Result<usize, usize>)> = Vec::new();
         for (i, g) in cat.genomes.iter().enumerate() {
-            if let Some(&r) = ord.get(&g.accession) {
+            if let Some(&r) = ord.get(g.accession.as_str()) {
                 if usable(g) {
                     seq.push((r, Ok(i)));
                 }
@@ -1405,7 +1490,7 @@ pub fn plan_append(
     }
     if !homeless.is_empty() {
         let sub: Vec<InputGenome> = homeless.iter().map(|&i| genomes[i].clone()).collect();
-        for pk in crate::plan::plan_packs(&sub, order, opts) {
+        for pk in crate::plan::plan_packs(&sub, order_given, opts) {
             packs.push(pk.into_iter().map(|j| homeless[j]).collect());
             refs.push(None);
         }
@@ -2676,13 +2761,7 @@ impl Archive {
         // of R232 at 48 threads that raised peak memory from 27 GB to 45 GB for no gain in speed.
         // a group holds its packs' decoded sequence, their bytes, and the root's symbols: each
         // pack that references it is decoded behind them, in a copy but for the last
-        let cost = |(root, items): &(u32, Vec<PackMembers>)| -> u64 {
-            let packs: u64 = items.iter().map(|(pack, members)| self.decode_memory(*pack, members, *pack == *root && items.len() > 1)).sum();
-            let deps = items.iter().filter(|(p, _)| p != root).count() as u64;
-            let root_syms = deps * self.catalog.packs[*root as usize].raw_bytes;
-            let held: u64 = items.iter().flat_map(|i| &i.1).map(|&id| self.catalog.genomes[id as usize].raw_size).sum::<u64>() / 100 * held_percent;
-            packs + root_syms + held
-        };
+        let cost = |(root, items): &(u32, Vec<PackMembers>)| -> u64 { self.group_cost(*root, items, held_percent) };
         // When the memory budget holds packs back, threads are idle as well, and a pack is
         // only ever started within the budget: its genomes are rendered in parallel then too.
         // Rendering in parallel holds a buffer per thread (a batch of genomes when verifying),
@@ -2710,7 +2789,8 @@ impl Archive {
         };
         if par {
             let gate = Gate::new(budget.unwrap_or(u64::MAX));
-            let work = PackWork { ar: self, verify, batch, prepare, lanes: lanes as usize, queue: Default::default(), damaged, f, gate: &gate, spare: (0..threads).map(|_| Default::default()).collect() };
+            let within = budget.map(Gate::new);
+            let work = PackWork { ar: self, verify, batch, prepare, lanes: lanes as usize, queue: Default::default(), damaged, f, gate: &gate, within: within.as_ref(), held_percent, spare: (0..threads).map(|_| Default::default()).collect() };
             rayon::in_place_scope(|s| {
                 for group in &groups {
                     let Some(pass) = gate.enter(cost(group)) else { return };
@@ -2744,11 +2824,37 @@ impl Archive {
                 return Ok(());
             }
             let syms = share(root_syms.map_or_else(|| self.pack_symbols(*root), Ok), deps.len());
-            deps.into_par_iter().zip(syms).try_for_each(|((pack, members), syms)| match self.decode_dependant(*pack, members, *root, syms) {
-                Ok(d) => render(&d, members),
-                Err(e) => damaged(*pack, members, e),
-            })
+            // a group over the budget runs alone: its packs then go a few at a time
+            let over = budget.filter(|&b| self.group_cost(*root, items, held_percent) > b);
+            let deps: Vec<(&PackMembers, std::sync::Mutex<Option<SharedSymbols>>)> = deps.into_iter().zip(syms.into_iter().map(|s| std::sync::Mutex::new(Some(s)))).collect();
+            par_budgeted(
+                &deps,
+                over,
+                |((pack, members), _)| self.pack_cost(*pack, members, *root, true, held_percent),
+                |((pack, members), syms)| {
+                    let Some(syms) = syms.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Ok(()) };
+                    match self.decode_dependant(*pack, members, *root, syms) {
+                        Ok(d) => render(&d, members),
+                        Err(e) => damaged(*pack, members, e),
+                    }
+                },
+            )
         })
+    }
+
+    /// What one pack of the group of reference pack `root` holds while it is decoded and
+    /// passed on: its decoded sequence and its bytes, a copy of the root's symbols to decode
+    /// behind (but for the last pack), and what the caller keeps of its genomes.
+    fn pack_cost(&self, pack: u32, members: &[u32], root: u32, has_deps: bool, held_percent: u64) -> u64 {
+        let held = members.iter().map(|&id| self.catalog.genomes[id as usize].raw_size).sum::<u64>() / 100 * held_percent;
+        let syms = if pack == root { 0 } else { self.catalog.packs[root as usize].raw_bytes };
+        self.decode_memory(pack, members, pack == root && has_deps).saturating_add(syms).saturating_add(held)
+    }
+
+    /// [`Self::pack_cost`] of all the packs of a group.
+    fn group_cost(&self, root: u32, items: &[PackMembers], held_percent: u64) -> u64 {
+        let has_deps = items.iter().any(|(p, _)| *p != root);
+        items.iter().fold(0u64, |sum, (pack, members)| sum.saturating_add(self.pack_cost(*pack, members, root, has_deps, held_percent)))
     }
 
     /// Estimated memory of decoding `pack` for `members`: its bytes and its sequence up to
@@ -3187,9 +3293,18 @@ fn add_genes_in(path: &Path, file: File, mut ar: Archive, tail: Option<Vec<u8>>,
         if !set.source.split("; ").any(|s| s == opts.source) {
             set.source = if set.source.is_empty() { opts.source.clone() } else { format!("{}; {}", set.source, opts.source) };
         }
-        let verb = if present.is_empty() { "add" } else { "replace" };
+        // "build": written with the genomes, where no earlier catalogue is left in the file
+        let verb = match (tail.is_some(), present.is_empty()) {
+            (true, _) => "build",
+            (false, true) => "add",
+            (false, false) => "replace",
+        };
         cat.params = format!("{} | genes {verb} {} {}: {}", cat.params, opts.set, crate::timestamp::now_iso(), opts.source);
         let end = commit_catalog(&mut w, pos, &cat, &before)?;
+        if tail.is_some() {
+            // the footer is the end of the file, whatever the catalogue written first took
+            file.set_len(end)?;
+        }
         sum.archive_bytes = end;
         Ok(sum)
     })();

@@ -206,7 +206,8 @@ pub struct GffGenome {
     /// How the `##FASTA` section writes the genome: bit 0, headers are whole header lines, not
     /// names ([`TRAILER_FULL`]); bit 1, IUPAC codes other than N are written as N
     /// ([`TRAILER_N`], Prokka); bit 2, each sequence is on one line, however long
-    /// ([`TRAILER_UNWRAPPED`]; `trailer` is then 1).
+    /// ([`TRAILER_UNWRAPPED`]; `trailer` is then 1); bit 3, the last line has no newline
+    /// ([`TRAILER_NO_NEWLINE`]).
     pub trailer_how: u8,
     /// The order of the gene and protein FASTA records when it is not the rule's: output record
     /// i is rule record `order[k][i]` (empty: the rule's order).
@@ -917,6 +918,8 @@ fn find_order(rule: &[Record], given: &[Record]) -> Option<Vec<u32>> {
 pub const TRAILER_FULL: u8 = 1;
 pub const TRAILER_N: u8 = 2;
 pub const TRAILER_UNWRAPPED: u8 = 4;
+/// The section's last line has no newline (the file ends with a base).
+pub const TRAILER_NO_NEWLINE: u8 = 8;
 
 /// The `##FASTA` section: the genome, with headers and letters as `how` says
 /// ([`GffGenome::trailer_how`]) and lines of `width`.
@@ -935,6 +938,9 @@ fn trailer_text(contigs: &[RawContig], width: u8, how: u8) -> Vec<u8> {
             }
             out.push(b'\n');
         }
+    }
+    if how & TRAILER_NO_NEWLINE != 0 {
+        out.pop();
     }
     out
 }
@@ -1148,11 +1154,17 @@ pub fn parse_gff(input: &genes::GeneInput, contigs: &[RawContig], profile: u8) -
             bail!("the ##FASTA section has no sequence");
         }
         g.trailer_how = if full { TRAILER_FULL } else { 0 };
+        if !t.ends_with('\n') {
+            g.trailer_how |= TRAILER_NO_NEWLINE;
+        }
         g.trailer = u8::try_from(width).unwrap_or_else(|_| {
             // longer lines are whole sequences
             g.trailer_how |= TRAILER_UNWRAPPED;
             1
         });
+        if g.trailer_how & TRAILER_UNWRAPPED != 0 && t.lines().filter(|l| !l.starts_with('>')).count() > contigs.len() {
+            bail!("the ##FASTA section has lines of {width} letters: a section is stored with lines of up to 255 letters, or with each sequence on one line");
+        }
         let as_is = trailer_text(contigs, g.trailer, g.trailer_how);
         if t.as_bytes() != as_is {
             // Prokka writes IUPAC codes as N
@@ -2030,7 +2042,7 @@ impl GffBlob {
             g.form = h.u8()?;
             g.trailer = h.u8()?;
             g.trailer_how = h.u8()?;
-            if g.trailer_how > (TRAILER_FULL | TRAILER_N | TRAILER_UNWRAPPED) {
+            if g.trailer_how > (TRAILER_FULL | TRAILER_N | TRAILER_UNWRAPPED | TRAILER_NO_NEWLINE) {
                 bail!("corrupt gene blob: FASTA section");
             }
             g.ffn_types = h.str()?;

@@ -2140,3 +2140,40 @@ R226 updated to R232 (`update.gcz`), 8 threads:
 
 **Limits.** The sections of a catalogue may take 4 GiB together when decompressed (R232's take 46 MB); before, each could take
 2 GiB, however many there were.
+
+## 30. Fourth review applied (2026-12-24)
+
+The findings are in [REVIEW.md](REVIEW.md) §14. What they changed here:
+
+**A merge and the columns of each file.** `table add --merge` reads its files into one table, in which a row has an empty
+cell for a column that only another file has. The merge took that for a value. The table now records the columns of each
+file, and a row's value in a column its file lacks is the stored one.
+
+**A merge and the type of a stored column.** A column keeps the type it is stored with. Text stays text. Numbers stay numbers:
+integers become real with a number that is none, and a warning names a spelling that a number does not keep. A boolean, a date
+or a number column that gets a value of another kind is refused, with the file and line of the value, and `--types COLUMN=text`
+is the way to make it text. Before, the column became text without a word, and a filter such as `is_rep = 1` found nothing.
+
+**The memory budget inside a reference group.** Packs that share a reference pack are one item of the budget, because the
+reference is decoded once for all of them. A group larger than the budget ran alone, as any item does, and then decoded all its
+packs at once. Such a group still runs alone, and each of its packs now waits for its own share of the budget: its sequence, its
+bytes and its copy of the reference's symbols. R226 updated to R232 (`update.gcz`), nine packs on one reference, 8 threads:
+
+| `--max-memory` | Before | Now |
+|---|---|---|
+| 1 GB | 6.7 s, 2.85 GB | 22.5 s, 0.98 GB |
+| none | 6.7 s, 2.89 GB | 6.8 s, 2.92 GB |
+
+A group within the budget is decoded as before.
+
+**Genes checked before the build.** `build --genes` and `append --genes` check that no genome is listed twice, in any
+spelling, and read the genes of the first genome with the profile, before a genome is encoded and in `--dry-run`. The wrong
+profile fails for every genome, so for the first; it used to be found once all genomes were encoded.
+`archive::check_build_genes` does the same for `build_archive`.
+
+**Format.** Two additions; existing archives are read as before:
+
+- Bit 3 of `trailer_how` in a gene blob: the last line of the `##FASTA` section has no newline. Builds before this one refuse
+  a blob that has it.
+- The gene step of `build --genes` is recorded in the parameters as `genes build SET`, not `genes add SET`: it leaves no
+  earlier catalogue in the file, and `info` no longer counts it as a change that did.

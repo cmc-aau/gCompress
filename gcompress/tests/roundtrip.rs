@@ -625,3 +625,66 @@ fn library_strips_gtdb_prefixes() {
     assert!(add_genes(&out, &[row("RS_GCF_000000001.1"), row(accs[0])], &opts, None).err().unwrap().to_string().contains("twice"));
     assert_eq!(add_genes(&out, &[row("RS_GCF_000000001.1"), row(accs[1])], &opts, None).unwrap().genomes, 2);
 }
+
+/// Review 4 (B77, B78) through the library: an order and a new taxonomy may name genomes as GTDB
+/// does, and a genes table that cannot be stored is refused before the build encodes anything.
+#[test]
+fn library_order_and_gene_rows() {
+    use gcompress::archive::{plan_append, BuildGenes, GeneAddOptions};
+    use gcompress::genes::GeneRow;
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = 23u64;
+    let accs = ["GCF_000000001.1", "GCF_000000002.1", "GCF_000000003.1", "GCF_000000004.1"];
+    let files: Vec<(&str, Vec<u8>)> = accs.iter().map(|a| (*a, fasta(&[("c1", &random_seq(5_000, &mut seed))], 80))).collect();
+    let mut genomes = write_inputs(dir.path(), &files);
+    for (g, species) in genomes.iter_mut().zip(["s__A", "s__B", "s__C", "s__D"]) {
+        g.taxonomy = format!("d__B;{species}");
+    }
+    // an order decides where the species go: the same plan whatever the spelling of its keys
+    let popts = PlanOptions { min_pack_bases: 1, max_pack_bases: 6_000, ..Default::default() };
+    let order = |prefix: &str| -> HashMap<String, usize> { accs.iter().rev().enumerate().map(|(i, a)| (format!("{prefix}{a}"), i)).collect() };
+    let plain = plan_packs(&genomes, Some(&order("")), &popts);
+    assert_ne!(plain, plan_packs(&genomes, None, &popts));
+    assert_eq!(plain, plan_packs(&genomes, Some(&order("RS_")), &popts));
+
+    // two genomes of a species in a pack each, and a third to append
+    for g in genomes.iter_mut() {
+        g.taxonomy = "d__B;s__X".into();
+    }
+    let out = dir.path().join("a.gcz");
+    build_archive(&genomes[..2], &[vec![0], vec![1]], &out, &test_opts(0)).unwrap();
+    let cat = Archive::open(&out).unwrap().catalog;
+    let home = |retaxonomy: &HashMap<String, String>, order: Option<&HashMap<String, usize>>| plan_append(&cat, retaxonomy, &genomes[2..3], order, &PlanOptions::default()).1;
+    // neither pack is nearer by taxonomy: the first one
+    assert_eq!(home(&HashMap::new(), None), [Some(0)]);
+    // beside the second genome in the order
+    let beside: HashMap<String, usize> = [("GB_GCF_000000002.1".to_string(), 0), ("RS_GCF_000000003.1".to_string(), 1)].into();
+    assert_eq!(home(&HashMap::new(), Some(&beside)), [Some(1)]);
+    // the first genome is given another species
+    let moved: HashMap<String, String> = [("RS_GCF_000000001.1".to_string(), "d__B;s__Y".to_string())].into();
+    assert_eq!(home(&moved, None), [Some(1)]);
+
+    // genes: a genome twice, one that is not built, and genes that are not of the profile
+    let gff = dir.path().join("g.gff");
+    std::fs::write(&gff, "##gff-version 3\nc1\tX\trRNA\t3\t60\t.\t+\t.\tID=r\n").unwrap();
+    let row = |a: &str| GeneRow { accession: a.into(), gff: gff.to_str().unwrap().into(), table: None, fna: None, faa: None };
+    let b = dir.path().join("b.gcz");
+    let build = |rows: Vec<GeneRow>, profile: u8| {
+        let genes = Some(BuildGenes { rows, options: GeneAddOptions { set: "x".into(), profile, ..Default::default() } });
+        let r = build_archive(&genomes[..2], &[vec![0, 1]], &b, &BuildOptions { genes, ..test_opts(0) });
+        let left: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("b.")).collect();
+        (r.map(|s| s.genes.map(|g| g.genomes)).map_err(|e| format!("{e:#}")), left)
+    };
+    let generic = gcompress::gff::PROFILE_GFF;
+    for (rows, profile, message) in [
+        (vec![row("RS_GCF_000000001.1"), row(accs[0])], generic, "twice"),
+        (vec![row(accs[0]), row(accs[3])], generic, "not in the genome table"),
+        (vec![], generic, "lists no genomes"),
+        (vec![row(accs[0])], gcompress::genes::PROFILE_PRODIGAL, "do not fit its genome with --gene-profile prodigal"),
+    ] {
+        let (r, left) = build(rows, profile);
+        assert!(r.as_ref().is_err_and(|e| e.contains(message)), "{message}: {r:?}");
+        assert!(left.is_empty(), "{message}: {left:?}");
+    }
+    assert_eq!(build(vec![row("RS_GCF_000000001.1"), row(accs[1])], generic), (Ok(Some(2)), vec!["b.gcz".to_string()]));
+}

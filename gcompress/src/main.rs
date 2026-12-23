@@ -174,14 +174,17 @@ struct TableAddArgs {
     #[arg(long, value_delimiter = ',', value_name = "COLUMN=TYPE", value_parser = parse_type)]
     types: Vec<(String, ColType)>,
     /// Also read this value as missing, in every column (repeatable), e.g. --null unknown.
-    /// Empty cells, NA, N/A, na, n/a, and none and null in any case always are
+    /// Empty cells, NA, N/A, na, n/a, and none and null in any case always are. With --merge
+    /// it applies to FILES only: the values already stored stay as they are
     #[arg(long = "null", value_name = "VALUE")]
     nulls: Vec<String>,
     /// Replace the table of this name
     #[arg(long, conflicts_with = "merge")]
     replace: bool,
     /// Merge into the table of this name: the values in FILES replace its values for the same
-    /// accession and column; its other rows, and its values in columns FILES lacks, are kept
+    /// accession and column; its other rows are kept, and so is a genome's value in a column
+    /// that the file with its row lacks. A column keeps its type: a value that does not fit
+    /// is refused unless --types makes the column text
     #[arg(long)]
     merge: bool,
 }
@@ -353,8 +356,10 @@ struct AppendArgs {
     /// Do not let new packs reference existing packs (larger, but every pack stays independent)
     #[arg(long)]
     no_reference: bool,
-    /// Store genes too, SET=FILE: a genes table (see `gcompress genes add`), checked and added
-    /// once the genomes are stored
+    /// Store genes too, SET=FILE: a genes table (see `gcompress genes add`). The table and the
+    /// genes of its first genome are checked before anything is written, the rest once the
+    /// genomes are stored; if genes are then refused, nothing is written to OUTPUT and the
+    /// genomes are kept as OUTPUT.without-genes.gcz
     #[arg(long, value_name = "SET=FILE", value_parser = parse_genes_arg)]
     genes: Option<(String, PathBuf)>,
     /// With --genes, what the GFF files are: prodigal, ncbi (NCBI's, from PGAP, RefSeq or GenBank)
@@ -489,8 +494,9 @@ struct BuildArgs {
     /// column; see `gcompress table add` for more options
     #[arg(long, value_name = "NAME=FILE", value_parser = parse_table_arg)]
     table: Vec<(String, Vec<PathBuf>)>,
-    /// Store genes too, SET=FILE: a genes table (see `gcompress genes add`), checked and added
-    /// once the genomes are stored
+    /// Store genes too, SET=FILE: a genes table (see `gcompress genes add`). The table and the
+    /// genes of its first genome are checked before anything is written, the rest once the
+    /// genomes are stored; if genes are then refused, the archive is left as it was
     #[arg(long, value_name = "SET=FILE", value_parser = parse_genes_arg)]
     genes: Option<(String, PathBuf)>,
     /// With --genes, what the GFF files are: prodigal, ncbi (NCBI's, from PGAP, RefSeq or GenBank)
@@ -1069,6 +1075,11 @@ fn build_tables_and_genes(a: &BuildArgs, genomes: &[gcompress::plan::InputGenome
         Some((set, file)) => Some(read_genes_arg(set, file, &a.gene_profile, a.gene_scores, &|acc| known.contains(acc), None)?),
         None => None,
     };
+    if let (Some((set, _)), Some(rows), true) = (&a.genes, &gene_rows, a.dry_run) {
+        // a build that writes checks this itself, before it encodes
+        let paths: HashMap<&str, &str> = genomes.iter().map(|g| (gcompress::catalog::normalize_accession(&g.accession), g.path.as_str())).collect();
+        check_first_genes(set, rows, &a.gene_profile, a.gene_scores, &|acc| gcompress::archive::read_genome_file(paths[acc]))?;
+    }
     Ok((tables, gene_rows))
 }
 
@@ -2017,6 +2028,15 @@ fn check_pack_options(min: u64, max: u64) -> Result<()> {
 /// Read the genes table of `--genes SET=FILE` and check, before a build or an append writes
 /// anything, what can be checked without the genomes: the set's name, that `held` holds every
 /// accession, that the files can be opened, and that an existing set takes these genes.
+/// Check the genes of the first row of a genes table against its genome, which `fasta` gives:
+/// the wrong `--gene-profile` fails for every genome, and is then told before anything is
+/// encoded rather than after.
+fn check_first_genes(set: &str, rows: &[gcompress::genes::GeneRow], profile: &str, scores: bool, fasta: &dyn Fn(&str) -> Result<Vec<u8>>) -> Result<()> {
+    let Some(first) = rows.first() else { return Ok(()) };
+    let data = fasta(gcompress::catalog::normalize_accession(&first.accession))?;
+    gcompress::archive::check_genes_of(&data, first, gcompress::genes::profile_by_name(profile)?, scores).with_context(|| format!("--genes {set}"))
+}
+
 fn read_genes_arg(set: &str, file: &std::path::Path, profile: &str, scores: bool, held: &dyn Fn(&str) -> bool, cat: Option<&gcompress::catalog::Catalog>) -> Result<Vec<gcompress::genes::GeneRow>> {
     use gcompress::genes::{check_set_name, profile_by_name, profile_name, read_genes_table, PROFILE_PRODIGAL};
     check_set_name(set).with_context(|| format!("--genes {set}"))?;
@@ -2024,12 +2044,9 @@ fn read_genes_arg(set: &str, file: &std::path::Path, profile: &str, scores: bool
         bail!("--gene-scores applies to Prodigal's GFF files; other profiles keep every attribute");
     }
     let rows = read_genes_table(file)?;
-    if rows.is_empty() {
-        bail!("--genes {set}: {} lists no genomes", file.display());
-    }
-    if let Some(r) = rows.iter().find(|r| !held(gcompress::catalog::normalize_accession(&r.accession))) {
-        bail!("--genes {set}: {} is not in the genome table or the archive", r.accession);
-    }
+    // also in --dry-run, and before the genomes are encoded: a genome listed twice, or one
+    // that is not among the genomes
+    gcompress::genes::check_gene_rows(&rows, held).with_context(|| format!("--genes {set}: {}", file.display()))?;
     let files: Vec<(&str, &str)> = rows.iter().flat_map(|r| std::iter::once(&r.gff).chain(r.fna.iter()).chain(r.faa.iter()).map(|f| (r.accession.as_str(), f.as_str()))).collect();
     info!("Checking that the {} gene files of set {set} can be read.", commas(files.len() as u64));
     gcompress::plan::check_files("Checking gene files", &files).with_context(|| format!("--genes {set}"))?;
@@ -2553,7 +2570,13 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
     let mut changes = 0u64;
     for (label, text) in param_steps(&params) {
         writeln!(o, "{:W$}{text}", label)?;
-        changes = if matches!(label, "Append" | "Gene set") { changes + 1 } else { 0 };
+        changes = match label {
+            // the genes of `build --genes` are written before the archive has its name, and
+            // leave no catalogue behind
+            "Gene set" if text.starts_with("build ") => changes,
+            "Append" | "Gene set" => changes + 1,
+            _ => 0,
+        };
     }
     for (k, v) in &c.meta {
         writeln!(o, "{:W$}{k} = {v}", "Metadata")?;
@@ -2572,6 +2595,8 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
     }
     if representatives > 0 {
         writeln!(o, "{:W$}{} (--representatives selects them)", "", plural(representatives, "species representative", "species representatives"))?;
+    } else if c.marks_representatives {
+        writeln!(o, "{:W$}no species representatives: the archive marks them, and none of its genomes is one", "")?;
     }
     if largest.len() > 1 {
         let top: Vec<String> = largest.iter().take(3).map(|(n, t)| format!("{t} ({})", commas(*n))).collect();
@@ -3291,6 +3316,21 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         }
         (_, rows) => rows,
     };
+    if let (Some((set, _)), Some(rows)) = (&a.genes, &gene_rows) {
+        // the first genome that is new, or in the archive (one restored is neither)
+        let paths: HashMap<&str, &str> = fresh.iter().map(|g| (gcompress::catalog::normalize_accession(&g.accession), g.path.as_str())).collect();
+        let held = ar.catalog.accession_index();
+        let known = |r: &&gcompress::genes::GeneRow| {
+            let acc = gcompress::catalog::normalize_accession(&r.accession);
+            paths.contains_key(acc) || held.contains_key(acc)
+        };
+        if let Some(first) = rows.iter().find(known) {
+            check_first_genes(set, std::slice::from_ref(first), &a.gene_profile, a.gene_scores, &|acc| match paths.get(acc) {
+                Some(p) => gcompress::archive::read_genome_file(p),
+                None => ar.genome(acc),
+            })?;
+        }
+    }
     let order = a.order.as_ref().map(|p| read_order(p)).transpose()?;
     let representatives: std::collections::HashSet<String> =
         a.representatives.as_ref().map(|p| read_accessions(p)).transpose()?.unwrap_or_default().into_iter().collect();
