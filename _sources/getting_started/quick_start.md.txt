@@ -30,7 +30,8 @@ awk -F'\t' -v OFS='\t' 'BEGIN {print "accession", "path", "taxonomy"}
 ```
 
 These two commands work on any directory tree of files named as NCBI names them
-(`GCF_000005845.2_ASM584v2_genomic.fna.gz`).
+(`GCF_000005845.2_ASM584v2_genomic.fna.gz`). That includes GTDB's own package of species representatives,
+`gtdb_genomes_reps_r232.tar.gz` (179 GB). For archaea, add `ar53_taxonomy_r232.tsv.gz` to `taxonomy.tsv`.
 
 ## 3. Build the archive
 

@@ -10,7 +10,7 @@
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=03e43079" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
-      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=2972edf3" />
+      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=36ba0a80" />
 
   
     <link rel="canonical" href="https://cmc-aau.github.io/gCompress/using/metadata.html" />
@@ -64,9 +64,13 @@
 <li class="toctree-l1"><a class="reference internal" href="updating.html">Updating an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="checking.html">Checking an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="resources.html">Threads, memory and logging</a></li>
-<li class="toctree-l1"><a class="reference internal" href="python.html">Python module</a></li>
-<li class="toctree-l1"><a class="reference internal" href="rust.html">Rust library</a></li>
 <li class="toctree-l1"><a class="reference internal" href="commands.html">Command reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress as a Library</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../library/overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/python.html">Python module</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/rust.html">Rust crate</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">How gCompress Works</span></p>
 <ul>
@@ -149,6 +153,23 @@ are left out, with a warning.</p>
 <p><strong>Types</strong> are worked out from the values: integer, real, boolean, date (<code class="docutils literal notranslate"><span class="pre">YYYY-MM-DD</span></code>) or text. <code class="docutils literal notranslate"><span class="pre">table</span> <span class="pre">add</span></code> prints them, and
 <code class="docutils literal notranslate"><span class="pre">--types</span> <span class="pre">column=text</span></code> sets one. Empty cells, <code class="docutils literal notranslate"><span class="pre">NA</span></code>, <code class="docutils literal notranslate"><span class="pre">N/A</span></code>, <code class="docutils literal notranslate"><span class="pre">none</span></code> and <code class="docutils literal notranslate"><span class="pre">null</span></code> are missing values; <code class="docutils literal notranslate"><span class="pre">--null</span> <span class="pre">unknown</span></code> adds
 another spelling.</p>
+<section id="details">
+<h3>Details<a class="headerlink" href="#details" title="Link to this heading"></a></h3>
+<ul class="simple">
+<li><p><strong>Numbers</strong> come back as they were written if all values of a column have the same number of decimals, else in their shortest
+form: <code class="docutils literal notranslate"><span class="pre">1.10</span></code> in a column with <code class="docutils literal notranslate"><span class="pre">1.9</span></code> becomes <code class="docutils literal notranslate"><span class="pre">1.1</span></code>. A warning names such columns, and <code class="docutils literal notranslate"><span class="pre">--types</span> <span class="pre">version=text</span></code> keeps them as they
+are. A column stays text if a number in it has more than about 15 digits or a leading <code class="docutils literal notranslate"><span class="pre">+</span></code>.</p></li>
+<li><p><strong>Booleans</strong> are <code class="docutils literal notranslate"><span class="pre">t</span></code>/<code class="docutils literal notranslate"><span class="pre">f</span></code>, <code class="docutils literal notranslate"><span class="pre">true</span></code>/<code class="docutils literal notranslate"><span class="pre">false</span></code> or <code class="docutils literal notranslate"><span class="pre">yes</span></code>/<code class="docutils literal notranslate"><span class="pre">no</span></code>. They keep their spelling in exports, and are 1 and 0 in SQL:
+<code class="docutils literal notranslate"><span class="pre">--where</span> <span class="pre">gtdb_representative</span></code>, not <code class="docutils literal notranslate"><span class="pre">gtdb_representative</span> <span class="pre">=</span> <span class="pre">'t'</span></code>, which is an error.</p></li>
+<li><p><strong>A name used twice</strong> in a file is an error, and so is adding a table that is there already, without <code class="docutils literal notranslate"><span class="pre">--replace</span></code> or <code class="docutils literal notranslate"><span class="pre">--merge</span></code>.</p></li>
+<li><p><strong><code class="docutils literal notranslate"><span class="pre">--merge</span></code></strong> replaces values also with empty cells of the new file. A column keeps its type, except that integers become real
+numbers if a new value is one. Any other value that does not fit is refused with its file and line, and nothing is written;
+<code class="docutils literal notranslate"><span class="pre">--types</span> <span class="pre">column=text</span></code> makes the column text.</p></li>
+<li><p><strong>Genomes that are removed</strong> from the archive are hidden from the table too, and come back with it if they are restored. Tables
+are not changed by <code class="docutils literal notranslate"><span class="pre">append</span></code>, so bring them up to a new release yourself. <code class="docutils literal notranslate"><span class="pre">subset</span></code> and <code class="docutils literal notranslate"><span class="pre">compact</span></code> keep the rows of the genomes
+they keep.</p></li>
+</ul>
+</section>
 </section>
 <section id="selecting-genomes">
 <h2>Selecting genomes<a class="headerlink" href="#selecting-genomes" title="Link to this heading"></a></h2>
@@ -185,7 +206,12 @@ gcompress<span class="w"> </span>list<span class="w"> </span>collection.gcz<span
 <li><p><code class="docutils literal notranslate"><span class="pre">order</span></code> and <code class="docutils literal notranslate"><span class="pre">index</span></code> are words of SQL. Write the columns as <code class="docutils literal notranslate"><span class="pre">&quot;order&quot;</span></code> and <code class="docutils literal notranslate"><span class="pre">&quot;index&quot;</span></code>.</p></li>
 <li><p>Text goes in single quotes. Double quotes are for names only.</p></li>
 <li><p>Queries can only read. They cannot write files or change the archive.</p></li>
+<li><p>Sorts and temporary tables are held in memory, within <code class="docutils literal notranslate"><span class="pre">--max-memory</span></code>. <code class="docutils literal notranslate"><span class="pre">sql</span> <span class="pre">--timeout</span> <span class="pre">SECONDS</span></code> stops a query that takes too
+long.</p></li>
+<li><p>A query that finds nothing because of a prefix, or because it read another column of the same name, says so.</p></li>
 </ul>
+<p>Only the columns that a query names are read. On GTDB R232, with a table of 113 columns, <code class="docutils literal notranslate"><span class="pre">--where</span></code> takes about half a second, and a
+window function over every genome 2.5 s.</p>
 <section id="columns-with-the-same-name">
 <h3>Columns with the same name<a class="headerlink" href="#columns-with-the-same-name" title="Link to this heading"></a></h3>
 <p>In <code class="docutils literal notranslate"><span class="pre">genomes</span></code>, a name can stand for one column only. A table’s column that has the name of one of the archive’s own

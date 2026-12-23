@@ -24,7 +24,14 @@ gcompress extract collection.gcz --genome GCF_000005845.2 -c > ecoli.fna   # one
 The same options work for `list`, `taxa` and `subset`. `--where` and `--sql` are described in [](metadata.md).
 
 A taxon is matched exactly: `s__Helicobacter pylori` does not select `s__Helicobacter pylori_C`. If a name is not found,
-the message suggests what may have been meant, everything else is still extracted, and the exit status is 1.
+the message suggests what may have been meant (another version of the accession, its GenBank or RefSeq twin, a taxon in
+another case), everything else is still extracted, and the exit status is 1.
+
+### Lists of genomes
+
+`--list`, `--remove`, `--order` and `--representatives` read files with one name per line, in the first column if there are
+several, separated by tabs. Blank lines, lines that start with `#` and a header row whose first column is `accession` are
+skipped. `--list` and `--regions` also read a pipe, such as the shell's `<(...)`.
 
 ## Writing files
 
@@ -38,7 +45,14 @@ the message suggests what may have been meant, everything else is still extracte
 | `--verify` | checks each genome against its MD5 before writing it |
 | `--keep-going` | writes what it can from a damaged archive, and reports the rest |
 
-A file with its final name is always complete: each is written under a temporary name and then renamed.
+`--gzip` writes most genomes with an encoder made for DNA, which usually gives smaller files than zlib and costs little time. The
+level counts for gene files, and for genomes in very many contigs.
+
+A file with its final name is always complete: each is written under a temporary name and then renamed. If the directory has
+files already, a warning says that those of the same names are replaced.
+
+With `--nested`, the last directory holds the versions of one assembly, and no directory has more than a thousand entries.
+Names that are not NCBI accessions stay at the top. With `--tar`, the members get the same paths.
 
 ## Streaming
 
@@ -53,7 +67,8 @@ A file with its final name is always complete: each is written under a temporary
 
 `--tag-headers`
 : puts the genome's name in front of every sequence name, for tools that read FASTA. `>NC_000913.3 ...` becomes
-  `>GCF_000005845.2|NC_000913.3 ...`.
+  `>GCF_000005845.2|NC_000913.3 ...`. `--tag-headers=SEP` uses another separator than `|`. The output is then no longer the
+  stored file byte for byte.
 
 From Python, without files in between:
 
@@ -67,8 +82,8 @@ if p.wait() != 0:
     raise RuntimeError("gcompress failed")
 ```
 
-If a genome cannot be decoded, the stream ends in a way that makes `tar` fail, so that some of the genomes are never
-taken for all of them. The [Python module](python.md) does the same without a second program.
+If a genome cannot be decoded, the stream ends with an incomplete member named `EXTRACT_FAILED`. That makes `tar` fail, so that
+some of the genomes are never taken for all of them. The [Python module](../library/python.md) does the same without a second program.
 
 ## Contigs and regions
 
@@ -78,7 +93,9 @@ gcompress extract collection.gcz --region GCF_000005845.2:NC_000913.3:1000001-10
 gcompress extract collection.gcz --regions regions.txt --tag-headers                    # many, one per line
 ```
 
-Positions count from 1, and both ends are included. The output keeps the order asked for. A region takes about as long
+Positions count from 1, and both ends are included. A whole contig is written as it is in the file. A part has the header
+`>CONTIG:FROM-TO` and the line width of the file. The output keeps the order asked for. A region that cannot be found is
+reported, the others are written, and the exit status is 1. A region takes about as long
 as its genome, since the sequence before it has to be decoded either way.
 
 ## Speed

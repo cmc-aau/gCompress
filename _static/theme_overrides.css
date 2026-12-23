@@ -8,7 +8,8 @@ a, a:visited { color: var(--gc-main); }
 .wy-side-nav-search, .wy-nav-top { background: var(--gc-main); }
 .wy-side-nav-search > a, .wy-side-nav-search > a:visited, .wy-nav-top a, .wy-nav-top a:visited { color: #fff; }
 .wy-side-nav-search input[type=text] { border-color: var(--gc-dark); }
-.wy-menu-vertical header, .wy-menu-vertical p.caption { color: #7fc3de; }
+/* Section headings as they are written, not in capitals */
+.wy-menu-vertical header, .wy-menu-vertical p.caption { color: #7fc3de; text-transform: none; font-size: 100%; }
 
 /* Table cells wrap instead of running off the page */
 .wy-table-responsive table td, .wy-table-responsive table th { white-space: normal; }

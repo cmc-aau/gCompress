@@ -10,7 +10,7 @@
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=03e43079" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
-      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=2972edf3" />
+      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=36ba0a80" />
 
   
     <link rel="canonical" href="https://cmc-aau.github.io/gCompress/using/resources.html" />
@@ -23,7 +23,7 @@
       <script src="../_static/copybutton.js?v=f281be69"></script>
     <script src="../_static/js/theme.js"></script>
     <link rel="search" title="Search" href="../search.html" />
-    <link rel="next" title="Python module" href="python.html" />
+    <link rel="next" title="Command reference" href="commands.html" />
     <link rel="prev" title="Checking an archive" href="checking.html" /> 
 </head>
 
@@ -64,9 +64,13 @@
 <li class="toctree-l1"><a class="reference internal" href="updating.html">Updating an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="checking.html">Checking an archive</a></li>
 <li class="toctree-l1 current"><a class="current reference internal" href="#">Threads, memory and logging</a></li>
-<li class="toctree-l1"><a class="reference internal" href="python.html">Python module</a></li>
-<li class="toctree-l1"><a class="reference internal" href="rust.html">Rust library</a></li>
 <li class="toctree-l1"><a class="reference internal" href="commands.html">Command reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress as a Library</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../library/overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/python.html">Python module</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/rust.html">Rust crate</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">How gCompress Works</span></p>
 <ul>
@@ -143,6 +147,8 @@ bases needs 5 to 7 GB.</p></li>
 <p>gCompress estimates this for each pack, and starts a pack only while the packs in progress fit in the budget. The memory
 available is what is free on the machine, or what is left under the limit of a Slurm job or systemd unit, if that is less.
 On macOS it is half of the memory installed. A pack that is over the budget by itself still runs, alone.</p>
+<p>Packs that refer to the same pack are decoded together, or a few at a time where that would take too much. Verifying and adding
+genes take much longer per genome than decoding, so only a few packs are open at once: 4, and one more for every ten threads.</p>
 <p>The budget is a plan and not a hard limit, so leave some room when a job is stopped for using too much.</p>
 <p>To build with less memory, lower <code class="docutils literal notranslate"><span class="pre">--max-memory</span></code>, or <code class="docutils literal notranslate"><span class="pre">--threads</span></code>, or <code class="docutils literal notranslate"><span class="pre">--max-pack-bases</span></code>.</p>
 </section>
@@ -173,7 +179,7 @@ cannot be understood gives <code class="docutils literal notranslate"><span clas
           </div>
           <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
         <a href="checking.html" class="btn btn-neutral float-left" title="Checking an archive" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
-        <a href="python.html" class="btn btn-neutral float-right" title="Python module" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+        <a href="commands.html" class="btn btn-neutral float-right" title="Command reference" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
     </div>
 
   <hr/>

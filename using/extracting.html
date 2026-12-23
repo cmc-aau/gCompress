@@ -10,7 +10,7 @@
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=03e43079" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
-      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=2972edf3" />
+      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=36ba0a80" />
 
   
     <link rel="canonical" href="https://cmc-aau.github.io/gCompress/using/extracting.html" />
@@ -64,9 +64,13 @@
 <li class="toctree-l1"><a class="reference internal" href="updating.html">Updating an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="checking.html">Checking an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="resources.html">Threads, memory and logging</a></li>
-<li class="toctree-l1"><a class="reference internal" href="python.html">Python module</a></li>
-<li class="toctree-l1"><a class="reference internal" href="rust.html">Rust library</a></li>
 <li class="toctree-l1"><a class="reference internal" href="commands.html">Command reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress as a Library</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../library/overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/python.html">Python module</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/rust.html">Rust crate</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">How gCompress Works</span></p>
 <ul>
@@ -150,7 +154,14 @@ gcompress<span class="w"> </span>extract<span class="w"> </span>collection.gcz<s
 </table>
 <p>The same options work for <code class="docutils literal notranslate"><span class="pre">list</span></code>, <code class="docutils literal notranslate"><span class="pre">taxa</span></code> and <code class="docutils literal notranslate"><span class="pre">subset</span></code>. <code class="docutils literal notranslate"><span class="pre">--where</span></code> and <code class="docutils literal notranslate"><span class="pre">--sql</span></code> are described in <a class="reference internal" href="metadata.html"><span class="std std-doc">Metadata and SQL</span></a>.</p>
 <p>A taxon is matched exactly: <code class="docutils literal notranslate"><span class="pre">s__Helicobacter</span> <span class="pre">pylori</span></code> does not select <code class="docutils literal notranslate"><span class="pre">s__Helicobacter</span> <span class="pre">pylori_C</span></code>. If a name is not found,
-the message suggests what may have been meant, everything else is still extracted, and the exit status is 1.</p>
+the message suggests what may have been meant (another version of the accession, its GenBank or RefSeq twin, a taxon in
+another case), everything else is still extracted, and the exit status is 1.</p>
+<section id="lists-of-genomes">
+<h3>Lists of genomes<a class="headerlink" href="#lists-of-genomes" title="Link to this heading"></a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">--list</span></code>, <code class="docutils literal notranslate"><span class="pre">--remove</span></code>, <code class="docutils literal notranslate"><span class="pre">--order</span></code> and <code class="docutils literal notranslate"><span class="pre">--representatives</span></code> read files with one name per line, in the first column if there are
+several, separated by tabs. Blank lines, lines that start with <code class="docutils literal notranslate"><span class="pre">#</span></code> and a header row whose first column is <code class="docutils literal notranslate"><span class="pre">accession</span></code> are
+skipped. <code class="docutils literal notranslate"><span class="pre">--list</span></code> and <code class="docutils literal notranslate"><span class="pre">--regions</span></code> also read a pipe, such as the shell’s <code class="docutils literal notranslate"><span class="pre">&lt;(...)</span></code>.</p>
+</section>
 </section>
 <section id="writing-files">
 <h2>Writing files<a class="headerlink" href="#writing-files" title="Link to this heading"></a></h2>
@@ -179,7 +190,12 @@ the message suggests what may have been meant, everything else is still extracte
 </tr>
 </tbody>
 </table>
-<p>A file with its final name is always complete: each is written under a temporary name and then renamed.</p>
+<p><code class="docutils literal notranslate"><span class="pre">--gzip</span></code> writes most genomes with an encoder made for DNA, which usually gives smaller files than zlib and costs little time. The
+level counts for gene files, and for genomes in very many contigs.</p>
+<p>A file with its final name is always complete: each is written under a temporary name and then renamed. If the directory has
+files already, a warning says that those of the same names are replaced.</p>
+<p>With <code class="docutils literal notranslate"><span class="pre">--nested</span></code>, the last directory holds the versions of one assembly, and no directory has more than a thousand entries.
+Names that are not NCBI accessions stay at the top. With <code class="docutils literal notranslate"><span class="pre">--tar</span></code>, the members get the same paths.</p>
 </section>
 <section id="streaming">
 <h2>Streaming<a class="headerlink" href="#streaming" title="Link to this heading"></a></h2>
@@ -191,7 +207,8 @@ the message suggests what may have been meant, everything else is still extracte
 </div>
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">--tag-headers</span></code></dt><dd><p>puts the genome’s name in front of every sequence name, for tools that read FASTA. <code class="docutils literal notranslate"><span class="pre">&gt;NC_000913.3</span> <span class="pre">...</span></code> becomes
-<code class="docutils literal notranslate"><span class="pre">&gt;GCF_000005845.2|NC_000913.3</span> <span class="pre">...</span></code>.</p>
+<code class="docutils literal notranslate"><span class="pre">&gt;GCF_000005845.2|NC_000913.3</span> <span class="pre">...</span></code>. <code class="docutils literal notranslate"><span class="pre">--tag-headers=SEP</span></code> uses another separator than <code class="docutils literal notranslate"><span class="pre">|</span></code>. The output is then no longer the
+stored file byte for byte.</p>
 </dd>
 </dl>
 <p>From Python, without files in between:</p>
@@ -204,8 +221,8 @@ the message suggests what may have been meant, everything else is still extracte
     <span class="k">raise</span> <span class="ne">RuntimeError</span><span class="p">(</span><span class="s2">"gcompress failed"</span><span class="p">)</span>
 </pre></div>
 </div>
-<p>If a genome cannot be decoded, the stream ends in a way that makes <code class="docutils literal notranslate"><span class="pre">tar</span></code> fail, so that some of the genomes are never
-taken for all of them. The <a class="reference internal" href="python.html"><span class="std std-doc">Python module</span></a> does the same without a second program.</p>
+<p>If a genome cannot be decoded, the stream ends with an incomplete member named <code class="docutils literal notranslate"><span class="pre">EXTRACT_FAILED</span></code>. That makes <code class="docutils literal notranslate"><span class="pre">tar</span></code> fail, so that
+some of the genomes are never taken for all of them. The <a class="reference internal" href="../library/python.html"><span class="std std-doc">Python module</span></a> does the same without a second program.</p>
 </section>
 <section id="contigs-and-regions">
 <h2>Contigs and regions<a class="headerlink" href="#contigs-and-regions" title="Link to this heading"></a></h2>
@@ -214,7 +231,9 @@ gcompress<span class="w"> </span>extract<span class="w"> </span>collection.gcz<s
 gcompress<span class="w"> </span>extract<span class="w"> </span>collection.gcz<span class="w"> </span>--regions<span class="w"> </span>regions.txt<span class="w"> </span>--tag-headers<span class="w">                    </span><span class="c1"># many, one per line</span>
 </pre></div>
 </div>
-<p>Positions count from 1, and both ends are included. The output keeps the order asked for. A region takes about as long
+<p>Positions count from 1, and both ends are included. A whole contig is written as it is in the file. A part has the header
+<code class="docutils literal notranslate"><span class="pre">&gt;CONTIG:FROM-TO</span></code> and the line width of the file. The output keeps the order asked for. A region that cannot be found is
+reported, the others are written, and the exit status is 1. A region takes about as long
 as its genome, since the sequence before it has to be decoded either way.</p>
 </section>
 <section id="speed">

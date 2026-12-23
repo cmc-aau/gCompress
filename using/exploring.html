@@ -10,7 +10,7 @@
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=03e43079" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
-      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=2972edf3" />
+      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=36ba0a80" />
 
   
     <link rel="canonical" href="https://cmc-aau.github.io/gCompress/using/exploring.html" />
@@ -64,9 +64,13 @@
 <li class="toctree-l1"><a class="reference internal" href="updating.html">Updating an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="checking.html">Checking an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="resources.html">Threads, memory and logging</a></li>
-<li class="toctree-l1"><a class="reference internal" href="python.html">Python module</a></li>
-<li class="toctree-l1"><a class="reference internal" href="rust.html">Rust library</a></li>
 <li class="toctree-l1"><a class="reference internal" href="commands.html">Command reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress as a Library</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../library/overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/python.html">Python module</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/rust.html">Rust crate</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">How gCompress Works</span></p>
 <ul>
@@ -134,6 +138,39 @@
 </tbody>
 </table>
 <p>None of them decodes sequence. <code class="docutils literal notranslate"><span class="pre">info</span></code> takes 0.4 s for all of GTDB R232.</p>
+<section id="info">
+<h2>info<a class="headerlink" href="#info" title="Link to this heading"></a></h2>
+<p>For all of GTDB R232, with genes:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>Archive        r232_reps.gcz
+Created        2026-12-19T05:50:32Z, by gcompress 0.1.0 (container v3, catalogue v6)
+...
+Genomes        901,341 (Archaea 22,343, Bacteria 878,998)
+Taxa           2 domains, 197 phyla, 645 classes, 2,351 orders, 6,747 families, 37,503 genera, 199,923 species
+               199,923 representative genomes (--representatives selects them)
+Largest        s__Escherichia coli (36,408), s__Klebsiella pneumoniae (28,487), s__Salmonella enterica (21,527)
+Sequence       3.23 Tbp (128,195,961 contigs)
+FASTA          3.28 TB
+Archive        135.88 GB (24.2x smaller, 0.337 bits per base, 150.75 kB per genome)
+Genes          prodigal: 901,340 genomes of 901,341, 3,040,851,745 genes, 2.87 GB (0.95 bytes per gene), ...
+
+Packs          8,946 (median 13.54 MB, largest 43.11 MB)
+  one lineage  2,032 packs, 452,813 genomes, 1.86 TB -&gt; 12.23 GB (152.1x)
+  pooled       6,914 packs, 448,528 genomes, 1.42 TB -&gt; 120.69 GB (11.8x)
+
+Unused         55.85 MB (0.04% of the archive); `gcompress compact` reclaims it (55.85 MB)
+  catalogues   55.85 MB of earlier catalogues, from 2 changes
+</pre></div>
+</div>
+<ul class="simple">
+<li><p><strong>Archive</strong> includes tables, genes and unused space.</p></li>
+<li><p><strong>Packs</strong> are the groups in which genomes are <a class="reference internal" href="../how_it_works/compression.html"><span class="std std-doc">compressed together</span></a>: <em>one lineage</em> for packs
+of a single species, <em>pooled</em> for those of several.</p></li>
+<li><p><strong>Unused</strong> is what updates left behind: earlier catalogues, replaced tables, and removed genomes. The share of removed genomes
+in packs that still hold others is an estimate, and only a new build reclaims it.</p></li>
+</ul>
+<p>After an update, <code class="docutils literal notranslate"><span class="pre">info</span></code> also has a line per change, the number of packs that refer to another pack, and whether an interrupted
+change left something at the end of the file.</p>
+</section>
 <section id="list">
 <h2>list<a class="headerlink" href="#list" title="Link to this heading"></a></h2>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gcompress<span class="w"> </span>list<span class="w"> </span>collection.gcz<span class="w"> </span>--taxon<span class="w"> </span>g__Escherichia<span class="w">                               </span><span class="c1"># names, one per line</span>
@@ -182,6 +219,8 @@ gcompress<span class="w"> </span>list<span class="w"> </span>collection.gcz<span
 </tr>
 </tbody>
 </table>
+<p><code class="docutils literal notranslate"><span class="pre">--long</span></code> is short for <code class="docutils literal notranslate"><span class="pre">--columns</span> <span class="pre">accession,pack,fasta_bytes,contigs,bases,taxonomy</span></code>. <code class="docutils literal notranslate"><span class="pre">--contigs</span></code> reads only the start of each
+pack: the 128 million contigs of GTDB R232 take 15 s.</p>
 <p>The columns of the archive’s own <a class="reference internal" href="metadata.html"><span class="std std-doc">tables</span></a> can be named as well. <code class="docutils literal notranslate"><span class="pre">gcompress</span> <span class="pre">table</span> <span class="pre">schema</span> <span class="pre">ARCHIVE</span> <span class="pre">genomes</span></code>
 lists every column there is.</p>
 </section>
@@ -192,7 +231,13 @@ gcompress<span class="w"> </span>taxa<span class="w"> </span>collection.gcz<span
 gcompress<span class="w"> </span>taxa<span class="w"> </span>collection.gcz<span class="w"> </span>-r<span class="w"> </span>species<span class="w"> </span>--taxon<span class="w"> </span>f__Enterobacteriaceae
 </pre></div>
 </div>
-<p><code class="docutils literal notranslate"><span class="pre">-r</span></code> takes the name of a rank, the letter of its prefix, or its place in the lineage, counted from 1.</p>
+<p><code class="docutils literal notranslate"><span class="pre">-r</span></code> takes the name of a rank, the letter of its prefix, or its place in the lineage, counted from 1. <code class="docutils literal notranslate"><span class="pre">taxa</span></code> takes the
+selections of <code class="docutils literal notranslate"><span class="pre">extract</span></code> too, to count the genomes of each taxon among those selected.</p>
+</section>
+<section id="stats">
+<h2>stats<a class="headerlink" href="#stats" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">stats</span></code> prints a key and a value per line, separated by a tab: the sizes of each stream, of tables and genes, unused space, and
+all settings of the build. <code class="docutils literal notranslate"><span class="pre">stats</span> <span class="pre">--packs</span></code> prints a table of the packs.</p>
 </section>
 </section>
 

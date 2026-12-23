@@ -35,6 +35,16 @@ gcompress extract collection.gcz --taxon g__Escherichia -O escherichia/
 New here? [Install gCompress](getting_started/installing.md), then follow the
 [quick start](getting_started/quick_start.md), which takes 25 genomes from download to archive.
 
+Writing a program? gCompress is also a [Rust and Python library](library/overview.md):
+
+```python
+import gcompress
+
+ar = gcompress.Archive("collection.gcz")
+for accession, taxonomy, fasta in ar.genomes(taxon="g__Escherichia"):
+    ...
+```
+
 ```{toctree}
 :caption: Getting Started
 :hidden:
@@ -58,9 +68,16 @@ using/genes
 using/updating
 using/checking
 using/resources
-using/python
-using/rust
 using/commands
+```
+
+```{toctree}
+:caption: Using gCompress as a Library
+:hidden:
+
+library/overview
+library/python
+library/rust
 ```
 
 ```{toctree}

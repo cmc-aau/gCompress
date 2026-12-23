@@ -10,7 +10,7 @@
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=03e43079" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
-      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=2972edf3" />
+      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=36ba0a80" />
 
   
     <link rel="canonical" href="https://cmc-aau.github.io/gCompress/getting_started/installing.html" />
@@ -64,9 +64,13 @@
 <li class="toctree-l1"><a class="reference internal" href="../using/updating.html">Updating an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../using/checking.html">Checking an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../using/resources.html">Threads, memory and logging</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../using/python.html">Python module</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../using/rust.html">Rust library</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../using/commands.html">Command reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress as a Library</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../library/overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/python.html">Python module</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/rust.html">Rust crate</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">How gCompress Works</span></p>
 <ul>
@@ -139,6 +143,7 @@ cargo<span class="w"> </span>build<span class="w"> </span>--release
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gcompress<span class="w"> </span>--version
 </pre></div>
 </div>
+<p><code class="docutils literal notranslate"><span class="pre">--no-default-features</span> <span class="pre">--features</span> <span class="pre">cli</span></code> leaves out SQLite, and with it <code class="docutils literal notranslate"><span class="pre">--where</span></code>, <code class="docutils literal notranslate"><span class="pre">--sql</span></code> and <code class="docutils literal notranslate"><span class="pre">sql</span></code>.</p>
 </section>
 <section id="tab-completion">
 <h2>Tab completion<a class="headerlink" href="#tab-completion" title="Link to this heading"></a></h2>
@@ -147,10 +152,11 @@ cargo<span class="w"> </span>build<span class="w"> </span>--release
 </pre></div>
 </div>
 </section>
-<section id="python-module">
-<h2>Python module<a class="headerlink" href="#python-module" title="Link to this heading"></a></h2>
-<p>The <a class="reference internal" href="../using/python.html"><span class="std std-doc">Python module</span></a> is built from the same repository, and needs the same Rust toolchain:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span>./gcompress/python<span class="w">      </span><span class="c1"># from the top of the repository</span>
+<section id="libraries">
+<h2>Libraries<a class="headerlink" href="#libraries" title="Link to this heading"></a></h2>
+<p>Programs can read archives through a <a class="reference internal" href="../library/overview.html"><span class="std std-doc">Python module or a Rust crate</span></a>. The Python module is
+installed on its own, and needs the same Rust toolchain:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span><span class="s2">"gcompress @ git+https://github.com/cmc-aau/gCompress.git#subdirectory=gcompress/python"</span>
 </pre></div>
 </div>
 </section>

@@ -8,6 +8,10 @@ gcompress build -g genomes.tsv -o collection.gcz --verify
 writes the archive. The archive appears under its name only when it is complete. An existing archive is not replaced
 without `--force`.
 
+Every input file is checked before it is needed: a file that is missing or cannot be read stops the build, and the message
+lists all of them. FASTA files may be plain, gzip or zstd, which is recognised by their contents and not their names. bzip2 and
+xz are not supported.
+
 | Option | Does |
 |---|---|
 | `--verify` | decodes each pack right after encoding it, and compares every genome with its input |
@@ -20,8 +24,8 @@ without `--force`.
 | `--table NAME=FILE` | stores a [table of metadata](metadata.md) |
 | `--genes SET=FILE` | stores [genes](genes.md) |
 
-With `--keep-going`, the genomes left out are listed in `OUTPUT.failed.tsv`, in the format of the genome table, and the
-exit status is 1. Once their files are repaired, `gcompress append OUTPUT -g OUTPUT.failed.tsv` adds them.
+With `--keep-going`, a pack is stored without the genomes that cannot be read. They are listed in `OUTPUT.failed.tsv`, in the
+format of the genome table, and the exit status is 1. Once their files are repaired, `gcompress append OUTPUT -g OUTPUT.failed.tsv` adds them.
 
 ## Ordering genomes
 
@@ -81,5 +85,10 @@ The defaults suit large collections with a taxonomy. These options trade size fo
 | `--min-pack-bases` | 200,000,000 | Groups smaller than this are pooled with their neighbours. A smaller value reads single genomes faster and compresses less |
 | `--anchors N` | 0 (off) | Genomes refer only to the first N genomes of their pack, so one is read without the genomes in between. Packs of one species become much larger |
 | `--seq-codec zstd` | `gseq` | Compresses sequence with zstd: faster, and about 45% larger |
+
+Sequence decodes at about 110 MB/s per thread from packs of many species, and at several hundred MB/s from packs of one.
+
+A pack holds fewer than 2^32 bases, so `--max-pack-bases` goes up to 4,000,000,000, and a single genome of more than 4.29 billion
+bases cannot be stored.
 
 What these do is explained in [](../how_it_works/compression.md).

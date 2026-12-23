@@ -20,6 +20,9 @@ gCompress estimates this for each pack, and starts a pack only while the packs i
 available is what is free on the machine, or what is left under the limit of a Slurm job or systemd unit, if that is less.
 On macOS it is half of the memory installed. A pack that is over the budget by itself still runs, alone.
 
+Packs that refer to the same pack are decoded together, or a few at a time where that would take too much. Verifying and adding
+genes take much longer per genome than decoding, so only a few packs are open at once: 4, and one more for every ten threads.
+
 The budget is a plan and not a hard limit, so leave some room when a job is stopped for using too much.
 
 To build with less memory, lower `--max-memory`, or `--threads`, or `--max-pack-bases`.

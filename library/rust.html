@@ -1,0 +1,332 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Rust crate &mdash; gCompress documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=03e43079" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
+      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=36ba0a80" />
+
+  
+    <link rel="canonical" href="https://cmc-aau.github.io/gCompress/library/rust.html" />
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=01f34227"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+      <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
+      <script src="../_static/copybutton.js?v=f281be69"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="File format" href="../how_it_works/file_format.html" />
+    <link rel="prev" title="Python module" href="python.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            gCompress
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../index.html">Home</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../getting_started/installing.html">Installing gCompress</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../getting_started/quick_start.html">Quick start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../getting_started/your_genomes.html">Your own genomes</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../using/building.html">Building an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/extracting.html">Extracting genomes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/exploring.html">Looking into an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/taxonomy.html">Names, taxonomy and ranks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/metadata.html">Metadata and SQL</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/genes.html">Genes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/updating.html">Updating an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/checking.html">Checking an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/resources.html">Threads, memory and logging</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/commands.html">Command reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress as a Library</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="python.html">Python module</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Rust crate</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">How gCompress Works</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../how_it_works/file_format.html">File format</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../how_it_works/compression.html">Compression methodology</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Validation</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../validation.html">Validation</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">About</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../about/about.html">About gCompress</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/changelog.html">Changelog</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">gCompress</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content style-external-links">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Rust crate</li>
+      <li class="wy-breadcrumbs-aside">
+              <a href="https://github.com/cmc-aau/gCompress/blob/main/docs/src/library/rust.md" class="fa fa-github"> Edit on GitHub</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="rust-crate">
+<h1>Rust crate<a class="headerlink" href="#rust-crate" title="Link to this heading"></a></h1>
+<p>The crate reads, builds and changes archives. The command-line tool is a layer over it.</p>
+<section id="adding-it">
+<h2>Adding it<a class="headerlink" href="#adding-it" title="Link to this heading"></a></h2>
+<p>The crate is not on crates.io yet, so depend on the repository:</p>
+<div class="highlight-toml notranslate"><div class="highlight"><pre><span></span><span class="k">[dependencies]</span>
+<span class="n">gcompress</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">git</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">"https://github.com/cmc-aau/gCompress"</span><span class="p">,</span><span class="w"> </span><span class="n">default-features</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="kc">false</span><span class="p">,</span><span class="w"> </span><span class="n">features</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"sql"</span><span class="p">]</span><span class="w"> </span><span class="p">}</span>
+<span class="n">anyhow</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"1"</span>
+</pre></div>
+</div>
+<p>It needs Rust 1.91 or later and a C compiler. The features are:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Feature</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Adds</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">sql</span></code></p></td>
+<td><p>yes</p></td>
+<td><p>queries and <code class="docutils literal notranslate"><span class="pre">where</span></code> expressions; compiles SQLite in</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">cli</span></code></p></td>
+<td><p>yes</p></td>
+<td><p>the command-line tool, which a library has no use for</p></td>
+</tr>
+</tbody>
+</table>
+<p>Errors are <a class="reference external" href="https://docs.rs/anyhow"><code class="docutils literal notranslate"><span class="pre">anyhow::Error</span></code></a>. The interface may change between 0.x releases, so pin a revision with
+<code class="docutils literal notranslate"><span class="pre">rev</span> <span class="pre">=</span> <span class="pre">&quot;...&quot;</span></code>.</p>
+</section>
+<section id="opening-an-archive">
+<h2>Opening an archive<a class="headerlink" href="#opening-an-archive" title="Link to this heading"></a></h2>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="k">use</span><span class="w"> </span><span class="n">gcompress</span><span class="p">::</span><span class="n">archive</span><span class="p">::</span><span class="n">Archive</span><span class="p">;</span>
+<span class="k">use</span><span class="w"> </span><span class="n">std</span><span class="p">::</span><span class="n">sync</span><span class="p">::</span><span class="n">Arc</span><span class="p">;</span>
+
+<span class="kd">let</span><span class="w"> </span><span class="n">ar</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Arc</span><span class="p">::</span><span class="n">new</span><span class="p">(</span><span class="n">Archive</span><span class="p">::</span><span class="n">open</span><span class="p">(</span><span class="s">"collection.gcz"</span><span class="p">.</span><span class="n">as_ref</span><span class="p">())</span><span class="o">?</span><span class="p">);</span>
+<span class="fm">println!</span><span class="p">(</span><span class="s">"{} genomes in {} packs"</span><span class="p">,</span><span class="w"> </span><span class="n">ar</span><span class="p">.</span><span class="n">catalog</span><span class="p">.</span><span class="n">genomes</span><span class="p">.</span><span class="n">len</span><span class="p">(),</span><span class="w"> </span><span class="n">ar</span><span class="p">.</span><span class="n">catalog</span><span class="p">.</span><span class="n">packs</span><span class="p">.</span><span class="n">len</span><span class="p">());</span>
+</pre></div>
+</div>
+<p>The catalogue is read when the archive is opened, and is public: <code class="docutils literal notranslate"><span class="pre">ar.catalog.genomes</span></code> has the name, size, number of contigs and
+MD5 of every genome, and <code class="docutils literal notranslate"><span class="pre">ar.catalog.taxa</span></code> the lineages.</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="k">for</span><span class="w"> </span><span class="n">g</span><span class="w"> </span><span class="k">in</span><span class="w"> </span><span class="o">&amp;</span><span class="n">ar</span><span class="p">.</span><span class="n">catalog</span><span class="p">.</span><span class="n">genomes</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">lineage</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">&amp;</span><span class="n">ar</span><span class="p">.</span><span class="n">catalog</span><span class="p">.</span><span class="n">taxa</span><span class="p">[</span><span class="n">g</span><span class="p">.</span><span class="n">taxon</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="kt">usize</span><span class="p">];</span>
+<span class="w">    </span><span class="fm">println!</span><span class="p">(</span><span class="s">"{}</span><span class="se">\t</span><span class="s">{lineage}</span><span class="se">\t</span><span class="s">{} bases in {} contigs"</span><span class="p">,</span><span class="w"> </span><span class="n">g</span><span class="p">.</span><span class="n">accession</span><span class="p">,</span><span class="w"> </span><span class="n">g</span><span class="p">.</span><span class="n">seq_len</span><span class="p">,</span><span class="w"> </span><span class="n">g</span><span class="p">.</span><span class="n">n_records</span><span class="p">);</span>
+<span class="p">}</span>
+</pre></div>
+</div>
+</section>
+<section id="choosing-genomes">
+<h2>Choosing genomes<a class="headerlink" href="#choosing-genomes" title="Link to this heading"></a></h2>
+<p>A genome is known by its place in the catalogue, a <code class="docutils literal notranslate"><span class="pre">u32</span></code> id. These give ids:</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="kd">let</span><span class="w"> </span><span class="n">taxon</span><span class="p">:</span><span class="w"> </span><span class="nb">Vec</span><span class="o">&lt;</span><span class="kt">u32</span><span class="o">&gt;</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ar</span><span class="p">.</span><span class="n">ids_in_taxon</span><span class="p">(</span><span class="s">"g__Escherichia"</span><span class="p">);</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">all</span><span class="p">:</span><span class="w"> </span><span class="nb">Vec</span><span class="o">&lt;</span><span class="kt">u32</span><span class="o">&gt;</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">(</span><span class="mi">0</span><span class="o">..</span><span class="n">ar</span><span class="p">.</span><span class="n">catalog</span><span class="p">.</span><span class="n">genomes</span><span class="p">.</span><span class="n">len</span><span class="p">()</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="kt">u32</span><span class="p">).</span><span class="n">collect</span><span class="p">();</span>
+<span class="kd">let</span><span class="w"> </span><span class="p">(</span><span class="n">found</span><span class="p">,</span><span class="w"> </span><span class="n">missing</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ar</span><span class="p">.</span><span class="n">resolve_accessions</span><span class="p">([</span><span class="s">"GCF_000005845.2"</span><span class="p">,</span><span class="w"> </span><span class="s">"GCF_000006945.2"</span><span class="p">].</span><span class="n">into_iter</span><span class="p">());</span>
+</pre></div>
+</div>
+</section>
+<section id="reading-genomes">
+<h2>Reading genomes<a class="headerlink" href="#reading-genomes" title="Link to this heading"></a></h2>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="c1">// one genome: the FASTA file as it was added</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">fasta</span><span class="p">:</span><span class="w"> </span><span class="nb">Vec</span><span class="o">&lt;</span><span class="kt">u8</span><span class="o">&gt;</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ar</span><span class="p">.</span><span class="n">genome</span><span class="p">(</span><span class="s">"GCF_000005845.2"</span><span class="p">)</span><span class="o">?</span><span class="p">;</span>
+
+<span class="c1">// many, one after the other. They are decoded in the background, and arrive in no particular order</span>
+<span class="k">for</span><span class="w"> </span><span class="n">genome</span><span class="w"> </span><span class="k">in</span><span class="w"> </span><span class="n">ar</span><span class="p">.</span><span class="n">stream</span><span class="p">(</span><span class="n">taxon</span><span class="p">.</span><span class="n">clone</span><span class="p">(),</span><span class="w"> </span><span class="cm">/* verify: */</span><span class="w"> </span><span class="kc">false</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">genome</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">genome</span><span class="o">?</span><span class="p">;</span><span class="w">                 </span><span class="c1">// .accession, .taxonomy, .fasta</span>
+<span class="p">}</span>
+
+<span class="c1">// many, with a function that is called on many threads at once</span>
+<span class="n">ar</span><span class="p">.</span><span class="n">par_for_each</span><span class="p">(</span><span class="o">&amp;</span><span class="n">all</span><span class="p">,</span><span class="w"> </span><span class="cm">/* verify: */</span><span class="w"> </span><span class="kc">false</span><span class="p">,</span><span class="w"> </span><span class="o">|</span><span class="n">entry</span><span class="p">,</span><span class="w"> </span><span class="n">fasta</span><span class="o">|</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="fm">println!</span><span class="p">(</span><span class="s">"{}</span><span class="se">\t</span><span class="s">{}"</span><span class="p">,</span><span class="w"> </span><span class="n">entry</span><span class="p">.</span><span class="n">accession</span><span class="p">,</span><span class="w"> </span><span class="n">fasta</span><span class="p">.</span><span class="n">len</span><span class="p">());</span>
+<span class="w">    </span><span class="nb">Ok</span><span class="p">(())</span>
+<span class="p">})</span><span class="o">?</span><span class="p">;</span>
+</pre></div>
+</div>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p></p></th>
+<th class="head"><p>Use it when</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">genome</span></code></p></td>
+<td><p>you need a single genome. Each call decodes a pack</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">stream</span></code></p></td>
+<td><p>your work is sequential, or hands genomes on. At most two genomes per thread wait for you, so memory stays bounded</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">par_for_each</span></code></p></td>
+<td><p>your work can run in parallel. It is the fastest. <code class="docutils literal notranslate"><span class="pre">std::mem::take(fasta)</span></code> takes the bytes without a copy</p></td>
+</tr>
+</tbody>
+</table>
+<p>With <code class="docutils literal notranslate"><span class="pre">verify</span></code>, each genome is compared with its size and MD5. Decoding uses the current <a class="reference external" href="https://docs.rs/rayon">rayon</a> thread
+pool, and as many threads as it has.</p>
+</section>
+<section id="contigs-and-regions">
+<h2>Contigs and regions<a class="headerlink" href="#contigs-and-regions" title="Link to this heading"></a></h2>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="k">use</span><span class="w"> </span><span class="n">gcompress</span><span class="p">::</span><span class="n">archive</span><span class="p">::</span><span class="n">Region</span><span class="p">;</span>
+
+<span class="kd">let</span><span class="w"> </span><span class="n">regions</span><span class="p">:</span><span class="w"> </span><span class="nb">Vec</span><span class="o">&lt;</span><span class="n">Region</span><span class="o">&gt;</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="fm">vec!</span><span class="p">[</span>
+<span class="w">    </span><span class="s">"GCF_000005845.2:NC_000913.3:1001-2000"</span><span class="p">.</span><span class="n">parse</span><span class="p">()</span><span class="o">?</span><span class="p">,</span><span class="w">   </span><span class="c1">// from 1, both ends included</span>
+<span class="w">    </span><span class="s">"GCF_000006945.2:NC_003197.2"</span><span class="p">.</span><span class="n">parse</span><span class="p">()</span><span class="o">?</span><span class="p">,</span><span class="w">             </span><span class="c1">// a whole contig</span>
+<span class="p">];</span>
+<span class="k">for</span><span class="w"> </span><span class="n">r</span><span class="w"> </span><span class="k">in</span><span class="w"> </span><span class="n">ar</span><span class="p">.</span><span class="n">fetch_regions</span><span class="p">(</span><span class="o">&amp;</span><span class="n">regions</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">r</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">r</span><span class="o">?</span><span class="p">;</span><span class="w">                                         </span><span class="c1">// .seq, .from, .to, .contig_len, .header</span>
+<span class="w">    </span><span class="fm">println!</span><span class="p">(</span><span class="s">"{} bases"</span><span class="p">,</span><span class="w"> </span><span class="n">r</span><span class="p">.</span><span class="n">seq</span><span class="p">.</span><span class="n">len</span><span class="p">());</span>
+<span class="p">}</span>
+
+<span class="c1">// names and lengths of a genome's contigs, without decoding sequence</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">g</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">&amp;</span><span class="n">ar</span><span class="p">.</span><span class="n">catalog</span><span class="p">.</span><span class="n">genomes</span><span class="p">[</span><span class="n">taxon</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="kt">usize</span><span class="p">];</span>
+<span class="k">if</span><span class="w"> </span><span class="kd">let</span><span class="w"> </span><span class="nb">Some</span><span class="p">(</span><span class="n">contigs</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ar</span><span class="p">.</span><span class="n">read_pack_index</span><span class="p">(</span><span class="n">g</span><span class="p">.</span><span class="n">pack</span><span class="p">)</span><span class="o">?</span><span class="p">.</span><span class="n">contigs</span><span class="p">(</span><span class="n">g</span><span class="p">.</span><span class="n">index</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="kt">usize</span><span class="p">)</span><span class="o">?</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">for</span><span class="w"> </span><span class="n">c</span><span class="w"> </span><span class="k">in</span><span class="w"> </span><span class="n">contigs</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="fm">println!</span><span class="p">(</span><span class="s">"{}</span><span class="se">\t</span><span class="s">{}"</span><span class="p">,</span><span class="w"> </span><span class="nb">String</span><span class="p">::</span><span class="n">from_utf8_lossy</span><span class="p">(</span><span class="n">c</span><span class="p">.</span><span class="n">name</span><span class="p">()),</span><span class="w"> </span><span class="n">c</span><span class="p">.</span><span class="n">len</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</pre></div>
+</div>
+</section>
+<section id="metadata-and-sql">
+<h2>Metadata and SQL<a class="headerlink" href="#metadata-and-sql" title="Link to this heading"></a></h2>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="k">use</span><span class="w"> </span><span class="n">gcompress</span><span class="p">::{</span><span class="n">sql</span><span class="p">::</span><span class="n">Sql</span><span class="p">,</span><span class="w"> </span><span class="n">table</span><span class="p">::</span><span class="n">GenomeView</span><span class="p">};</span>
+
+<span class="kd">let</span><span class="w"> </span><span class="n">view</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Arc</span><span class="p">::</span><span class="n">new</span><span class="p">(</span><span class="n">GenomeView</span><span class="p">::</span><span class="n">new</span><span class="p">(</span><span class="n">Arc</span><span class="p">::</span><span class="n">clone</span><span class="p">(</span><span class="o">&amp;</span><span class="n">ar</span><span class="p">))</span><span class="o">?</span><span class="p">);</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">sql</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Sql</span><span class="p">::</span><span class="n">open</span><span class="p">(</span><span class="n">view</span><span class="p">,</span><span class="w"> </span><span class="nb">None</span><span class="p">)</span><span class="o">?</span><span class="p">;</span><span class="w">                       </span><span class="c1">// or Some(ids), to look only at those</span>
+
+<span class="kd">let</span><span class="w"> </span><span class="n">ids</span><span class="p">:</span><span class="w"> </span><span class="nb">Vec</span><span class="o">&lt;</span><span class="kt">u32</span><span class="o">&gt;</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">sql</span><span class="p">.</span><span class="n">ids_where</span><span class="p">(</span><span class="s">"contigs = 1 AND bases &gt; 5000000"</span><span class="p">)</span><span class="o">?</span><span class="p">;</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">names</span><span class="p">:</span><span class="w"> </span><span class="nb">Vec</span><span class="o">&lt;</span><span class="nb">String</span><span class="o">&gt;</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">sql</span><span class="p">.</span><span class="n">first_column</span><span class="p">(</span><span class="s">"SELECT accession FROM genomes ORDER BY bases DESC LIMIT 10"</span><span class="p">)</span><span class="o">?</span><span class="p">;</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">Sql::query</span></code> runs any query, and calls a function with each row.</p>
+</section>
+<section id="genes">
+<h2>Genes<a class="headerlink" href="#genes" title="Link to this heading"></a></h2>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="k">use</span><span class="w"> </span><span class="n">gcompress</span><span class="p">::</span><span class="n">genes</span><span class="p">::</span><span class="n">Want</span><span class="p">;</span>
+
+<span class="kd">let</span><span class="w"> </span><span class="n">want</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Want</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">faa</span><span class="p">:</span><span class="w"> </span><span class="nc">true</span><span class="p">,</span><span class="w"> </span><span class="o">..</span><span class="n">Want</span><span class="p">::</span><span class="n">NONE</span><span class="w"> </span><span class="p">};</span><span class="w">            </span><span class="c1">// or Want::ALL: .gff, .fna and .faa</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">proteins</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ar</span><span class="p">.</span><span class="n">gene_files</span><span class="p">(</span><span class="s">"GCF_000005845.2"</span><span class="p">,</span><span class="w"> </span><span class="nb">None</span><span class="p">,</span><span class="w"> </span><span class="n">want</span><span class="p">)</span><span class="o">?</span><span class="p">.</span><span class="n">faa</span><span class="p">;</span>
+
+<span class="k">for</span><span class="w"> </span><span class="n">item</span><span class="w"> </span><span class="k">in</span><span class="w"> </span><span class="n">ar</span><span class="p">.</span><span class="n">stream_gene_files</span><span class="p">(</span><span class="n">taxon</span><span class="p">.</span><span class="n">clone</span><span class="p">(),</span><span class="w"> </span><span class="nb">None</span><span class="p">,</span><span class="w"> </span><span class="n">want</span><span class="p">,</span><span class="w"> </span><span class="cm">/* verify: */</span><span class="w"> </span><span class="kc">false</span><span class="p">)</span><span class="o">?</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="p">(</span><span class="n">accession</span><span class="p">,</span><span class="w"> </span><span class="n">files</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">item</span><span class="o">?</span><span class="p">;</span>
+<span class="w">    </span><span class="fm">println!</span><span class="p">(</span><span class="s">"{accession}</span><span class="se">\t</span><span class="s">{}"</span><span class="p">,</span><span class="w"> </span><span class="n">files</span><span class="p">.</span><span class="n">faa</span><span class="p">.</span><span class="n">len</span><span class="p">());</span>
+<span class="p">}</span>
+</pre></div>
+</div>
+<p>The second argument names the gene set. <code class="docutils literal notranslate"><span class="pre">None</span></code> stands for the only one.</p>
+</section>
+<section id="building-an-archive">
+<h2>Building an archive<a class="headerlink" href="#building-an-archive" title="Link to this heading"></a></h2>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="k">use</span><span class="w"> </span><span class="n">gcompress</span><span class="p">::</span><span class="n">archive</span><span class="p">::{</span><span class="n">build_archive</span><span class="p">,</span><span class="w"> </span><span class="n">BuildOptions</span><span class="p">};</span>
+<span class="k">use</span><span class="w"> </span><span class="n">gcompress</span><span class="p">::</span><span class="n">plan</span><span class="p">::{</span><span class="n">plan_packs</span><span class="p">,</span><span class="w"> </span><span class="n">InputGenome</span><span class="p">,</span><span class="w"> </span><span class="n">PlanOptions</span><span class="p">};</span>
+
+<span class="kd">let</span><span class="w"> </span><span class="n">genomes</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="fm">vec!</span><span class="p">[</span><span class="n">InputGenome</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">accession</span><span class="p">:</span><span class="w"> </span><span class="s">"sample7"</span><span class="p">.</span><span class="n">into</span><span class="p">(),</span>
+<span class="w">    </span><span class="n">path</span><span class="p">:</span><span class="w"> </span><span class="s">"sample7.fna.gz"</span><span class="p">.</span><span class="n">into</span><span class="p">(),</span><span class="w">                      </span><span class="c1">// plain, gzip or zstd</span>
+<span class="w">    </span><span class="n">taxonomy</span><span class="p">:</span><span class="w"> </span><span class="s">"Bacteria;Bacillota;Bacillus"</span><span class="p">.</span><span class="n">into</span><span class="p">(),</span><span class="w">     </span><span class="c1">// may be empty</span>
+<span class="w">    </span><span class="n">est_bases</span><span class="p">:</span><span class="w"> </span><span class="mi">5_000_000</span><span class="p">,</span><span class="w">                               </span><span class="c1">// about its size, to plan the packs with</span>
+<span class="p">}];</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">packs</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">plan_packs</span><span class="p">(</span><span class="o">&amp;</span><span class="n">genomes</span><span class="p">,</span><span class="w"> </span><span class="cm">/* order: */</span><span class="w"> </span><span class="nb">None</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">PlanOptions</span><span class="p">::</span><span class="n">default</span><span class="p">());</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">options</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">BuildOptions</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">verify</span><span class="p">:</span><span class="w"> </span><span class="nc">true</span><span class="p">,</span><span class="w"> </span><span class="o">..</span><span class="nb">Default</span><span class="p">::</span><span class="n">default</span><span class="p">()</span><span class="w"> </span><span class="p">};</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">summary</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">build_archive</span><span class="p">(</span><span class="o">&amp;</span><span class="n">genomes</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">packs</span><span class="p">,</span><span class="w"> </span><span class="s">"mine.gcz"</span><span class="p">.</span><span class="n">as_ref</span><span class="p">(),</span><span class="w"> </span><span class="o">&amp;</span><span class="n">options</span><span class="p">)</span><span class="o">?</span><span class="p">;</span>
+<span class="fm">println!</span><span class="p">(</span><span class="s">"{} -&gt; {} bytes"</span><span class="p">,</span><span class="w"> </span><span class="n">summary</span><span class="p">.</span><span class="n">raw_bytes</span><span class="p">,</span><span class="w"> </span><span class="n">summary</span><span class="p">.</span><span class="n">archive_bytes</span><span class="p">);</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">gcompress::plan::read_genomes_tsv</span></code> reads a <a class="reference internal" href="../getting_started/your_genomes.html#the-genome-table"><span class="std std-ref">genome table</span></a> instead. An
+archive that exists already is replaced.</p>
+<p><code class="docutils literal notranslate"><span class="pre">Archive::copy_to</span></code> writes a selection of genomes to a new archive without encoding them again. <code class="docutils literal notranslate"><span class="pre">archive::plan_append</span></code> and
+<code class="docutils literal notranslate"><span class="pre">archive::append_archive</span></code> add genomes to one, and <code class="docutils literal notranslate"><span class="pre">archive::add_genes</span></code> adds genes. The command line does more checks before it
+calls these, so for changing archives it is the better choice unless you need to do it from a program.</p>
+</section>
+<section id="memory">
+<h2>Memory<a class="headerlink" href="#memory" title="Link to this heading"></a></h2>
+<p>A pack is decoded or encoded on each thread. Set a budget where that may be too much, in bytes:</p>
+<div class="highlight-rust notranslate"><div class="highlight"><pre><span></span><span class="kd">let</span><span class="w"> </span><span class="k">mut</span><span class="w"> </span><span class="n">ar</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Archive</span><span class="p">::</span><span class="n">open</span><span class="p">(</span><span class="s">"collection.gcz"</span><span class="p">.</span><span class="n">as_ref</span><span class="p">())</span><span class="o">?</span><span class="p">;</span>
+<span class="n">ar</span><span class="p">.</span><span class="n">max_memory</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">gcompress</span><span class="p">::</span><span class="n">sysmem</span><span class="p">::</span><span class="n">default_budget</span><span class="p">();</span><span class="w">    </span><span class="c1">// 80% of what is available, as the command line does</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">BuildOptions</span></code> has a <code class="docutils literal notranslate"><span class="pre">max_memory</span></code> too. Without a budget, a pack is started on every thread.</p>
+</section>
+<section id="reference">
+<h2>Reference<a class="headerlink" href="#reference" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">cargo</span> <span class="pre">doc</span> <span class="pre">--open</span></code>, in <code class="docutils literal notranslate"><span class="pre">gcompress/</span></code>, builds the documentation of every type and function.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="python.html" class="btn btn-neutral float-left" title="Python module" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="../how_it_works/file_format.html" class="btn btn-neutral float-right" title="File format" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2026, Donovan Parks.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

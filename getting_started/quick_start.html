@@ -10,7 +10,7 @@
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=03e43079" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
-      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=2972edf3" />
+      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=36ba0a80" />
 
   
     <link rel="canonical" href="https://cmc-aau.github.io/gCompress/getting_started/quick_start.html" />
@@ -64,9 +64,13 @@
 <li class="toctree-l1"><a class="reference internal" href="../using/updating.html">Updating an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../using/checking.html">Checking an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../using/resources.html">Threads, memory and logging</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../using/python.html">Python module</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../using/rust.html">Rust library</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../using/commands.html">Command reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress as a Library</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../library/overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/python.html">Python module</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/rust.html">Rust crate</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">How gCompress Works</span></p>
 <ul>
@@ -135,7 +139,8 @@ awk<span class="w"> </span>-F<span class="s1">'\t'</span><span class="w"> </span
 </pre></div>
 </div>
 <p>These two commands work on any directory tree of files named as NCBI names them
-(<code class="docutils literal notranslate"><span class="pre">GCF_000005845.2_ASM584v2_genomic.fna.gz</span></code>).</p>
+(<code class="docutils literal notranslate"><span class="pre">GCF_000005845.2_ASM584v2_genomic.fna.gz</span></code>). That includes GTDB’s own package of species representatives,
+<code class="docutils literal notranslate"><span class="pre">gtdb_genomes_reps_r232.tar.gz</span></code> (179 GB). For archaea, add <code class="docutils literal notranslate"><span class="pre">ar53_taxonomy_r232.tsv.gz</span></code> to <code class="docutils literal notranslate"><span class="pre">taxonomy.tsv</span></code>.</p>
 </section>
 <section id="build-the-archive">
 <span id="3-build-the-archive"></span><h2>3. Build the archive<a class="headerlink" href="#build-the-archive" title="Link to this heading"></a></h2>

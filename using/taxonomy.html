@@ -10,7 +10,7 @@
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=03e43079" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
-      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=2972edf3" />
+      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=36ba0a80" />
 
   
     <link rel="canonical" href="https://cmc-aau.github.io/gCompress/using/taxonomy.html" />
@@ -64,9 +64,13 @@
 <li class="toctree-l1"><a class="reference internal" href="updating.html">Updating an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="checking.html">Checking an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="resources.html">Threads, memory and logging</a></li>
-<li class="toctree-l1"><a class="reference internal" href="python.html">Python module</a></li>
-<li class="toctree-l1"><a class="reference internal" href="rust.html">Rust library</a></li>
 <li class="toctree-l1"><a class="reference internal" href="commands.html">Command reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress as a Library</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../library/overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/python.html">Python module</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/rust.html">Rust crate</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">How gCompress Works</span></p>
 <ul>
@@ -142,7 +146,8 @@ gcompress<span class="w"> </span>append<span class="w"> </span>mine.gcz<span cla
 </pre></div>
 </div>
 <p>Each becomes a column that holds the name at that place in the lineage. Names of ranks consist of letters, digits and
-<code class="docutils literal notranslate"><span class="pre">_</span></code>.</p>
+<code class="docutils literal notranslate"><span class="pre">_</span></code>. A prefix such as <code class="docutils literal notranslate"><span class="pre">g__</span></code> is left out of the column, and the column is empty where a lineage is shorter. <code class="docutils literal notranslate"><span class="pre">info</span></code> shows the names
+of the ranks under <code class="docutils literal notranslate"><span class="pre">Metadata</span></code>.</p>
 </section>
 <section id="representatives">
 <h2>Representatives<a class="headerlink" href="#representatives" title="Link to this heading"></a></h2>

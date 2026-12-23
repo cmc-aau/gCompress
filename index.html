@@ -10,7 +10,7 @@
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=03e43079" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="_static/copybutton.css?v=76b2166b" />
-      <link rel="stylesheet" type="text/css" href="_static/theme_overrides.css?v=2972edf3" />
+      <link rel="stylesheet" type="text/css" href="_static/theme_overrides.css?v=36ba0a80" />
 
   
     <link rel="canonical" href="https://cmc-aau.github.io/gCompress/index.html" />
@@ -63,9 +63,13 @@
 <li class="toctree-l1"><a class="reference internal" href="using/updating.html">Updating an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="using/checking.html">Checking an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="using/resources.html">Threads, memory and logging</a></li>
-<li class="toctree-l1"><a class="reference internal" href="using/python.html">Python module</a></li>
-<li class="toctree-l1"><a class="reference internal" href="using/rust.html">Rust library</a></li>
 <li class="toctree-l1"><a class="reference internal" href="using/commands.html">Command reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress as a Library</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="library/overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="library/python.html">Python module</a></li>
+<li class="toctree-l1"><a class="reference internal" href="library/rust.html">Rust crate</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">How gCompress Works</span></p>
 <ul>
@@ -138,6 +142,16 @@ gcompress<span class="w"> </span>extract<span class="w"> </span>collection.gcz<s
 </div>
 <p>New here? <a class="reference internal" href="getting_started/installing.html"><span class="std std-doc">Install gCompress</span></a>, then follow the
 <a class="reference internal" href="getting_started/quick_start.html"><span class="std std-doc">quick start</span></a>, which takes 25 genomes from download to archive.</p>
+<p>Writing a program? gCompress is also a <a class="reference internal" href="library/overview.html"><span class="std std-doc">Rust and Python library</span></a>:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">gcompress</span>
+
+<span class="n">ar</span> <span class="o">=</span> <span class="n">gcompress</span><span class="o">.</span><span class="n">Archive</span><span class="p">(</span><span class="s2">"collection.gcz"</span><span class="p">)</span>
+<span class="k">for</span> <span class="n">accession</span><span class="p">,</span> <span class="n">taxonomy</span><span class="p">,</span> <span class="n">fasta</span> <span class="ow">in</span> <span class="n">ar</span><span class="o">.</span><span class="n">genomes</span><span class="p">(</span><span class="n">taxon</span><span class="o">=</span><span class="s2">"g__Escherichia"</span><span class="p">):</span>
+    <span class="o">...</span>
+</pre></div>
+</div>
+<div class="toctree-wrapper compound">
+</div>
 <div class="toctree-wrapper compound">
 </div>
 <div class="toctree-wrapper compound">

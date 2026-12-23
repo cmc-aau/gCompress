@@ -10,7 +10,7 @@
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=03e43079" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
-      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=2972edf3" />
+      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=36ba0a80" />
 
   
     <link rel="canonical" href="https://cmc-aau.github.io/gCompress/using/checking.html" />
@@ -64,9 +64,13 @@
 <li class="toctree-l1"><a class="reference internal" href="updating.html">Updating an archive</a></li>
 <li class="toctree-l1 current"><a class="current reference internal" href="#">Checking an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="resources.html">Threads, memory and logging</a></li>
-<li class="toctree-l1"><a class="reference internal" href="python.html">Python module</a></li>
-<li class="toctree-l1"><a class="reference internal" href="rust.html">Rust library</a></li>
 <li class="toctree-l1"><a class="reference internal" href="commands.html">Command reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress as a Library</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../library/overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/python.html">Python module</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/rust.html">Rust crate</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">How gCompress Works</span></p>
 <ul>
@@ -133,17 +137,21 @@ costs the genomes of one pack, not the archive. <code class="docutils literal no
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gcompress<span class="w"> </span>extract<span class="w"> </span>collection.gcz<span class="w"> </span>--all<span class="w"> </span>-O<span class="w"> </span>out/<span class="w"> </span>--keep-going<span class="w"> </span>--damaged<span class="w"> </span>lost.tsv
 </pre></div>
 </div>
+<p>The file of <code class="docutils literal notranslate"><span class="pre">--damaged</span></code> has the columns accession, pack, what is lost (<code class="docutils literal notranslate"><span class="pre">genome</span></code>, or <code class="docutils literal notranslate"><span class="pre">genes</span></code> and the set) and the problem.</p>
 </section>
-<section id="what-gcompress-does-to-keep-files-safe">
-<h2>What gCompress does to keep files safe<a class="headerlink" href="#what-gcompress-does-to-keep-files-safe" title="Link to this heading"></a></h2>
-<ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">build</span></code>, <code class="docutils literal notranslate"><span class="pre">subset</span></code> and <code class="docutils literal notranslate"><span class="pre">compact</span></code> write under a temporary name, and rename the archive when it is complete.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">append</span></code> and the other changes only add to the end of an archive, and sync the data to disk before the new catalogue
-counts.</p></li>
-<li><p>Every genome is taken apart and put together again before it is stored in parts. If that does not give the same bytes,
-the file is stored as it is.</p></li>
-<li><p>Lengths and positions in an archive are never trusted, so a damaged or hand-made archive gives an error, not a crash.</p></li>
-</ul>
+<section id="how-files-are-kept-safe">
+<h2>How files are kept safe<a class="headerlink" href="#how-files-are-kept-safe" title="Link to this heading"></a></h2>
+<p><strong>New archives.</strong> <code class="docutils literal notranslate"><span class="pre">build</span></code>, <code class="docutils literal notranslate"><span class="pre">subset</span></code> and <code class="docutils literal notranslate"><span class="pre">compact</span></code> write to <code class="docutils literal notranslate"><span class="pre">OUTPUT.tmp</span></code>, and rename it when it is complete. A failed build leaves no
+partial archive, and never damages an earlier one. The temporary file is locked, so a second build to the same output stops at once.
+One left behind by a build that was killed is replaced only with <code class="docutils literal notranslate"><span class="pre">--force</span></code>.</p>
+<p><strong>Changes.</strong> <code class="docutils literal notranslate"><span class="pre">append</span></code> and the other commands that change an archive lock it, and only add to its end. The data is on disk before the
+new catalogue counts, so not even a power loss leaves a catalogue without its data. While a change runs, a small file
+<code class="docutils literal notranslate"><span class="pre">ARCHIVE.appending</span></code> beside the archive says where its previous state ends, so that others can go on reading it.</p>
+<p><strong>Stopping.</strong> Ctrl-C and SIGTERM remove temporary files. Only SIGKILL leaves them.</p>
+<p><strong>Contents.</strong> Every genome is taken apart and put together again before it is stored in parts. If that does not give the same bytes,
+the file is stored as it is.</p>
+<p><strong>Reading.</strong> Lengths and positions in an archive are never trusted, so a damaged or hand-made archive gives an error, not a crash.
+Names of genomes become names of files, so those with <code class="docutils literal notranslate"><span class="pre">/</span></code>, <code class="docutils literal notranslate"><span class="pre">\</span></code>, spaces or control characters are refused.</p>
 </section>
 </section>
 

@@ -10,7 +10,7 @@
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=03e43079" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
-      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=2972edf3" />
+      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=36ba0a80" />
 
   
     <link rel="canonical" href="https://cmc-aau.github.io/gCompress/using/genes.html" />
@@ -64,9 +64,13 @@
 <li class="toctree-l1"><a class="reference internal" href="updating.html">Updating an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="checking.html">Checking an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="resources.html">Threads, memory and logging</a></li>
-<li class="toctree-l1"><a class="reference internal" href="python.html">Python module</a></li>
-<li class="toctree-l1"><a class="reference internal" href="rust.html">Rust library</a></li>
 <li class="toctree-l1"><a class="reference internal" href="commands.html">Command reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress as a Library</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../library/overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/python.html">Python module</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/rust.html">Rust crate</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">How gCompress Works</span></p>
 <ul>
@@ -163,6 +167,18 @@ needs genes. The genes table is tab-separated:</p>
 <p>Genes must have been called on the genome as it is stored. Every contig, start and stop is checked, and so is the GC
 content of each gene. If the genes of any genome do not fit, nothing is written, and <code class="docutils literal notranslate"><span class="pre">--refused</span> <span class="pre">FILE</span></code> lists them all
 with the reason. <code class="docutils literal notranslate"><span class="pre">--skip-refused</span></code> stores the others.</p>
+<p>If genes are given to <code class="docutils literal notranslate"><span class="pre">build</span></code> and refused, the new archive is kept without them as <code class="docutils literal notranslate"><span class="pre">NAME.without-genes.gcz</span></code>, and an archive that was
+at the output path is left as it was. Correct the genes, and add them with <code class="docutils literal notranslate"><span class="pre">genes</span> <span class="pre">add</span></code>. With <code class="docutils literal notranslate"><span class="pre">append</span> <span class="pre">--genes</span></code>, the genomes are
+added and the genes are not.</p>
+<section id="translation-tables">
+<h3>Translation tables<a class="headerlink" href="#translation-tables" title="Link to this heading"></a></h3>
+<p>Proteins are translated with <a class="reference external" href="https://www.ncbi.nlm.nih.gov/Taxonomy/Utils/wprintgc.cgi">NCBI’s genetic codes</a>, tables 1–6, 9–16
+and 21–33. The table must be stated, by the GFF file as Prodigal does, or by the third column.</p>
+<p>Prodigal 2.6.3 has three tables wrong: TGA is W in its table 10 (NCBI: C), TAG is a stop in its table 16 (NCBI: L), and its table 24
+reads AGA and AGG as R (NCBI: S and K) and TGA as a stop (NCBI: W). For tables 10 and 16, a GFF file is stored with a warning, and
+Prodigal’s protein file is refused. Its genes of table 24 are refused. GFF files of
+versions before 2.6.3 are stored with a warning, as a few proteins of genes cut off at their start may differ.</p>
+</section>
 </section>
 <section id="extracting-genes">
 <h2>Extracting genes<a class="headerlink" href="#extracting-genes" title="Link to this heading"></a></h2>
@@ -179,7 +195,10 @@ gcompress<span class="w"> </span>extract<span class="w"> </span>collection.gcz<s
 <li><p>The scores are left out, unless the set was created with <code class="docutils literal notranslate"><span class="pre">--gene-scores</span></code>. Keeping them takes four times the space.</p></li>
 </ul>
 <p><code class="docutils literal notranslate"><span class="pre">list</span> <span class="pre">--columns</span> <span class="pre">accession,genes</span></code> shows the number of genes of each genome, and <code class="docutils literal notranslate"><span class="pre">genes</span></code> is a column for <code class="docutils literal notranslate"><span class="pre">--where</span></code> and
-SQL.</p>
+SQL. Genomes without genes are skipped and counted; <code class="docutils literal notranslate"><span class="pre">--require-genes</span></code> makes that an error. <code class="docutils literal notranslate"><span class="pre">--set</span> <span class="pre">NAME</span></code> picks a gene set if the
+archive has several.</p>
+<p>With <code class="docutils literal notranslate"><span class="pre">-c</span></code>, several genomes follow each other in one stream. Names of genes are unique only within a genome (<code class="docutils literal notranslate"><span class="pre">contig_1_1</span></code> may be in
+many), so use <code class="docutils literal notranslate"><span class="pre">--tar</span></code> or <code class="docutils literal notranslate"><span class="pre">--tag-headers</span></code> to keep them apart.</p>
 </section>
 <section id="removing-genes">
 <h2>Removing genes<a class="headerlink" href="#removing-genes" title="Link to this heading"></a></h2>

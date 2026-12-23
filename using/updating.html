@@ -10,7 +10,7 @@
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=03e43079" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
-      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=2972edf3" />
+      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=36ba0a80" />
 
   
     <link rel="canonical" href="https://cmc-aau.github.io/gCompress/using/updating.html" />
@@ -64,9 +64,13 @@
 <li class="toctree-l1 current"><a class="current reference internal" href="#">Updating an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="checking.html">Checking an archive</a></li>
 <li class="toctree-l1"><a class="reference internal" href="resources.html">Threads, memory and logging</a></li>
-<li class="toctree-l1"><a class="reference internal" href="python.html">Python module</a></li>
-<li class="toctree-l1"><a class="reference internal" href="rust.html">Rust library</a></li>
 <li class="toctree-l1"><a class="reference internal" href="commands.html">Command reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress as a Library</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../library/overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/python.html">Python module</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../library/rust.html">Rust crate</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">How gCompress Works</span></p>
 <ul>
@@ -123,7 +127,57 @@ gcompress<span class="w"> </span>append<span class="w"> </span>gtdb.gcz<span cla
 kept, even if the file has changed.</p></li>
 <li><p><strong>Genomes missing from the table</strong> are removed with <code class="docutils literal notranslate"><span class="pre">--prune</span></code>. <code class="docutils literal notranslate"><span class="pre">--remove</span> <span class="pre">FILE</span></code> removes the ones listed instead.</p></li>
 </ul>
-<p><code class="docutils literal notranslate"><span class="pre">--dry-run</span></code> prints a line per change: <code class="docutils literal notranslate"><span class="pre">add</span></code>, <code class="docutils literal notranslate"><span class="pre">restore</span></code>, <code class="docutils literal notranslate"><span class="pre">remove</span></code> or <code class="docutils literal notranslate"><span class="pre">reclassify</span></code>, with the old and new taxonomy.</p>
+<p><code class="docutils literal notranslate"><span class="pre">--dry-run</span></code> checks the input files as a real update does, and prints a table with a line per change:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p><code class="docutils literal notranslate"><span class="pre">action</span></code></p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">accession</span></code></p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">taxonomy</span></code></p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">new_taxonomy_or_pack</span></code></p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">reference_pack</span></code></p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">add</span></code></p></td>
+<td><p>name</p></td>
+<td><p>taxonomy</p></td>
+<td><p>pack it would go to</p></td>
+<td><p>pack that one refers to</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">restore</span></code></p></td>
+<td><p>name</p></td>
+<td><p>taxonomy</p></td>
+<td><p>pack it is still in</p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">remove</span></code></p></td>
+<td><p>name</p></td>
+<td><p>taxonomy</p></td>
+<td><p></p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">reclassify</span></code></p></td>
+<td><p>name</p></td>
+<td><p>old taxonomy</p></td>
+<td><p>new taxonomy</p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">metadata</span></code></p></td>
+<td><p>key</p></td>
+<td><p></p></td>
+<td><p>new value</p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">table</span></code></p></td>
+<td><p>name of the table</p></td>
+<td><p></p></td>
+<td><p>number of rows</p></td>
+<td><p></p></td>
+</tr>
+</tbody>
+</table>
+<p>Fields that do not apply hold <code class="docutils literal notranslate"><span class="pre">-</span></code>.</p>
+<p>If the table would give more than half of the genomes another taxonomy, a warning shows an example: it may be the wrong table.</p>
 <p>Bringing an archive of GTDB R226 to R232 (175,817 new genomes, 6,951 withdrawn, 95,477 reclassified) took an hour on 64
 threads with <code class="docutils literal notranslate"><span class="pre">--verify</span></code>. The result is 0.2% larger than an archive of R232 built afresh. Reading all of it takes about a
 quarter longer, since a pack of new genomes is decoded together with the pack it refers to.</p>
@@ -134,7 +188,7 @@ the archive are left as they are.</p>
 <h2>Removed genomes<a class="headerlink" href="#removed-genomes" title="Link to this heading"></a></h2>
 <p>Removing a genome takes it off the list; its bytes stay in its pack. If it is in a later genome table again, with the same
 content, it is listed again and nothing is encoded. A <code class="docutils literal notranslate"><span class="pre">--prune</span></code> with the wrong table is therefore undone by an <code class="docutils literal notranslate"><span class="pre">append</span></code>
-with the right one.</p>
+with the right one. With <code class="docutils literal notranslate"><span class="pre">--verify</span></code>, restored genomes are decoded and checked first.</p>
 </section>
 <section id="compact-and-subset">
 <span id="id1"></span><h2>compact and subset<a class="headerlink" href="#compact-and-subset" title="Link to this heading"></a></h2>
@@ -145,7 +199,8 @@ gcompress<span class="w"> </span>subset<span class="w"> </span>gtdb.gcz<span cla
 <p><code class="docutils literal notranslate"><span class="pre">compact</span></code> writes a new archive without what updates left behind: packs whose genomes were all removed, replaced tables and
 genes, and earlier catalogues. <code class="docutils literal notranslate"><span class="pre">info</span></code> says how much that is.</p>
 <p><code class="docutils literal notranslate"><span class="pre">subset</span></code> writes a new archive with a selection of genomes. Both copy packs as they are, at the speed of the disk. A pack is
-copied whole if any of its genomes is wanted, so for the smallest possible archive of a selection, extract it and build it
+copied whole if any of its genomes is wanted, so a subset also holds the other genomes of those packs. They are not listed and
+cannot be extracted, and <code class="docutils literal notranslate"><span class="pre">info</span></code> counts them as unused. For the smallest possible archive of a selection, extract it and build it
 anew.</p>
 </section>
 <section id="if-an-update-is-interrupted">

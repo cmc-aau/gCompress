@@ -28,6 +28,21 @@ are left out, with a warning.
 `--types column=text` sets one. Empty cells, `NA`, `N/A`, `none` and `null` are missing values; `--null unknown` adds
 another spelling.
 
+### Details
+
+* **Numbers** come back as they were written if all values of a column have the same number of decimals, else in their shortest
+  form: `1.10` in a column with `1.9` becomes `1.1`. A warning names such columns, and `--types version=text` keeps them as they
+  are. A column stays text if a number in it has more than about 15 digits or a leading `+`.
+* **Booleans** are `t`/`f`, `true`/`false` or `yes`/`no`. They keep their spelling in exports, and are 1 and 0 in SQL:
+  `--where gtdb_representative`, not `gtdb_representative = 't'`, which is an error.
+* **A name used twice** in a file is an error, and so is adding a table that is there already, without `--replace` or `--merge`.
+* **`--merge`** replaces values also with empty cells of the new file. A column keeps its type, except that integers become real
+  numbers if a new value is one. Any other value that does not fit is refused with its file and line, and nothing is written;
+  `--types column=text` makes the column text.
+* **Genomes that are removed** from the archive are hidden from the table too, and come back with it if they are restored. Tables
+  are not changed by `append`, so bring them up to a new release yourself. `subset` and `compact` keep the rows of the genomes
+  they keep.
+
 ## Selecting genomes
 
 `--where` takes an SQL expression, and works with every command that selects genomes:
@@ -68,6 +83,12 @@ Things to know:
 * `order` and `index` are words of SQL. Write the columns as `"order"` and `"index"`.
 * Text goes in single quotes. Double quotes are for names only.
 * Queries can only read. They cannot write files or change the archive.
+* Sorts and temporary tables are held in memory, within `--max-memory`. `sql --timeout SECONDS` stops a query that takes too
+  long.
+* A query that finds nothing because of a prefix, or because it read another column of the same name, says so.
+
+Only the columns that a query names are read. On GTDB R232, with a table of 113 columns, `--where` takes about half a second, and a
+window function over every genome 2.5 s.
 
 ### Columns with the same name
 
