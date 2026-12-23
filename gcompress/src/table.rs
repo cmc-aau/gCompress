@@ -650,7 +650,7 @@ fn parse_column(name: &str, ty: ColType, cells: &[&str], rows: &dyn Fn(usize) ->
 fn plain_decimals(s: &str) -> Option<usize> {
     let body = s.strip_prefix('-').unwrap_or(s);
     let (whole, frac) = body.split_once('.').unwrap_or((body, ""));
-    let ok = !whole.is_empty() && whole.bytes().all(|b| b.is_ascii_digit()) && frac.bytes().all(|b| b.is_ascii_digit()) && (body.contains('.') == !frac.is_empty());
+    let ok = !whole.is_empty() && whole.bytes().all(|b| b.is_ascii_digit()) && frac.bytes().all(|b| b.is_ascii_digit()) && body.contains('.') != frac.is_empty();
     ok.then_some(frac.len())
 }
 
@@ -1159,9 +1159,12 @@ pub struct RawTable {
     /// For each row, its file (index into `files`) and line, for messages.
     origin: Vec<(u32, u64)>,
     pub files: Vec<String>,
-    /// The types that columns with values have in the archive, for a table merged into: a
-    /// column stored as text or as real stays that, so `--types` need not be given again.
+    /// The types columns have in the archive, for a table merged into: a column stored as text
+    /// or as real stays that, so `--types` need not be given again. A column without values is
+    /// text when no other type was asked for; it is left out.
     stored_types: HashMap<String, ColType>,
+    /// Of a merged table: the columns only the archive's has, whose values are all stored ones.
+    stored_only: HashSet<String>,
 }
 
 /// A decompressor on a thread of its own, read here a block at a time, so inflating and parsing
@@ -1315,6 +1318,9 @@ fn split_csv(s: &str, fields: &mut Vec<String>) -> bool {
     !quoted
 }
 
+/// The file of [`RawTable::origin`] for a row of the table merged into.
+const STORED: u32 = u32::MAX;
+
 impl RawTable {
     /// Read and stack `paths`: TSV, or CSV by name; plain, gzip or zstd.
     pub fn read(paths: &[PathBuf]) -> Result<RawTable> {
@@ -1413,7 +1419,32 @@ impl RawTable {
         let (f, l) = self.origin[row];
         match self.files.get(f as usize) {
             Some(name) if self.files.len() > 1 => format!("{name} line {l}"),
+            _ if f == STORED => format!("the stored table (row {l})"),
             _ => format!("line {l}"),
+        }
+    }
+
+    /// Where the value of row `row` in column `name` comes from.
+    fn origin_of(&self, row: usize, name: &str) -> String {
+        match self.origin[row].0 == STORED || self.stored_only.contains(name) {
+            true => format!("the value stored for {}", self.cols[0].get(row)),
+            false => self.origin(row),
+        }
+    }
+
+    /// Make the values in `nulls` missing, in every column but the key. Before a merge, so that
+    /// the values already stored are not touched.
+    pub fn set_missing(&mut self, nulls: &[String]) {
+        if nulls.is_empty() {
+            return;
+        }
+        for c in self.cols.iter_mut().skip(1).filter(|c| c.ends.iter().enumerate().any(|(r, _)| nulls.iter().any(|n| n == c.get(r)))) {
+            let mut kept = RawColumn::default();
+            for r in 0..c.ends.len() {
+                let s = c.get(r);
+                kept.push(if nulls.iter().any(|n| n == s) { "" } else { s });
+            }
+            *c = kept;
         }
     }
 
@@ -1432,13 +1463,13 @@ impl RawTable {
                     raw.push(&s);
                 }
                 raw.data.shrink_to_fit();
-                let ty = (!raw.data.is_empty()).then(|| t.column_type(i));
+                let ty = Some(t.column_type(i)).filter(|&ty| !raw.data.is_empty() || ty != ColType::Text);
                 Ok((raw, ty))
             })
             .collect::<Result<_>>()?;
         let (cols, types): (Vec<_>, Vec<_>) = cols.into_iter().unzip();
         let stored_types = names.iter().cloned().zip(types).filter_map(|(n, ty)| Some((n, ty?))).collect();
-        Ok(RawTable { names, rows, cols, stored_types, files: vec!["the archive".into()], origin: (0..rows).map(|r| (0, r as u64 + 1)).collect() })
+        Ok(RawTable { names, rows, cols, stored_types, stored_only: HashSet::new(), files: vec!["the archive".into()], origin: (0..rows).map(|r| (0, r as u64 + 1)).collect() })
     }
 
     /// As [`Self::from_loaded`], from columns already decoded.
@@ -1471,6 +1502,7 @@ impl RawTable {
             }
         }
         out.names = names;
+        out.stored_only = self.names.iter().filter(|n| !newer.names.contains(n)).cloned().collect();
         out.cols = (0..out.names.len()).map(|_| RawColumn::default()).collect();
         let pos = |t: &RawTable| -> Vec<Option<usize>> { out.names.iter().map(|n| t.names.iter().position(|m| m == n)).collect() };
         let (old_pos, new_pos) = (pos(&self), pos(&newer));
@@ -1478,7 +1510,7 @@ impl RawTable {
             for (c, p) in out.cols.iter_mut().zip(&old_pos) {
                 c.push(p.map_or("", |p| self.cols[p].get(r)));
             }
-            out.origin.push((u32::MAX, r as u64 + 1));
+            out.origin.push((STORED, r as u64 + 1));
         }
         for r in 0..newer.rows {
             // a column the new file lacks keeps the genome's old value
@@ -1606,11 +1638,15 @@ pub fn encode_raw_ranked(name: &str, raw: &RawTable, types: &[(String, ColType)]
                     None => match (raw.stored_types.get(&raw.names[c]), infer_noted(&cells, &null)) {
                         // text that now looks like numbers: 1.10 would become 1.1
                         (Some(ColType::Text), _) => (ColType::Text, None),
-                        (Some(ColType::Real), (ColType::Integer, _)) if cells.iter().all(|s| null(s) || exact_as_real(s)) => (ColType::Real, None),
+                        (Some(ColType::Real), _) if cells.iter().all(|s| null(s) || parse_real(s).is_some()) => {
+                            let note = cells.iter().find(|s| !null(s) && !exact_as_real(s));
+                            (ColType::Real, note.map(|s| format!("the archive has this column as numbers, so those with more digits than a number column keeps, such as {s:?}, are rounded; --types COLUMN=text keeps them as written")))
+                        }
+                        (Some(&ty), _) if cells.iter().all(|s| null(s)) => (ty, None),
                         (_, inferred) => inferred,
                     },
                 };
-                let col = parse_column(&raw.names[c], ty, &cells, &|i| raw.origin(keep[i]), &null)?;
+                let col = parse_column(&raw.names[c], ty, &cells, &|i| raw.origin_of(keep[i], &raw.names[c]), &null)?;
                 drop(cells);
                 Ok((frame(&raw.names[c], &col)?, note))
             })
@@ -2257,9 +2293,11 @@ mod tests {
         let (version, len, n, empty, values) = merge("accession\tversion\tlen\tn\tempty\nGCF_3.1\t3.20\t7\t2.5\t8\n");
         assert_eq!((version, len, n, empty), (ColType::Text, ColType::Real, ColType::Real, ColType::Integer));
         assert_eq!(values, ["1.10", "2.0", "3.20"]);
-        // a number that a real cannot hold exactly is kept in full
-        assert_eq!(merge("accession\tlen\nGCF_3.1\t1234567890123456789\n").1, ColType::Integer);
-        assert_eq!(merge("accession\tlen\nGCF_3.1\t1234567890.123456789\n").1, ColType::Text);
+        // a number that a real cannot hold exactly is rounded, as it would have been at first
+        assert_eq!(merge("accession\tlen\nGCF_3.1\t1234567890123456789\n").1, ColType::Real);
+        assert_eq!(merge("accession\tlen\nGCF_3.1\t1234567890.123456789\n").1, ColType::Real);
+        // something else than a number decides anew
+        assert_eq!(merge("accession\tlen\nGCF_3.1\tlong\n").1, ColType::Text);
     }
 
     #[test]

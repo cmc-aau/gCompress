@@ -962,6 +962,13 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
     }
     // tables are read first: a bad table should not cost a build
     let (tables, gene_rows) = build_tables_and_genes(&a, &genomes, &packs)?;
+    let genes = match (&a.genes, gene_rows) {
+        (Some((set, file)), Some(rows)) => Some(gcompress::archive::BuildGenes {
+            rows,
+            options: gcompress::archive::GeneAddOptions { set: set.clone(), scores: a.gene_scores.then_some(true), source: file_name(file), profile: gcompress::genes::profile_by_name(&a.gene_profile)?, ..Default::default() },
+        }),
+        _ => None,
+    };
     let seq_codec = if a.seq_codec == "zstd" { SeqCodec::Zstd } else { SeqCodec::Gseq };
     if seq_codec == SeqCodec::Gseq {
         check_pack_sizes(&genomes, &packs, &[])?;
@@ -980,9 +987,17 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
         if a.representatives.is_some() { " representatives=first" } else { "" }
     );
     info!("Encoding {} packs{}.", commas(packs.len() as u64), if a.verify { ", checking each against its input" } else { "" });
-    let s = build_archive(&genomes, &packs, &a.output, &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables, force: a.force, keep_going: a.keep_going, representatives })?;
+    let built = build_archive(&genomes, &packs, &a.output, &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables, force: a.force, keep_going: a.keep_going, representatives, genes });
+    // an archive whose genes were refused is kept under another name, and is reported like any
+    let (s, written, failure) = match built {
+        Ok(s) => (s, a.output.clone(), None),
+        Err(e) => {
+            let mut g = e.downcast::<gcompress::archive::GenesNotStored>()?;
+            (std::mem::take(&mut g.summary), g.kept.clone(), Some(g))
+        }
+    };
 
-    info!("Wrote {}:", a.output.display());
+    info!("Wrote {}:", written.display());
     info!(
         " - {} genomes in {} packs, {:.3} GB -> {:.3} GB ({:.1}x); {} genomes stored verbatim",
         commas(s.n_genomes as u64),
@@ -1017,23 +1032,28 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
         }
         std::fs::write(&list, text).with_context(|| format!("writing {}", list.display()))?;
     }
-    // the genomes left out by --keep-going: their genes too, and a genome table to append them
-    let left_out: std::collections::HashSet<&str> = s.failed.iter().map(|&(gi, _)| gcompress::catalog::normalize_accession(&genomes[gi].accession)).collect();
-    if let (Some((set, file)), Some(mut rows)) = (&a.genes, gene_rows) {
-        rows.retain(|r| !left_out.contains(gcompress::catalog::normalize_accession(&r.accession)));
-        add_genes_from(&a.output, set, file, &rows, a.gene_scores.then_some(true), false, None, gcompress::genes::profile_by_name(&a.gene_profile)?, false)
-            .with_context(|| format!("{} was built, without genes; `gcompress genes add` can add them once they fit", a.output.display()))?;
+    if let (Some((set, _)), Some(genes)) = (&a.genes, &s.genes) {
+        report_genes_added(set, genes);
     }
-    if !s.failed.is_empty() {
-        bail!(
+    let left_out = (!s.failed.is_empty()).then(|| {
+        format!(
             "{} could not be read and {} left out of {} (--keep-going); they are listed in {}, which `gcompress append {} -g {}` takes once their files are fixed",
             plural(s.failed.len() as u64, "genome", "genomes"),
             if s.failed.len() == 1 { "was" } else { "were" },
-            a.output.display(),
+            written.display(),
             list.display(),
-            a.output.display(),
+            written.display(),
             list.display()
-        );
+        )
+    });
+    if let Some(e) = failure {
+        if let Some(why) = left_out {
+            warn!("{why}.");
+        }
+        return Err(e.into());
+    }
+    if let Some(why) = left_out {
+        bail!(why);
     }
     Ok(())
 }
@@ -1063,6 +1083,9 @@ fn build_dry_run(a: &BuildArgs, genomes: &[gcompress::plan::InputGenome], packs:
         }
     };
     check("output", check_writable_output(&a.output, Some(a.force)));
+    if a.genes.is_some() {
+        check("output", gcompress::archive::check_without_genes(&a.output, a.force));
+    }
     check("tables and genes", build_tables_and_genes(a, genomes, packs).map(|_| ()));
     if a.seq_codec != "zstd" {
         check("pack sizes", check_pack_sizes(genomes, packs, &[]));
@@ -1151,7 +1174,7 @@ fn select(ar: &Arc<Archive>, sel: &Selection, default_all: bool) -> Result<(Vec<
             warn!("The query returned no genomes{}.", no_match_hint(q));
         }
         // a first column of something else than accessions is a mistake, not a list of misses
-        let (found, not_found) = ar.resolve_accessions(rows.iter().map(|s| s.as_str()));
+        let (found, not_found) = ar.resolve_accessions(rows.iter().map(|s| s.as_str()).filter(|s| !s.trim().is_empty()));
         if found.is_empty() && !not_found.is_empty() {
             bail!("--sql: none of the {} values of the query's first column is an accession of the archive (the first is {:?}); put the accession first, e.g. SELECT accession FROM genomes WHERE ...", commas(not_found.len() as u64), not_found[0]);
         }
@@ -1224,11 +1247,13 @@ fn read_table(name: &str, files: &[PathBuf], key: Option<&str>, types: &[(String
     info!("Reading table {name} from {}.", files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", "));
     let mut raw = RawTable::read(files).with_context(|| format!("table {name}"))?;
     raw.set_key(key).with_context(|| format!("table {name}"))?;
+    // --null says how these files write a missing value, not what stored values mean
+    raw.set_missing(nulls);
     if let Some(old) = merge_into {
         raw = old.merge(raw);
     }
     let source = files.iter().map(|f| f.file_name().map_or_else(|| f.display().to_string(), |n| n.to_string_lossy().into_owned())).collect::<Vec<_>>().join(", ");
-    let (t, rep) = gcompress::table::encode_raw_ranked(name, &raw, types, nulls, rank, &source).with_context(|| format!("table {name}"))?;
+    let (t, rep) = gcompress::table::encode_raw_ranked(name, &raw, types, &[], rank, &source).with_context(|| format!("table {name}"))?;
     info!(" - {} rows, {} columns; {} stored", commas(rep.rows_kept as u64), t.entry.columns.len(), scaled(t.blob.len() as u64, "B"));
     if rep.not_in_archive > 0 {
         let n = rep.not_in_archive as u64;
@@ -1444,6 +1469,13 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
         std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
         tmp = Some(TmpDirs::new(d));
     }
+    let mut skipped = 0;
+    if let (Some(r), false) = (&gene_reader, want_genome) {
+        // nothing is written for a genome without genes: it need not be decoded
+        let before = ids.len();
+        ids.retain(|&id| r.has(&ar.catalog.genomes[id as usize]));
+        skipped = (before - ids.len()) as u64;
+    }
     // tar members carry the archive's creation time, so the same archive gives the same members
     // (their order in the stream follows the decoding threads, and varies)
     let mtime = timestamp::parse(&ar.catalog.created).unwrap_or_else(timestamp::now_secs);
@@ -1614,7 +1646,7 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
     let el = t0.elapsed().as_secs_f64();
     let b = bytes.load(Ordering::Relaxed);
     info!("Extracted {} genomes, {:.3} GB in {:.2} s ({:.0} MB/s).", commas((ids.len() - losses.genomes()) as u64), b as f64 / 1e9, el, b as f64 / 1e6 / el);
-    let skipped = no_genes.load(Ordering::Relaxed);
+    skipped += no_genes.load(Ordering::Relaxed);
     if skipped > 0 {
         warn!("{} of the selected genomes have no genes; no gene files were written for them.", commas(skipped));
     }
@@ -2053,6 +2085,13 @@ fn add_genes_from(archive: &std::path::Path, set: &str, file: &std::path::Path, 
         warn!("Skipped {} with refused genes: {}{}.", plural(s.refused.len() as u64, "genome", "genomes"), first.join(", "), if s.refused.len() > 10 { ", ..." } else { "" });
         write_refused(&s.refused)?;
     }
+    report_genes_added(set, &s);
+    info!("Archive {:.3} -> {:.3} GB in {:.1} s.", s.old_bytes as f64 / 1e9, s.archive_bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Log what a gene set got.
+fn report_genes_added(set: &str, s: &gcompress::archive::GeneAddSummary) {
     info!(
         "Stored {} genes of {} genomes in {}gene set {set} ({}): {} in {}, {:.2} bytes per gene.",
         commas(s.genes),
@@ -2086,8 +2125,6 @@ fn add_genes_from(archive: &std::path::Path, set: &str, file: &std::path::Path, 
     if s.replaced > 0 {
         info!("Replaced the genes of {} genomes; the old ones are unused until `gcompress compact`.", commas(s.replaced as u64));
     }
-    info!("Archive {:.3} -> {:.3} GB in {:.1} s.", s.old_bytes as f64 / 1e9, s.archive_bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
-    Ok(())
 }
 
 fn cmd_genes_add(a: GenesAddArgs) -> Result<()> {
@@ -2102,7 +2139,7 @@ fn cmd_genes_add(a: GenesAddArgs) -> Result<()> {
 
 fn cmd_genes_drop(a: GenesDropArgs) -> Result<()> {
     let accs = match &a.list {
-        Some(f) => Some(read_accessions(f)?),
+        Some(f) => Some(read_accessions(f)?).filter(|l| !l.is_empty()).map(Some).with_context(|| format!("--list: {} lists no accessions", f.display()))?,
         None => None,
     };
     let n = gcompress::archive::drop_genes(&a.archive, &a.set, accs.as_deref())?;
@@ -3224,14 +3261,6 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         remove.extend(read_accessions(p)?);
     }
     let removed: HashSet<&str> = remove.iter().map(|r| gcompress::catalog::normalize_accession(r)).collect();
-    // a table keeps the rows of genomes the archive will hold: those it has and those added
-    let tables = {
-        // in catalogue order: the archive's genomes, then the new ones in the genome table's order
-        let held: HashMap<&str, u64> = ar.catalog.genomes.iter().enumerate().map(|(i, g)| (g.accession.as_str(), i as u64)).collect();
-        let n = held.len() as u64;
-        let added: HashMap<&str, u64> = all.iter().enumerate().map(|(i, g)| (gcompress::catalog::normalize_accession(&g.accession), n + i as u64)).collect();
-        read_table_args(&a.table, &|x| if removed.contains(x) { None } else { held.get(x).or_else(|| added.get(x)).copied() })?
-    };
     // the genes table is checked before anything is written; its genes once the genomes are in
     let gene_rows = match &a.genes {
         Some((set, file)) => {
@@ -3304,6 +3333,16 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
             too_big += 1;
         }
     }
+    // a table keeps the rows of genomes the archive will hold, in the order its catalogue will
+    // have: the genomes it keeps and gets back by their place in its packs, then the new packs
+    let tables = {
+        let held = ar.catalog.genomes.iter().filter(|g| !removed.contains(g.accession.as_str()));
+        let mut kept: Vec<(u32, u32, &str)> = held.chain(restore.iter().map(|r| &r.entry)).map(|g| (g.pack, g.index, g.accession.as_str())).collect();
+        kept.sort_unstable();
+        let added = packs.iter().flatten().map(|&g| gcompress::catalog::normalize_accession(&fresh[g].accession));
+        let rank: HashMap<&str, u64> = kept.iter().map(|k| k.2).chain(added).zip(0..).collect();
+        read_table_args(&a.table, &|x| rank.get(x).copied())?
+    };
     let first_new_pack = ar.catalog.packs.len();
     let base = ar.state;
     // the append opens the archive itself; this copy of the catalogue is no longer needed
@@ -3390,7 +3429,7 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         &fresh,
         &packs,
         &refs,
-        &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables: Vec::new(), force: false, keep_going: false, representatives: Default::default() },
+        &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables: Vec::new(), genes: None, force: false, keep_going: false, representatives: Default::default() },
         &aopts,
     )?;
     warn_not_found(&s);

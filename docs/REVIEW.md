@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-22 21:55, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-23 06:41, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -38,6 +38,7 @@ reviewed.
 | 10. Third review (2026-12-22) | all 24 bugs, B49–B72, and the smaller ones of §10.1; E13–E20 (pooled packs encode about 16% faster, gzip output at nearly the speed of plain, a genus's proteins in 20 GB, not 129); U15–U20 | none |
 | 11. Timing and size against earlier versions (2026-12-23) | no unexplained loss of speed or size | none: P1 (indexing reference packs), P2 (smaller packs in `append`) and P3 (extracting an updated archive in half the time) are done |
 | 12. Outside review (2026-12-23) | 21 of its 22 bugs are fixed or documented and one cannot happen; C2 makes R232 about 1.9% smaller in all, without a format change | the larger and untested items of §12.3 |
+| 13. Second outside review (2026-12-23) | all 11 bugs, B1–B11, as far as they were real; the halves of E3 and E6 that measured well | none needed for a release (§13.2) |
 
 How far the addressed items were taken:
 
@@ -728,7 +729,7 @@ running them. The ids are that review's own, and are not those of the sections a
 | B2 | Python's `set_threads` after `fork` dropped a thread pool of the parent. | reading; 200 forks showed no hang | **fixed**, as in `pool()` |
 | B3 | SQLite's memory limit is one for the process, so archives with different budgets share it. | reading | documented for Python |
 | B4 | In anchor mode the decoder did not check that a far match and a copy's length stay within the anchors and the genome's own block. | reading | **fixed**, test `copies_stay_in_scope`. The check was too strict at first and refused sound `--anchors` archives; corrected the same day ([DESIGN.md](DESIGN.md) §28) |
-| B5 | `table add --merge` forgot the types of the stored columns: a version `1.10` became `1.1`, with a warning. | confirmed | **fixed**: text stays text and real stays real where that loses nothing |
+| B5 | `table add --merge` forgot the types of the stored columns: a version `1.10` became `1.1`, with a warning. | confirmed | **fixed**: text stays text and real stays real (§13, B5) |
 | B6 | A catalogue of version 1 or 2 was decompressed without a size limit. | reading | **fixed** |
 | B7 | Opening an archive did not check where its gene blobs lie. | reading | **fixed** |
 | B8 | A damaged key column of a table might be skipped. | reading | not a bug: loading the table already decodes that column and fails |
@@ -786,3 +787,44 @@ looked worth more than a small gain.
 - Splitting `main.rs`.
 - Compression, not tested: C3 and C9 for tables (0.1 GB of R232) and gene coordinates (2.9 GB); C4, species that are not in the tree by GC content.
   C7 and E6 need a new format version for very little.
+
+## 13. Second outside review (2026-12-23)
+
+A second review by the same reviewer (Gemini), of commit 342c427, checked in the same way. The ids are again
+that review's own. Tests: `build_with_genes_is_all_or_nothing` and `outside_review_two` (command line),
+`library_strips_gtdb_prefixes` (library), `sections_share_a_budget` (unit), and additions to `outside_review`,
+`prefix_decode_matches_full_decode` and the Python test. 150 tests, the fuzz runs with overflow checks, the Python test and clippy (1.100.1
+and 1.91) pass.
+
+### 13.1 Bugs
+
+| ID | Finding | Evidence | Now |
+|---|---|---|---|
+| B1 | The library did not take `RS_` and `GB_` off accessions: `add_genes` panicked, and `build_archive` stored genomes that no query finds. The command-line tool was not affected. | confirmed | **fixed** for genomes, genes, representatives and new taxonomies; a genome given under two spellings is refused |
+| B2 | `build --genes --force` replaced the old archive before the genes were checked. A refused gene file left an archive without genes in its place. | confirmed | **fixed**: all or nothing, and the new archive is kept as `NAME.without-genes.gcz` ([DESIGN.md](DESIGN.md) §29) |
+| B3 | GFF files with a `##FASTA` section: refused if only a later contig has a description, or if sequences are on one line of more than 255 letters; the difference reported could be one that Prokka's `N` explains; CRLF line ends were not named as the cause. | confirmed | **fixed** |
+| B4 | Python passed over empty accessions. | confirmed | **fixed**: `KeyError` |
+| B5 | `table add --merge --null VALUE` also emptied stored cells that hold that value. A stored column of real numbers could turn into text, one without values lost its type, and a stored value that did not fit was reported as a line of the new file. | confirmed | **fixed**. New numbers with more digits than a real holds are rounded with a warning; until now they turned the column into text or integers |
+| B6 | `append --table` ordered the rows as if the new genomes came in the order of the input. | confirmed; costs size only | **fixed** |
+| B7 | Packs that share a reference pack held its symbols longer than needed, and `--max-memory` counted them once. | confirmed: nine packs, 3.0 GB on 8 threads | **fixed**: 1–7% less memory in that case, and the estimate is right |
+| B8 | SQL: quoted column names with spaces were not loaded ahead; an escaped quote confused the hint about prefixes. | the first confirmed (speed only), the second not: that example works, but an apostrophe in a comment did it | **fixed** |
+| B9 | The sections of a catalogue had a size limit each, but none together. | reading | **fixed**: 4 GiB |
+| B10 | `genes drop` with an empty list wrote a new catalogue, and named a genome twice; `subset` without representatives forgot that the archive marks them. | confirmed | **fixed** |
+| B11 | Two clippy errors with Rust 1.91. | confirmed with 1.91; the pinned toolchain had none | **fixed** |
+
+### 13.2 Speed, compression and features
+
+| ID | Finding | Measured | Now |
+|---|---|---|---|
+| E3 | Partial decoding reserves memory for the whole pack. | with a reference pack: first genome 2.9 → 1.8 GB and 6% faster; without one, the memory is never touched | **done** for packs with a reference |
+| E6 | `extract --files` without `genome` decodes genomes that have no genes. | not timed; it saves the decoding of those genomes | **done**. The other half, `stats`, was only read |
+| E1 | `build --genes` decodes the archive again. | 4.5 of 59 s for 300 genomes | **open**, a small gain |
+| E2 | One thread encodes a large species. | about 7% less build time, but archives with anchors grow 2–25% | **dropped** |
+| E4, E8 | Reading less of the catalogue; one pass fewer in `dnagz`. | no gain | **dropped** |
+| E7 | Distances in `order` on more threads. | 12 s of 33 min | **dropped** |
+| C1 | A literal's price just after a match. | −0.08% on pooled packs, +0.23% on species packs | **dropped** |
+| C2 | Lazy matching. | done before (§12.2) | **done** |
+| C6 | A transform for the header stream. | that stream is 766 MB of R232's 135.9 GB: 0.3% at best, with a new format | **dropped** |
+
+E5, E9, C3–C5 and C7 were only read, or are the open items of §12.3 again. Of the features, `iter_gene_files` was done before. `--json` for
+`info`, `stats` and `table schema`, and more metadata in the Python wheel, are **open** and optional.

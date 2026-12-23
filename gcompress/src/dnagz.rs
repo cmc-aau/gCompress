@@ -170,8 +170,8 @@ fn block(data: &[u8], last: bool, w: &mut Bits) {
             &mut s,
             |s, l| {
                 if let Ok(l) = <&[u8; 8]>::try_from(l) {
-                    for k in 0..8 {
-                        s.0[k & 3][l[k] as usize] += 1;
+                    for (k, &b) in l.iter().enumerate() {
+                        s.0[k & 3][b as usize] += 1;
                     }
                 } else {
                     l.iter().for_each(|&b| s.0[0][b as usize] += 1);

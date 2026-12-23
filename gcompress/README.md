@@ -229,7 +229,8 @@ gcompress table schema gtdb.gcz [NAME | genomes] [--summary]   # also `table lis
 - `table add` refuses a name already in the archive unless `--replace` (swap it) or `--merge`
   is given. `--merge` takes the new file's values for the genomes and columns it has, and keeps
   every other value: a file with `accession` and one new column adds that column. An empty cell
-  in the new file does replace the old value. A column stored as text stays text, so `--types`
+  in the new file does replace the old value. `--null VALUE` applies to the new file only. A column stored as text stays text,
+  and a column of real numbers stays that as long as its values are numbers (a warning says when new ones are rounded), so `--types`
   need not be repeated; `--types col=TYPE` changes it. `build --table NAME=FILE[,FILE...]` and `append --table` add or replace one. Like an
   `append`, a table write goes after the last footer, so an interrupted one changes nothing.
 - `append` leaves tables alone: bringing them up to a new release is the user's job. The row of
@@ -306,6 +307,10 @@ gcompress extract    gtdb.gcz ... --files genome,gff,genes,proteins [--set SET] 
   end (`--refused` writes them all, to a new file or over an earlier such list), and nothing is written. With `--skip-refused`, the genes of
   the other genomes are stored and the refused genomes are skipped (with `--replace`, they keep
   their old genes).
+- `build --genes SET=genes.tsv` stores the genes with the genomes. The archive gets its name only once both
+  are in it. If the genes are refused, an archive already at the output path stays as it is, even with
+  `--force`, and the new one is kept without genes as `NAME.without-genes.gcz`, for `genes add` once
+  they are corrected. With `append --genes`, the append stands if the genes are refused, without genes.
 - Proteins are translated with NCBI's genetic codes, all 27 of them (tables 1–6, 9–16 and
   21–33), with each table's start and stop codons. Prodigal 2.6.3 has three tables wrong: TGA
   is W in its table 10 (NCBI: C), TAG a stop in its table 16 (NCBI: L), and in its table 24 AGA

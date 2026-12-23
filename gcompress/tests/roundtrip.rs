@@ -581,3 +581,47 @@ fn table_input_edge_cases() {
     assert!(format!("{e:#}").contains("none of the 1 accessions"), "{e:#}");
     assert!(encode_raw("m", &raw, &[], &|a| a == "GCF_9.1", "m.csv").is_ok());
 }
+
+/// The library takes accessions with GTDB's prefixes, or spaces around them, as the
+/// command-line tool does, and refuses a genome given under two spellings.
+#[test]
+fn library_strips_gtdb_prefixes() {
+    use gcompress::archive::{add_genes, append_archive, preview_append, AppendOptions, GeneAddOptions};
+    use gcompress::genes::GeneRow;
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = 11u64;
+    let accs = ["GCF_000000001.1", "GCF_000000002.1", "GCF_000000003.1"];
+    let files: Vec<(&str, Vec<u8>)> = accs.iter().map(|a| (*a, fasta(&[("c1", &random_seq(5_000, &mut seed))], 80))).collect();
+    let mut genomes = write_inputs(dir.path(), &files);
+    for (g, spelt) in genomes.iter_mut().zip(["RS_GCF_000000001.1", " GCF_000000002.1", "GB_GCF_000000003.1"]) {
+        g.accession = spelt.to_string();
+    }
+    let out = dir.path().join("a.gcz");
+    let reps = |a: &str| std::iter::once(a.to_string()).collect::<std::collections::HashSet<_>>();
+    build_archive(&genomes[..2], &[vec![0, 1]], &out, &BuildOptions { representatives: reps("RS_GCF_000000001.1"), ..test_opts(0) }).unwrap();
+    verify_all(&out, &files[..2]);
+    let twice = [genomes[0].clone(), gcompress::plan::InputGenome { accession: accs[0].into(), ..genomes[0].clone() }];
+    assert!(build_archive(&twice, &[vec![0, 1]], &dir.path().join("b.gcz"), &test_opts(0)).unwrap_err().to_string().contains("given twice"));
+    let marked = || -> Vec<bool> { Archive::open(&out).unwrap().catalog.genomes.iter().map(|g| g.representative).collect() };
+    assert_eq!(marked(), [true, false]);
+    // already there, in any spelling
+    assert!(append_archive(&out, &genomes[..1], &[vec![0]], &[None], &test_opts(0), &AppendOptions::default()).is_err());
+    let aopts = AppendOptions {
+        representatives: Some(reps("GB_GCF_000000003.1")),
+        retaxonomy: [("RS_GCF_000000001.1".to_string(), "d__B;s__Y".to_string())].into(),
+        ..Default::default()
+    };
+    let s = preview_append(&out, &genomes[2..], &[vec![0]], &[None], &aopts).unwrap();
+    assert_eq!((s.retaxonomized, s.build.n_genomes), (1, 1));
+    append_archive(&out, &genomes[2..], &[vec![0]], &[None], &test_opts(0), &aopts).unwrap();
+    verify_all(&out, &files);
+    assert_eq!(marked(), [false, false, true]);
+    assert_eq!(Archive::open(&out).unwrap().catalog.genomes_in_taxon("s__Y").len(), 1);
+    // genes
+    let gff = dir.path().join("g.gff");
+    std::fs::write(&gff, "##gff-version 3\nc1\tX\trRNA\t3\t60\t.\t+\t.\tID=r\n").unwrap();
+    let row = |a: &str| GeneRow { accession: a.into(), gff: gff.to_str().unwrap().into(), table: None, fna: None, faa: None };
+    let opts = GeneAddOptions { set: "x".into(), profile: gcompress::gff::PROFILE_GFF, ..Default::default() };
+    assert!(add_genes(&out, &[row("RS_GCF_000000001.1"), row(accs[0])], &opts, None).err().unwrap().to_string().contains("twice"));
+    assert_eq!(add_genes(&out, &[row("RS_GCF_000000001.1"), row(accs[1])], &opts, None).unwrap().genomes, 2);
+}

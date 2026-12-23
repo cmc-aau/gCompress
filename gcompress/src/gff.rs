@@ -205,7 +205,8 @@ pub struct GffGenome {
     pub trailer: u8,
     /// How the `##FASTA` section writes the genome: bit 0, headers are whole header lines, not
     /// names ([`TRAILER_FULL`]); bit 1, IUPAC codes other than N are written as N
-    /// ([`TRAILER_N`], Prokka).
+    /// ([`TRAILER_N`], Prokka); bit 2, each sequence is on one line, however long
+    /// ([`TRAILER_UNWRAPPED`]; `trailer` is then 1).
     pub trailer_how: u8,
     /// The order of the gene and protein FASTA records when it is not the rule's: output record
     /// i is rule record `order[k][i]` (empty: the rule's order).
@@ -915,16 +916,18 @@ fn find_order(rule: &[Record], given: &[Record]) -> Option<Vec<u32>> {
 
 pub const TRAILER_FULL: u8 = 1;
 pub const TRAILER_N: u8 = 2;
+pub const TRAILER_UNWRAPPED: u8 = 4;
 
 /// The `##FASTA` section: the genome, with headers and letters as `how` says
 /// ([`GffGenome::trailer_how`]) and lines of `width`.
 fn trailer_text(contigs: &[RawContig], width: u8, how: u8) -> Vec<u8> {
     let mut out = Vec::new();
+    let width = if how & TRAILER_UNWRAPPED != 0 { usize::MAX } else { width.max(1) as usize };
     for c in contigs {
         out.push(b'>');
         out.extend_from_slice(if how & TRAILER_FULL != 0 { &c.header } else { &c.name });
         out.push(b'\n');
-        for line in c.seq.chunks(width.max(1) as usize) {
+        for line in c.seq.chunks(width) {
             if how & TRAILER_N != 0 {
                 out.extend(line.iter().map(|&b| if matches!(b, b'A' | b'C' | b'G' | b'T') { b } else { b'N' }));
             } else {
@@ -1116,6 +1119,11 @@ pub fn parse_gff(input: &genes::GeneInput, contigs: &[RawContig], profile: u8) -
     if text.is_empty() {
         bail!("the GFF file is empty");
     }
+    // the carriage returns of a file without that section are stored like any other text, where
+    // they can be; behind one, the genome is written with LF
+    if text.starts_with("##FASTA\r\n") || text.contains("\n##FASTA\r\n") {
+        bail!("the GFF has CRLF line ends; convert it to LF (e.g. with dos2unix)");
+    }
     // a ##FASTA section (Bakta, Prokka) must be the genome; it is not stored
     let (text, trailer) = match text.strip_prefix("##FASTA\n").map(|t| (0, t)).or_else(|| text.find("\n##FASTA\n").map(|i| (i + 1, &text[i + 9..]))) {
         Some((at, rest)) => (&text[..at], Some(rest)),
@@ -1134,15 +1142,27 @@ pub fn parse_gff(input: &genes::GeneInput, contigs: &[RawContig], profile: u8) -
     if let Some(t) = trailer {
         // the longest line: a contig shorter than the lines of the others may come first
         let width = t.lines().filter(|l| !l.starts_with('>')).map(str::len).max().unwrap_or(0);
-        let full = t.lines().next().is_some_and(|h| h.len() > 1 && contigs.first().is_some_and(|c| h.as_bytes()[1..] != c.name[..]));
-        g.trailer = u8::try_from(width).ok().filter(|&w| w > 0).context("the ##FASTA section has no sequence, or lines longer than 255")?;
+        // any contig may be the first whose header is more than its name
+        let full = t.lines().filter_map(|l| l.strip_prefix('>')).zip(contigs).any(|(h, c)| h.as_bytes() != &c.name[..]);
+        if width == 0 {
+            bail!("the ##FASTA section has no sequence");
+        }
         g.trailer_how = if full { TRAILER_FULL } else { 0 };
+        g.trailer = u8::try_from(width).unwrap_or_else(|_| {
+            // longer lines are whole sequences
+            g.trailer_how |= TRAILER_UNWRAPPED;
+            1
+        });
         let as_is = trailer_text(contigs, g.trailer, g.trailer_how);
         if t.as_bytes() != as_is {
             // Prokka writes IUPAC codes as N
             g.trailer_how |= TRAILER_N;
-            if t.as_bytes() != trailer_text(contigs, g.trailer, g.trailer_how) {
-                genes::first_difference("##FASTA section (the genome, as the GFF holds it)", t.as_bytes(), &as_is)?;
+            let with_n = trailer_text(contigs, g.trailer, g.trailer_how);
+            if t.as_bytes() != with_n {
+                // told against the one that agrees for longer
+                let agree = |x: &[u8]| t.bytes().zip(x).take_while(|(a, b)| a == *b).count();
+                let nearer = if agree(&with_n) > agree(&as_is) { &with_n } else { &as_is };
+                genes::first_difference("##FASTA section (the genome, as the GFF holds it)", t.as_bytes(), nearer)?;
             }
         }
     }
@@ -2010,7 +2030,7 @@ impl GffBlob {
             g.form = h.u8()?;
             g.trailer = h.u8()?;
             g.trailer_how = h.u8()?;
-            if g.trailer_how > (TRAILER_FULL | TRAILER_N) {
+            if g.trailer_how > (TRAILER_FULL | TRAILER_N | TRAILER_UNWRAPPED) {
                 bail!("corrupt gene blob: FASTA section");
             }
             g.ffn_types = h.str()?;

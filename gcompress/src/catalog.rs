@@ -17,6 +17,7 @@ use crate::varint::{Reader, Writer};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const CATALOG_MAGIC: &[u8; 4] = b"GCZC";
 /// Version 1: no reference packs. Version 2 adds each pack's reference pack. Version 3 is the
@@ -40,6 +41,9 @@ const GENOME_CHUNK: usize = 32_768;
 const SECTION_LEVEL: i32 = 19;
 /// Upper bound on a decompressed section (a chunk is a few megabytes).
 const MAX_SECTION_BYTES: u64 = 1 << 31;
+/// Upper bound on the decompressed sections of a catalogue together: R232's take 46 MB. A small
+/// file can hold very many sections that each expand to gigabytes.
+const MAX_CATALOG_BYTES: u64 = 1 << 32;
 /// Smallest genome entry in a version 3 chunk: accession length, six numbers, flags, MD5.
 const MIN_GENOME_BYTES: usize = 24;
 
@@ -90,8 +94,8 @@ pub struct Catalog {
     pub tables: Vec<TableEntry>,
     /// Gene sets (catalogue version 5).
     pub gene_sets: Vec<GeneSet>,
-    /// Set in a catalogue read for a few genomes ([`Self::from_stored_only`]) when the archive
-    /// marks representatives, whether or not one of those genomes is one.
+    /// The archive says which genomes are species representatives, even if none of those in this
+    /// catalogue is one.
     pub marks_representatives: bool,
 }
 
@@ -188,13 +192,24 @@ fn read_gene_dir(items: u64, z: &[u8], n_packs: usize) -> Result<Vec<GeneSet>> {
 
 /// Decompress one zstd section, refusing one that grows beyond [`MAX_SECTION_BYTES`].
 fn unzstd(data: &[u8]) -> Result<Vec<u8>> {
+    unzstd_within(data, MAX_SECTION_BYTES, &AtomicU64::new(0))
+}
+
+/// Decompress a section, one of several that may take `limit` bytes together and have taken
+/// `used` so far. They are counted as they expand, before all of them are in memory.
+fn unzstd_within(data: &[u8], limit: u64, used: &AtomicU64) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut out = Vec::new();
-    zstd::stream::read::Decoder::new(data)?.take(MAX_SECTION_BYTES + 1).read_to_end(&mut out)?;
-    if out.len() as u64 > MAX_SECTION_BYTES {
-        bail!("catalogue section is too large");
+    let mut r = zstd::stream::read::Decoder::new(data)?;
+    loop {
+        let n = r.by_ref().take(1 << 20).read_to_end(&mut out)? as u64;
+        if n == 0 {
+            return Ok(out);
+        }
+        if used.fetch_add(n, Ordering::Relaxed) + n > limit || out.len() as u64 > MAX_SECTION_BYTES {
+            bail!("the catalogue is too large");
+        }
     }
-    Ok(out)
 }
 
 impl Catalog {
@@ -385,7 +400,8 @@ impl Catalog {
         if !ordered {
             bail!("unexpected catalogue sections");
         }
-        let raw: Vec<Vec<u8>> = sections.par_iter().map(|(_, _, z)| unzstd(z)).collect::<Result<_>>()?;
+        let used = AtomicU64::new(0);
+        let raw: Vec<Vec<u8>> = sections.par_iter().map(|(_, _, z)| unzstd_within(z, MAX_CATALOG_BYTES, &used)).collect::<Result<_>>()?;
 
         let mut r = Reader::new(&raw[0]);
         let mut c = Catalog { version: v, tool_version: r.str()?, created: r.str()?, params: r.str()?, ..Default::default() };
@@ -434,14 +450,16 @@ impl Catalog {
         const TASKS: usize = 12;
         let reps = reps_sec.map(|(items, z)| -> Result<Vec<u8>> {
             let bits = unzstd(z)?;
-            // a bit for each genome, none past the last, and one set at least
+            // a bit for each genome, none past the last (none is set in a selection from an
+            // archive that marks representatives and has none of them)
             let past = ng % 8 != 0 && bits.last().is_some_and(|b| b >> (ng % 8) != 0);
-            if items != ng || bits.len() as u64 != ng.div_ceil(8) || past || bits.iter().all(|&b| b == 0) {
+            if items != ng || bits.len() as u64 != ng.div_ceil(8) || past {
                 bail!("bad catalogue section of representatives");
             }
             Ok(bits)
         });
         let reps = reps.transpose()?;
+        c.marks_representatives = reps.is_some();
         if let Some(only) = only {
             return c.parse_only(only, &raw, &sections, n_taxa_sec, gene_sec, table_sec, reps.as_deref());
         }
@@ -938,7 +956,6 @@ pub fn taxon_matches(taxonomy: &str, query: &str) -> bool {
     }
 }
 
-/// Strip GTDB's "RS_"/"GB_" prefixes from an accession.
 /// Accessions name output files, so they must be safe as a single path component: not empty,
 /// not `.` or `..`, and free of path separators, whitespace and control characters.
 pub fn check_accession(a: &str) -> anyhow::Result<()> {
@@ -965,6 +982,7 @@ pub fn nested_dir(accession: &str) -> Option<String> {
     })
 }
 
+/// An accession as archives store it: without GTDB's `RS_` or `GB_` and without spaces around it.
 pub fn normalize_accession(a: &str) -> &str {
     let a = a.trim();
     if a.len() > 3 && (a.starts_with("RS_") || a.starts_with("GB_")) {
@@ -977,6 +995,16 @@ pub fn normalize_accession(a: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sections share one budget, and are stopped as they expand (review 13, B9).
+    #[test]
+    fn sections_share_a_budget() {
+        let z = zstd::bulk::compress(&vec![0u8; 3 << 20], 3).unwrap();
+        let used = AtomicU64::new(0);
+        assert_eq!(unzstd_within(&z, 7 << 20, &used).unwrap().len(), 3 << 20);
+        assert_eq!(unzstd_within(&z, 7 << 20, &used).unwrap().len(), 3 << 20);
+        assert!(unzstd_within(&z, 7 << 20, &used).unwrap_err().to_string().contains("too large"));
+    }
 
     #[test]
     fn roundtrip_and_query() {
@@ -1234,7 +1262,11 @@ mod tests {
                 Catalog::from_stored(&pack_sections(&s).unwrap())
             };
             assert!(with(&|_| ()).is_ok());
-            assert!(with(&|s| s.2.push(0)).is_err() && with(&|s| s.1 += 1).is_err() && with(&|s| s.2.fill(0)).is_err());
+            assert!(with(&|s| s.2.push(0)).is_err() && with(&|s| s.1 += 1).is_err());
+            // none of the genomes is one, and the archive says so
+            let none = with(&|s| s.2.fill(0)).unwrap();
+            assert!(none.has_representatives() && none.genomes.iter().all(|g| !g.representative));
+            assert!(Catalog::from_stored(&none.to_stored().unwrap()).unwrap().has_representatives());
             assert!(with(&|s| { s.2.pop(); }).is_err());
             if n % 8 != 0 {
                 assert!(with(&|s| *s.2.last_mut().unwrap() |= 0x80).is_err(), "a bit past the last genome");

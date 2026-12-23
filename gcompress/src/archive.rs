@@ -20,6 +20,7 @@
 //! instead of searching back through what has been written so far (review E6).
 
 use crate::catalog::{Catalog, GenomeEntry, PackEntry};
+use crate::gseq::Reference;
 use crate::genes::{self, BlobRef, GeneRow, GeneSet, Live};
 use crate::pack::{self, CodecOptions, DecodedPack, GenomeMeta, StreamInfo};
 use crate::plan::InputGenome;
@@ -123,6 +124,55 @@ pub struct BuildOptions {
     /// Accessions of the species representatives, which the catalogue then marks. `append`
     /// takes them in [`AppendOptions`].
     pub representatives: std::collections::HashSet<String>,
+    /// Genes to store with the genomes (`build` only; [`add_genes`] adds them to an archive).
+    pub genes: Option<BuildGenes>,
+}
+
+/// The genes of a build: what [`add_genes`] takes. The rows of genomes that
+/// [`BuildOptions::keep_going`] leaves out are left out too.
+pub struct BuildGenes {
+    pub rows: Vec<GeneRow>,
+    pub options: GeneAddOptions,
+}
+
+/// The error of a build whose genomes were stored and whose genes were not: `out` was not
+/// written, and the archive, complete but without genes, is kept beside it.
+#[derive(Debug)]
+pub struct GenesNotStored {
+    pub out: std::path::PathBuf,
+    /// The archive without genes ([`without_genes_path`]).
+    pub kept: std::path::PathBuf,
+    pub summary: BuildSummary,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for GenesNotStored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} was not written, as its genes could not be stored. The archive without genes is kept as {}: `gcompress genes add` can add them once they fit", self.out.display(), self.kept.display())
+    }
+}
+
+impl std::error::Error for GenesNotStored {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+/// Where a build of `out` keeps the archive if its genes cannot be stored:
+/// `gtdb.without-genes.gcz` for `gtdb.gcz`.
+pub fn without_genes_path(out: &Path) -> std::path::PathBuf {
+    let name = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    out.with_file_name(format!("{}.without-genes.gcz", name.strip_suffix(".gcz").unwrap_or(&name)))
+}
+
+/// Check, before a build with genes, that [`without_genes_path`] is free or may be replaced.
+pub fn check_without_genes(out: &Path, force: bool) -> Result<()> {
+    let kept = without_genes_path(out);
+    match kept.symlink_metadata() {
+        Ok(m) if m.is_dir() => bail!("{} is a directory; the build would keep its archive there if the genes did not fit", kept.display()),
+        Ok(_) if !force => bail!("{} exists, kept by a build whose genes could not be stored; add its genes with `gcompress genes add`, remove it, or replace it with --force", kept.display()),
+        _ => Ok(()),
+    }
 }
 
 /// Estimated peak memory of encoding a pack of `bases` residues with `reference` reference
@@ -304,7 +354,7 @@ where
             if self.gate.stopped() {
                 return;
             }
-            match self.ar.decode_for(root, members, has_deps, Cow::Borrowed(&[])) {
+            match self.ar.decode_for(root, members, has_deps, Reference::default()) {
                 Ok(d) => {
                     if has_deps {
                         // an error is met again, and reported for the packs it affects, below
@@ -380,9 +430,11 @@ where
 
 /// The symbols of a reference pack, or why there are none, for each of the `n` packs that need
 /// them. The last pack to start gets the memory itself (see [`Archive::decode_dependant`]).
-fn share(syms: Result<Vec<u8>>, n: usize) -> Vec<Arc<Result<Vec<u8>>>> {
-    std::iter::repeat_n(Arc::new(syms), n).collect()
+fn share(syms: Result<Vec<u8>>, n: usize) -> Vec<SharedSymbols> {
+    std::iter::repeat_n(syms.map(Arc::new).map_err(Arc::new), n).collect()
 }
+
+type SharedSymbols = std::result::Result<Arc<Vec<u8>>, Arc<anyhow::Error>>;
 
 /// What [`Archive::par_for_each_or`] is told of its work.
 #[derive(Clone, Copy, Default)]
@@ -431,6 +483,8 @@ pub struct BuildSummary {
     /// With [`BuildOptions::keep_going`]: the genomes left out (indices into the genome list,
     /// in order) and why.
     pub failed: Vec<(usize, String)>,
+    /// The genes stored, with [`BuildOptions::genes`].
+    pub genes: Option<GeneAddSummary>,
 }
 
 struct PackResult {
@@ -443,8 +497,11 @@ struct PackResult {
 }
 
 /// Build an archive at `out`. It is written to `<out>.tmp` and renamed into place when
-/// complete, so a failed build leaves neither a partial archive nor a damaged earlier one.
+/// complete, genes included, so a failed build leaves neither a partial archive nor a damaged
+/// earlier one. If only the genes fail, the archive without them is kept beside it
+/// ([`GenesNotStored`]).
 pub fn build_archive(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, opts: &BuildOptions) -> Result<BuildSummary> {
+    let genomes = &*checked_accessions(genomes)?;
     let mut placed = vec![false; genomes.len()];
     for &g in packs.iter().flatten() {
         match placed.get_mut(g) {
@@ -454,7 +511,60 @@ pub fn build_archive(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, 
         }
     }
     crate::table::check_view_width(&opts.tables.iter().map(|t| t.entry.clone()).collect::<Vec<_>>(), &[])?;
-    write_then_rename(out, opts.force, |tmp| build_archive_at(genomes, packs, tmp, opts))
+    if opts.genes.is_some() {
+        check_without_genes(out, opts.force)?;
+    }
+    write_then_rename(out, opts.force, |tmp| {
+        let mut summary = build_archive_at(genomes, packs, tmp, opts)?;
+        let Some(genes) = &opts.genes else { return Ok(summary) };
+        let left_out: std::collections::HashSet<&str> = summary.failed.iter().map(|&(gi, _)| genomes[gi].accession.as_str()).collect();
+        let rows: Cow<[GeneRow]> = match left_out.is_empty() {
+            true => Cow::Borrowed(&genes.rows),
+            false => Cow::Owned(genes.rows.iter().filter(|r| !left_out.contains(crate::catalog::normalize_accession(&r.accession))).cloned().collect()),
+        };
+        if rows.is_empty() && !left_out.is_empty() {
+            return Ok(summary);
+        }
+        if opts.verbose {
+            log::info!("Checking and storing the genes of {} genomes in gene set {}.", rows.len(), genes.options.set);
+        }
+        match add_genes_to_new(tmp, &rows, &genes.options, opts.max_memory) {
+            Ok(s) => {
+                summary.archive_bytes = s.archive_bytes;
+                summary.genes = Some(s);
+                Ok(summary)
+            }
+            // the genomes may have taken hours to encode
+            Err(source) if Archive::open(tmp).is_ok() => {
+                let kept = without_genes_path(out);
+                if let Err(e) = std::fs::rename(tmp, &kept) {
+                    return Err(source.context(format!("the genes could not be stored, and the archive without them could not be kept as {} ({e})", kept.display())));
+                }
+                sync_dir_of(&kept);
+                Err(GenesNotStored { out: out.to_path_buf(), kept, summary, source }.into())
+            }
+            Err(e) => Err(e),
+        }
+    })
+}
+
+/// `genomes` with their accessions as archives store them (without GTDB's `RS_` or `GB_`),
+/// each checked to be usable as a file name and given once.
+fn checked_accessions(genomes: &[InputGenome]) -> Result<Cow<'_, [InputGenome]>> {
+    let mut seen = std::collections::HashSet::with_capacity(genomes.len());
+    let mut as_stored = true;
+    for g in genomes {
+        let a = crate::catalog::normalize_accession(&g.accession);
+        crate::catalog::check_accession(a)?;
+        if !seen.insert(a) {
+            bail!("genome {a} is given twice");
+        }
+        as_stored &= a == g.accession;
+    }
+    Ok(match as_stored {
+        true => Cow::Borrowed(genomes),
+        false => Cow::Owned(genomes.iter().map(|g| InputGenome { accession: crate::catalog::normalize_accession(&g.accession).to_string(), ..g.clone() }).collect()),
+    })
 }
 
 /// Write a new archive to `<out>.tmp` with `write`, then rename it to `out`. The temporary
@@ -515,11 +625,12 @@ fn sync_dir_of(path: &Path) {
 
 /// Write a catalogue and its footer after data written in place at the end of an archive:
 /// the data reaches the disk before the footer that names it, so a crash cannot leave a
-/// footer that points at data that was never written.
-fn commit_catalog(w: &mut BufWriter<File>, pos: u64, cat: &Catalog, before: &Archive) -> Result<u64> {
+/// footer that points at data that was never written. `before` is the stored catalogue it
+/// follows, whose unchanged sections are taken over.
+fn commit_catalog(w: &mut BufWriter<File>, pos: u64, cat: &Catalog, before: &[u8]) -> Result<u64> {
     w.flush()?;
     w.get_ref().sync_data()?;
-    let end = write_stored_catalog(w, pos, &cat.to_stored_after(&before.stored_catalog()?)?)?;
+    let end = write_stored_catalog(w, pos, &cat.to_stored_after(before)?)?;
     w.flush()?;
     w.get_ref().sync_all()?;
     Ok(end)
@@ -661,6 +772,7 @@ fn write_packs<W: Write>(
     summary: &mut BuildSummary,
     refs: Option<(&[Option<u32>], &Archive)>,
 ) -> Result<(Vec<PackEntry>, Vec<GenomeEntry>, u64)> {
+    let representatives = normalized(&opts.representatives);
     let start = Instant::now();
     let abort = AtomicBool::new(false);
     let done_bases = AtomicU64::new(0);
@@ -850,7 +962,7 @@ fn write_packs<W: Write>(
                     n_records: m.n_records,
                     md5: m.md5,
                     raw_mode: m.raw_mode,
-                    representative: opts.representatives.contains(crate::catalog::normalize_accession(&g.accession)),
+                    representative: representatives.contains(g.accession.as_str()),
                 });
                 summary.raw_mode_genomes += m.raw_mode as usize;
                 summary.crlf_genomes += m.crlf as usize;
@@ -1037,6 +1149,11 @@ fn check_drop_tables(cat: &Catalog, aopts: &AppendOptions) -> Result<()> {
     Ok(())
 }
 
+/// Accessions as archives store them, to look up.
+fn normalized(accessions: &std::collections::HashSet<String>) -> std::collections::HashSet<&str> {
+    accessions.iter().map(|a| crate::catalog::normalize_accession(a)).collect()
+}
+
 /// Every genome to restore must still have a free place in its pack and an unused accession.
 fn check_restore(cat: &Catalog, restore: &[RemovedGenome]) -> Result<()> {
     if restore.is_empty() {
@@ -1071,12 +1188,13 @@ fn edit_catalog(cat: &mut Catalog, aopts: &AppendOptions, sum: &mut AppendSummar
     cat.genomes.retain(|g| !remove.contains(g.accession.as_str()));
     sum.removed = before - cat.genomes.len();
     let mut taxon_id: HashMap<String, u32> = cat.taxa.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
+    let retaxonomy: HashMap<&str, &String> = aopts.retaxonomy.iter().map(|(a, t)| (crate::catalog::normalize_accession(a), t)).collect();
     for g in cat.genomes.iter_mut() {
-        if let Some(t) = aopts.retaxonomy.get(&g.accession).filter(|t| !t.is_empty()) {
+        if let Some(t) = retaxonomy.get(g.accession.as_str()).filter(|t| !t.is_empty()) {
             let id = intern_taxon(&mut cat.taxa, &mut taxon_id, t);
             if id != g.taxon {
                 if detail {
-                    sum.reclassified.push((g.accession.clone(), cat.taxa[g.taxon as usize].clone(), t.clone()));
+                    sum.reclassified.push((g.accession.clone(), cat.taxa[g.taxon as usize].clone(), t.to_string()));
                 }
                 g.taxon = id;
                 sum.retaxonomized += 1;
@@ -1091,9 +1209,9 @@ fn edit_catalog(cat: &mut Catalog, aopts: &AppendOptions, sum: &mut AppendSummar
         }
     }
     sum.restored = aopts.restore.len();
-    if let Some(reps) = &aopts.representatives {
+    if let Some(reps) = aopts.representatives.as_ref().map(normalized) {
         for g in cat.genomes.iter_mut() {
-            let is = reps.contains(&g.accession);
+            let is = reps.contains(g.accession.as_str());
             sum.marked += (is && !g.representative) as usize;
             sum.unmarked += (!is && g.representative) as usize;
             g.representative = is;
@@ -1109,6 +1227,7 @@ fn edit_catalog(cat: &mut Catalog, aopts: &AppendOptions, sum: &mut AppendSummar
 /// What [`append_archive`] would do with the same arguments, without locking or writing
 /// anything: its summary, plus the genomes that would be removed and reclassified.
 pub fn preview_append(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>], refs: &[Option<u32>], aopts: &AppendOptions) -> Result<AppendSummary> {
+    let genomes = &*checked_accessions(genomes)?;
     if refs.len() != packs.len() {
         bail!("append: one reference entry per pack expected");
     }
@@ -1280,8 +1399,9 @@ pub fn plan_append(
         }
     }
     // representatives first, as in the packs `plan_packs` makes
+    let representatives = normalized(&opts.representatives);
     for p in &mut packs {
-        crate::plan::representatives_first(p, |g| opts.representatives.contains(crate::catalog::normalize_accession(&genomes[g].accession)));
+        crate::plan::representatives_first(p, |g| representatives.contains(crate::catalog::normalize_accession(&genomes[g].accession)));
     }
     if !homeless.is_empty() {
         let sub: Vec<InputGenome> = homeless.iter().map(|&i| genomes[i].clone()).collect();
@@ -1304,6 +1424,7 @@ pub fn plan_append(
 /// [`Archive::new_genomes`]. A pack with a reference matches against that existing pack, which is
 /// then decoded whenever the new pack is.
 pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>], refs: &[Option<u32>], opts: &BuildOptions, aopts: &AppendOptions) -> Result<AppendSummary> {
+    let genomes = &*checked_accessions(genomes)?;
     if refs.len() != packs.len() {
         bail!("append: one reference entry per pack expected");
     }
@@ -1379,8 +1500,8 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
         sum.with_reference = refs.iter().filter(|r| r.is_some()).count();
         let (pe, mut ge, pos) = write_packs(&mut w, old_len, genomes, packs, cat.packs.len(), &taxon_id, opts, &mut sum.build, Some((refs, &ar)))?;
         ge.sort_by_key(|g| (g.pack, g.index));
-        if let Some(reps) = &aopts.representatives {
-            ge.iter_mut().for_each(|g| g.representative = reps.contains(&g.accession));
+        if let Some(reps) = aopts.representatives.as_ref().map(normalized) {
+            ge.iter_mut().for_each(|g| g.representative = reps.contains(g.accession.as_str()));
         }
         sum.build.n_genomes = ge.len();
         cat.packs.extend(pe);
@@ -1391,7 +1512,7 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
         sum.tables_dropped = aopts.drop_tables.len();
         cat.tables.extend(written);
         cat.params = format!("{} | append {}: {}", cat.params, crate::timestamp::now_iso(), opts.params);
-        commit_catalog(&mut w, pos, &cat, &ar)
+        commit_catalog(&mut w, pos, &cat, &ar.stored_catalog()?)
     })();
     match result {
         Ok(end) => {
@@ -2356,7 +2477,8 @@ impl Archive {
                 genomes,
                 tables,
                 gene_sets,
-                marks_representatives: false,
+                // a selection without representatives still says that none of its genomes is one
+                marks_representatives: cat.has_representatives(),
             };
             let end = write_catalog(&mut w, pos, &new)?;
             w.flush()?;
@@ -2497,7 +2619,7 @@ impl Archive {
     /// Resolve accessions (RS_/GB_ prefixes allowed) to genome ids: the ids found, and the
     /// accessions not in the archive.
     pub fn resolve_accessions<'a>(&self, accs: impl Iterator<Item = &'a str>) -> (Vec<u32>, Vec<String>) {
-        let accs: Vec<&str> = accs.map(crate::catalog::normalize_accession).filter(|a| !a.is_empty()).collect();
+        let accs: Vec<&str> = accs.map(crate::catalog::normalize_accession).collect();
         let (mut found, mut missing) = (Vec::new(), Vec::new());
         for (a, id) in accs.iter().zip(self.lookup(&accs)) {
             match id {
@@ -2552,13 +2674,14 @@ impl Archive {
         // more packs every thread already has a pack to decode, and a thread waiting on a
         // parallel render starts decoding another pack while its own is still in memory: on all
         // of R232 at 48 threads that raised peak memory from 27 GB to 45 GB for no gain in speed.
-        // a group holds its packs' decoded sequence, their bytes, and the root's symbols while
-        // packs that reference it are decoded
+        // a group holds its packs' decoded sequence, their bytes, and the root's symbols: each
+        // pack that references it is decoded behind them, in a copy but for the last
         let cost = |(root, items): &(u32, Vec<PackMembers>)| -> u64 {
             let packs: u64 = items.iter().map(|(pack, members)| self.decode_memory(*pack, members, *pack == *root && items.len() > 1)).sum();
-            let root_only = if items.iter().any(|(p, _)| p == root) { 0 } else { self.catalog.packs[*root as usize].raw_bytes };
+            let deps = items.iter().filter(|(p, _)| p != root).count() as u64;
+            let root_syms = deps * self.catalog.packs[*root as usize].raw_bytes;
             let held: u64 = items.iter().flat_map(|i| &i.1).map(|&id| self.catalog.genomes[id as usize].raw_size).sum::<u64>() / 100 * held_percent;
-            packs + root_only + held
+            packs + root_syms + held
         };
         // When the memory budget holds packs back, threads are idle as well, and a pack is
         // only ever started within the budget: its genomes are rendered in parallel then too.
@@ -2606,7 +2729,7 @@ impl Archive {
             let deps: Vec<&PackMembers> = items.iter().filter(|(p, _)| p != root).collect();
             let mut root_syms: Option<Vec<u8>> = None;
             if let Some((_, members)) = items.iter().find(|(p, _)| p == root) {
-                match self.decode_for(*root, members, !deps.is_empty(), Cow::Borrowed(&[])) {
+                match self.decode_for(*root, members, !deps.is_empty(), Reference::default()) {
                     Ok(d) => {
                         render(&d, members)?;
                         if !deps.is_empty() {
@@ -2631,10 +2754,15 @@ impl Archive {
     /// Estimated memory of decoding `pack` for `members`: its bytes and its sequence up to
     /// the last wanted genome (all of it when `full`), plus a share for rendered genomes.
     fn decode_memory(&self, pack: u32, members: &[u32], full: bool) -> u64 {
+        let share = self.decode_bases(pack, members, full);
+        self.catalog.packs[pack as usize].len + share + share / 8 + (64 << 20)
+    }
+
+    /// About how much sequence decoding `pack` for `members` gives.
+    fn decode_bases(&self, pack: u32, members: &[u32], full: bool) -> u64 {
         let p = &self.catalog.packs[pack as usize];
         let last = members.iter().map(|&id| self.catalog.genomes[id as usize].index as u64 + 1).max().unwrap_or(0);
-        let share = if full || p.n_genomes == 0 { p.raw_bytes } else { (p.raw_bytes as u128 * last as u128 / p.n_genomes as u128) as u64 };
-        p.len + share + share / 8 + (64 << 20)
+        if full || p.n_genomes == 0 { p.raw_bytes } else { (p.raw_bytes as u128 * last as u128 / p.n_genomes as u128) as u64 }
     }
 
     /// The error of a pack whose reference pack `root` is lost with error `e`: damage of its own
@@ -2645,20 +2773,16 @@ impl Archive {
 
     /// Decode a pack for `members` with the symbols of its reference pack `root` (see [`share`]).
     /// The last pack that needs them decodes in their memory, the others in a copy.
-    fn decode_dependant(&self, pack: u32, members: &[u32], root: u32, syms: Arc<Result<Vec<u8>>>) -> Result<DecodedPack> {
-        match Arc::try_unwrap(syms) {
-            Ok(Ok(syms)) => self.decode_for(pack, members, false, Cow::Owned(syms)),
-            Ok(Err(e)) => Err(self.damage_with_root(pack, root, &e)),
-            Err(syms) => match &*syms {
-                Ok(syms) => self.decode_for(pack, members, false, Cow::Borrowed(syms)),
-                Err(e) => Err(self.damage_with_root(pack, root, e)),
-            },
+    fn decode_dependant(&self, pack: u32, members: &[u32], root: u32, syms: SharedSymbols) -> Result<DecodedPack> {
+        match syms {
+            Ok(syms) => self.decode_for(pack, members, false, syms.into()),
+            Err(e) => Err(self.damage_with_root(pack, root, &e)),
         }
     }
 
     /// Decode a pack for `members`: only up to the last of them, unless they are the whole
     /// pack or `full` is requested. `reference` must be the pack's reference symbols, if any.
-    fn decode_for(&self, pack: u32, members: &[u32], full: bool, reference: Cow<[u8]>) -> Result<DecodedPack> {
+    fn decode_for(&self, pack: u32, members: &[u32], full: bool, reference: Reference) -> Result<DecodedPack> {
         let n_in_pack = self.catalog.packs[pack as usize].n_genomes as usize;
         let want: Vec<usize>;
         let w = if !full && members.len() < n_in_pack {
@@ -2831,14 +2955,33 @@ enum Checked {
 /// checked against its genome as stored (see [`genes::parse_prodigal`]); if any is refused, every
 /// genome is still checked, nothing is kept, and the error is a [`GenesRefused`] listing them.
 pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memory: Option<u64>) -> Result<GeneAddSummary> {
+    let (file, ar) = open_for_change(path)?;
+    add_genes_in(path, file, ar, None, rows, opts, max_memory)
+}
+
+/// [`add_genes`] to an archive that was just written and has no name yet, at `tmp` (which the
+/// caller has locked): the genes and the new catalogue take the place of its catalogue, so
+/// nothing in the file is unused. If they fail, the catalogue is written back.
+fn add_genes_to_new(tmp: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memory: Option<u64>) -> Result<GeneAddSummary> {
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(tmp).with_context(|| format!("opening {}", tmp.display()))?;
+    let ar = Archive::from_file(file.try_clone()?, tmp, None, false)?;
+    let tail_len = ar.catalog_bytes + FOOTER_LEN;
+    let mut tail = vec![0u8; tail_len as usize];
+    file.read_exact_at(&mut tail, ar.file_len - tail_len)?;
+    add_genes_in(tmp, file, ar, Some(tail), rows, opts, max_memory)
+}
+
+/// The work of [`add_genes`], or with `tail`, the catalogue and footer of a new archive, that of
+/// [`add_genes_to_new`].
+fn add_genes_in(path: &Path, file: File, mut ar: Archive, tail: Option<Vec<u8>>, rows: &[GeneRow], opts: &GeneAddOptions, max_memory: Option<u64>) -> Result<GeneAddSummary> {
     use std::sync::Mutex;
     genes::check_set_name(&opts.set)?;
     if rows.is_empty() {
         bail!("the genes table lists no genomes: nothing to add");
     }
-    let (file, mut ar) = open_for_change(path)?;
     ar.max_memory = max_memory;
-    let old_len = ar.file_len;
+    // what is written goes here
+    let old_len = ar.file_len - tail.as_ref().map_or(0, |t| t.len() as u64);
     let cat = &ar.catalog;
     let existing = cat.gene_sets.iter().position(|s| s.name == opts.set);
     if let Some(i) = existing {
@@ -2859,8 +3002,9 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
     let mut by_acc: HashMap<&str, &GeneRow> = HashMap::with_capacity(rows.len());
     let mut unknown = Vec::new();
     for (row, id) in rows.iter().zip(cat.lookup(&rows.iter().map(|r| r.accession.as_str()).collect::<Vec<_>>())) {
-        if by_acc.insert(row.accession.as_str(), row).is_some() {
-            bail!("the genes table lists {} twice", row.accession);
+        let accession = crate::catalog::normalize_accession(&row.accession);
+        if by_acc.insert(accession, row).is_some() {
+            bail!("the genes table lists {accession} twice");
         }
         match id {
             Some(id) => ids.push(id),
@@ -2877,8 +3021,13 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
         let accs: Vec<&str> = present.iter().take(10).map(|&id| cat.genomes[id as usize].accession.as_str()).collect();
         bail!("{} genome{} already {} genes in set {} (use --replace): {}{}", present.len(), if present.len() == 1 { "" } else { "s" }, if present.len() == 1 { "has" } else { "have" }, opts.set, accs.join(", "), if present.len() > 10 { ", ..." } else { "" });
     }
-    let _mark = TailMark::new(path, old_len)?;
-    if ar.trailing_bytes > 0 {
+    let before = match &tail {
+        Some(t) => t[..ar.catalog_bytes as usize].to_vec(),
+        None => ar.stored_catalog()?,
+    };
+    // an archive without a name yet is removed when its build is stopped, not repaired
+    let _mark = tail.is_none().then(|| TailMark::new(path, old_len)).transpose()?;
+    if tail.is_none() && ar.trailing_bytes > 0 {
         // left by an interrupted append
         file.set_len(old_len)?;
     }
@@ -3040,7 +3189,7 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
         }
         let verb = if present.is_empty() { "add" } else { "replace" };
         cat.params = format!("{} | genes {verb} {} {}: {}", cat.params, opts.set, crate::timestamp::now_iso(), opts.source);
-        let end = commit_catalog(&mut w, pos, &cat, &ar)?;
+        let end = commit_catalog(&mut w, pos, &cat, &before)?;
         sum.archive_bytes = end;
         Ok(sum)
     })();
@@ -3048,6 +3197,9 @@ pub fn add_genes(path: &Path, rows: &[GeneRow], opts: &GeneAddOptions, max_memor
         Ok(sum) => Ok(sum),
         Err(e) => {
             let _ = file.set_len(old_len);
+            if let Some(t) = &tail {
+                let _ = file.write_all_at(t, old_len);
+            }
             let _ = file.sync_all();
             if e.is::<GenesRefused>() {
                 Err(e)
@@ -3066,13 +3218,17 @@ pub fn drop_genes(path: &Path, set: &str, accessions: Option<&[String]>) -> Resu
     let old_len = ar.file_len;
     let mut cat = ar.catalog.clone();
     let si = cat.gene_sets.iter().position(|s| s.name == set).with_context(|| format!("the archive has no gene set {set}"))?;
+    if accessions.is_some_and(|a| a.is_empty()) {
+        // a new catalogue would only add dead space
+        return Ok(0);
+    }
     let dropped = match accessions {
         None => cat.gene_sets.remove(si).n_genomes(),
         Some(accs) => {
             let ids = cat.lookup(&accs.iter().map(|a| crate::catalog::normalize_accession(a)).collect::<Vec<_>>());
             let located = cat.gene_sets[si].locate();
             let mut drop = std::collections::HashSet::new();
-            let mut missing = Vec::new();
+            let mut missing: Vec<&str> = Vec::new();
             for (a, id) in accs.iter().zip(ids) {
                 match id.map(|id| (cat.genomes[id as usize].pack, cat.genomes[id as usize].index)).filter(|k| located.contains_key(k)) {
                     Some(k) => {
@@ -3081,8 +3237,10 @@ pub fn drop_genes(path: &Path, set: &str, accessions: Option<&[String]>) -> Resu
                     None => missing.push(a.as_str()),
                 }
             }
+            let mut told = std::collections::HashSet::new();
+            missing.retain(|a| told.insert(*a));
             if !missing.is_empty() {
-                bail!("{} genome{} have no genes in set {set}: {}{}", missing.len(), if missing.len() == 1 { "" } else { "s" }, missing[..missing.len().min(10)].join(", "), if missing.len() > 10 { ", ..." } else { "" });
+                bail!("{} genome{} no genes in set {set}: {}{}", missing.len(), if missing.len() == 1 { " has" } else { "s have" }, missing[..missing.len().min(10)].join(", "), if missing.len() > 10 { ", ..." } else { "" });
             }
             let s = &mut cat.gene_sets[si];
             for b in s.blobs.iter_mut() {
@@ -3105,7 +3263,7 @@ pub fn drop_genes(path: &Path, set: &str, accessions: Option<&[String]>) -> Resu
         let mut f = file.try_clone()?;
         f.seek(SeekFrom::Start(old_len))?;
         let mut w = BufWriter::new(f);
-        commit_catalog(&mut w, old_len, &cat, &ar)?;
+        commit_catalog(&mut w, old_len, &cat, &ar.stored_catalog()?)?;
         Ok(())
     })();
     if let Err(e) = result {

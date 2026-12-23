@@ -25,7 +25,7 @@ use crate::varint::{Reader, Writer};
 use anyhow::{bail, Context, Result};
 use coder::{Bm, Decoder, Encoder, NumCoder};
 use lit::LitModel;
-use std::borrow::Cow;
+use std::sync::Arc;
 pub use matcher::{MatchParams, ParseStats};
 use coder::BitIo;
 use matcher::{Blocks, Diag, Kind, Match, RepCache, Scope, Token, N_REP};
@@ -481,11 +481,14 @@ fn decode_symbols(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize, 
         if lits > (n - pos) as u64 {
             bail!("corrupt gseq stream: literal run beyond end");
         }
+        // a run or copy that goes on beyond `stop` ends there: the rest is not wanted, and the
+        // buffer may have no room for it
+        let lits = (lits as usize).min(stop - pos);
         if lits > 0 {
-            hist = m.lit.decode_run(&mut c, s, pos, lits as usize, hist, &cache);
-            pos += lits as usize;
+            hist = m.lit.decode_run(&mut c, s, pos, lits, hist, &cache);
+            pos += lits;
         }
-        if pos == n {
+        if pos == stop {
             break;
         }
         if c.overrun() {
@@ -512,6 +515,7 @@ fn decode_symbols(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize, 
         if len > if mt.rc { scope.rc_cap(mt.ref_start) } else { scope.fwd_cap(mt.ref_start) } {
             bail!("corrupt gseq stream: match out of range");
         }
+        let len = len.min(stop - pos);
         if mt.rc {
             if len > r + 1 {
                 bail!("corrupt gseq stream: rc match before start");
@@ -699,6 +703,61 @@ pub struct GseqStream<'a> {
     exc: Vec<u8>,
 }
 
+/// The symbols of a reference pack, for a stream that needs them.
+pub enum Reference<'r> {
+    Borrowed(&'r [u8]),
+    /// Handed over: the stream is decoded behind them, in their memory.
+    Owned(Vec<u8>),
+    /// Shared with other streams: copied and let go of, or taken over by the last that holds it.
+    Shared(Arc<Vec<u8>>),
+}
+
+impl Reference<'_> {
+    pub fn symbols(&self) -> &[u8] {
+        match self {
+            Reference::Borrowed(s) => s,
+            Reference::Owned(s) => s,
+            Reference::Shared(s) => s,
+        }
+    }
+}
+
+impl Default for Reference<'_> {
+    fn default() -> Self {
+        Reference::Borrowed(&[])
+    }
+}
+
+impl<'r> From<&'r [u8]> for Reference<'r> {
+    fn from(s: &'r [u8]) -> Self {
+        Reference::Borrowed(s)
+    }
+}
+
+impl<'r, const N: usize> From<&'r [u8; N]> for Reference<'r> {
+    fn from(s: &'r [u8; N]) -> Self {
+        Reference::Borrowed(s)
+    }
+}
+
+impl<'r> From<&'r Vec<u8>> for Reference<'r> {
+    fn from(s: &'r Vec<u8>) -> Self {
+        Reference::Borrowed(s)
+    }
+}
+
+impl From<Vec<u8>> for Reference<'_> {
+    fn from(s: Vec<u8>) -> Self {
+        Reference::Owned(s)
+    }
+}
+
+impl From<Arc<Vec<u8>>> for Reference<'_> {
+    fn from(s: Arc<Vec<u8>>) -> Self {
+        Reference::Shared(s)
+    }
+}
+
 impl<'a> GseqStream<'a> {
     pub fn open(data: &'a [u8], n_residues_expected: usize) -> Result<Self> {
         let mut r = Reader::new(data);
@@ -764,30 +823,36 @@ impl<'a> GseqStream<'a> {
         self.prefix
     }
 
-    /// A symbol buffer holding the reference followed by room for this stream's symbols. A
+    /// A symbol buffer holding the reference followed by room for `len` symbols. A
     /// reference that is handed over is extended where it is: as large as a pack, it takes
     /// longer to copy into new memory than many a stream takes to decode.
-    fn sym_buf(&self, reference: Cow<[u8]>, extra: usize) -> Result<Vec<u8>> {
-        if reference.len() != self.prefix {
-            bail!("gseq: reference of {} symbols given, stream needs {}", reference.len(), self.prefix);
+    fn sym_buf(&self, reference: Reference, len: usize) -> Result<Vec<u8>> {
+        let symbols = reference.symbols();
+        if symbols.len() != self.prefix {
+            bail!("gseq: reference of {} symbols given, stream needs {}", symbols.len(), self.prefix);
         }
-        if self.prefix > 0 && xxhash_rust::xxh3::xxh3_64(&reference) != self.ref_hash {
+        if self.prefix > 0 && xxhash_rust::xxh3::xxh3_64(symbols) != self.ref_hash {
             bail!("gseq: wrong reference (hash mismatch)");
         }
-        let len = self.prefix + self.n_sym.max(extra);
-        match reference {
-            Cow::Owned(mut buf) if self.prefix > 0 => {
-                buf.reserve_exact(len - self.prefix);
-                buf.resize(len, 0);
-                Ok(buf)
-            }
-            reference => {
-                // zeroed by the allocator, so pages a partial decode never reaches are never touched
-                let mut buf = vec![0u8; len];
-                buf[..self.prefix].copy_from_slice(&reference);
-                Ok(buf)
-            }
-        }
+        let len = self.prefix + len;
+        let extend = |mut buf: Vec<u8>| {
+            // these pages are written here, so `len` should be no more than is decoded
+            buf.reserve_exact(len - buf.len());
+            buf.resize(len, 0);
+            buf
+        };
+        let copy = |symbols: &[u8]| {
+            // zeroed by the allocator, so pages a partial decode never reaches are never touched
+            let mut buf = vec![0u8; len];
+            buf[..symbols.len()].copy_from_slice(symbols);
+            buf
+        };
+        Ok(match reference {
+            Reference::Owned(buf) if self.prefix > 0 => extend(buf),
+            // a user that is not the last lets go as soon as it has its copy
+            Reference::Shared(buf) => Arc::try_unwrap(buf).map_or_else(|buf| copy(&buf), extend),
+            reference => copy(reference.symbols()),
+        })
     }
 
     /// Drop the reference from the front of a symbol buffer and give its memory back, so that
@@ -803,8 +868,8 @@ impl<'a> GseqStream<'a> {
     }
 
     /// Decode this stream's 2-bit symbols (non-ACGT runs removed), e.g. to serve as a reference.
-    pub fn decode_symbols<'r>(&self, reference: impl Into<Cow<'r, [u8]>>) -> Result<Vec<u8>> {
-        let mut buf = self.sym_buf(reference.into(), 0)?;
+    pub fn decode_symbols<'r>(&self, reference: impl Into<Reference<'r>>) -> Result<Vec<u8>> {
+        let mut buf = self.sym_buf(reference.into(), self.n_sym)?;
         let total = self.prefix + self.n_sym;
         for b in 0..self.n_blocks() {
             self.decode_block(b, &mut buf[..total], usize::MAX)?;
@@ -834,8 +899,8 @@ impl<'a> GseqStream<'a> {
 
     /// Decode all residues of a stream built with a reference. A reference that is not needed
     /// afterwards is best handed over as a `Vec`: a borrowed one is copied.
-    pub fn decode_all_ref<'r>(&self, reference: impl Into<Cow<'r, [u8]>>) -> Result<Vec<u8>> {
-        let mut buf = self.sym_buf(reference.into(), self.n_res)?;
+    pub fn decode_all_ref<'r>(&self, reference: impl Into<Reference<'r>>) -> Result<Vec<u8>> {
+        let mut buf = self.sym_buf(reference.into(), self.n_sym.max(self.n_res))?;
         let total = self.prefix + self.n_sym;
         for b in 0..self.n_blocks() {
             self.decode_block(b, &mut buf[..total], usize::MAX)?;
@@ -853,7 +918,7 @@ impl<'a> GseqStream<'a> {
 
     /// Decode residues `[0, end)` only: decoding stops at the symbol that `end` falls on, and
     /// the prefix is expanded in place, so the cost is that of a stream of `end` residues.
-    pub fn decode_prefix_ref<'r>(&self, reference: impl Into<Cow<'r, [u8]>>, end: usize) -> Result<Vec<u8>> {
+    pub fn decode_prefix_ref<'r>(&self, reference: impl Into<Reference<'r>>, end: usize) -> Result<Vec<u8>> {
         if end >= self.n_res {
             if end > self.n_res {
                 bail!("residue range out of bounds");
@@ -883,7 +948,7 @@ impl<'a> GseqStream<'a> {
     }
 
     /// [`Self::decode_ranges`] for a stream built with a reference.
-    pub fn decode_ranges_ref<'r>(&self, reference: impl Into<Cow<'r, [u8]>>, ranges: &[(usize, usize)]) -> Result<Vec<Vec<u8>>> {
+    pub fn decode_ranges_ref<'r>(&self, reference: impl Into<Reference<'r>>, ranges: &[(usize, usize)]) -> Result<Vec<Vec<u8>>> {
         let pf = self.prefix;
         let (runs, cum, case) = parse_exc(&self.exc, self.n_res)?;
         if self.n_sym + cum.last().copied().unwrap_or(0) != self.n_res {
@@ -920,7 +985,8 @@ impl<'a> GseqStream<'a> {
                 stop[bb] = self.block_end(bb);
             }
         }
-        let mut syms = self.sym_buf(reference.into(), 0)?;
+        let end = (0..nb).filter(|&b| need[b]).map(|b| stop[b] - pf).max().unwrap_or(0);
+        let mut syms = self.sym_buf(reference.into(), end)?;
         for b in (0..nb).filter(|&b| need[b]) {
             self.decode_block(b, &mut syms, stop[b])?;
         }
@@ -965,7 +1031,7 @@ pub fn decode(data: &[u8], n_residues_expected: usize) -> Result<Vec<u8>> {
     GseqStream::open(data, n_residues_expected)?.decode_all()
 }
 
-pub fn decode_ref<'r>(data: &[u8], n_residues_expected: usize, reference: impl Into<Cow<'r, [u8]>>) -> Result<Vec<u8>> {
+pub fn decode_ref<'r>(data: &[u8], n_residues_expected: usize, reference: impl Into<Reference<'r>>) -> Result<Vec<u8>> {
     GseqStream::open(data, n_residues_expected)?.decode_all_ref(reference)
 }
 
@@ -1194,6 +1260,11 @@ mod tests {
                 assert!(gs.decode_prefix_ref(reference, end).unwrap() == all[..end], "stream {i}, prefix {end}");
                 let v = gs.decode_prefix_ref(reference.clone(), end).unwrap();
                 assert!(v == all[..end], "stream {i}, prefix {end}, reference handed over");
+                // two that share a reference: the first copies it, the last takes it over
+                let shared = Arc::new(reference.clone());
+                for r in [shared.clone(), shared] {
+                    assert!(gs.decode_prefix_ref(r, end).unwrap() == all[..end], "stream {i}, prefix {end}, reference shared");
+                }
             }
             assert!(gs.decode_prefix_ref(reference, n + 1).is_err());
         }

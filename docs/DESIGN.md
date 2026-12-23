@@ -2107,3 +2107,36 @@ and a reverse-complement copy may run from one into the other. The scope check t
 or older ones, and reported them as damaged. The archives themselves are sound, and are read again
 (`Scope::rc_cap`; test `copies_across_the_end_of_the_anchors`). Archives without anchors, the default, were not affected. With
 anchors, holding matches back saves 0.01% to 0.15%.
+
+## 29. Second outside review applied (2026-12-23)
+
+The findings and what became of them are in [REVIEW.md](REVIEW.md) §13. What they changed here:
+
+**`build --genes` in one step.** The genes used to be added to the finished archive, after `--force` had replaced the old one.
+They now go into the temporary file, where they and the final catalogue take the place of the catalogue written with the
+genomes, and the file is renamed after that. A new archive with genes therefore has no unused bytes (300 genomes of R232 with
+870,297 Prodigal genes: 9,419 before, 0 now; the extracted files are the same). If the genes are refused, the first catalogue
+is written back and the file is kept as `NAME.without-genes.gcz`.
+
+**Shared reference symbols** (`gseq::Reference`). Packs with the same reference pack are decoded at the same time, each behind
+its own copy of the reference's symbols. The shared symbols were held until the last of them was done; now each pack lets go
+once it has copied them, and the last one takes them over. The estimate for `--max-memory` counts every copy.
+
+**Partial decoding of a pack with a reference** reserves and zeroes memory for what is decoded, not for the whole pack. The decoder
+cuts a copy or a run of literals at the end of the wanted part.
+
+R226 updated to R232 (`update.gcz`), 8 threads:
+
+| | Before | Now |
+|---|---|---|
+| First genome of a pack with a reference (1.1 GB of FASTA), 3 runs each | 2.34–2.39 s, 2.9 GB | 2.20–2.25 s, 1.8 GB |
+| Nine packs with one reference, 2 runs each | 6.5 s, 3.05–3.07 GB | 6.4–6.6 s, 2.87–3.01 GB |
+
+**Format.** Two additions, neither of which changes how existing archives are read. Builds before this one refuse them:
+
+- Bit 2 of `trailer_how` in a gene blob: the `##FASTA` section has each sequence on one line, longer than 255 letters.
+- The section of representatives (catalogue version 6) may have no bit set. `subset` writes it so when the source marks
+  representatives and none is selected; the archive then says "none of these" rather than nothing.
+
+**Limits.** The sections of a catalogue may take 4 GiB together when decompressed (R232's take 46 MB); before, each could take
+2 GiB, however many there were.

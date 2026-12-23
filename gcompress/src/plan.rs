@@ -286,7 +286,7 @@ pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>
     let mut idx: Vec<usize> = (0..genomes.len()).collect();
     // every key is computed once per genome, so the sort compares integers and, last, accessions;
     // a taxonomy's id is its place in sorted order, so ids sort as the strings do
-    let rank: Vec<usize> = genomes.iter().map(|g| order.and_then(|o| o.get(&g.accession).copied()).unwrap_or(usize::MAX)).collect();
+    let rank: Vec<usize> = genomes.iter().map(|g| order.and_then(|o| o.get(crate::catalog::normalize_accession(&g.accession)).copied()).unwrap_or(usize::MAX)).collect();
     let mut taxa: Vec<&str> = genomes.iter().map(|g| g.taxonomy.as_str()).collect();
     taxa.sort_unstable();
     taxa.dedup();
@@ -297,7 +297,8 @@ pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>
     for (i, &t) in tid.iter().enumerate() {
         srank[t as usize] = srank[t as usize].min(rank[i]);
     }
-    let later: Vec<bool> = genomes.iter().map(|g| !opts.representatives.contains(crate::catalog::normalize_accession(&g.accession))).collect();
+    let representatives: HashSet<&str> = opts.representatives.iter().map(|a| crate::catalog::normalize_accession(a)).collect();
+    let later: Vec<bool> = genomes.iter().map(|g| !representatives.contains(crate::catalog::normalize_accession(&g.accession))).collect();
     idx.sort_by(|&a, &b| {
         (srank[tid[a] as usize], tid[a], later[a], rank[a])
             .cmp(&(srank[tid[b] as usize], tid[b], later[b], rank[b]))

@@ -498,10 +498,10 @@ impl Sql {
     }
 
     /// Decode, in parallel, the table columns a query names, before SQLite reads them one row
-    /// at a time. Any word of the query that names a column counts, so this may decode a column
-    /// the query does not use, never miss one it does.
+    /// at a time. Any word or quoted name of the query that names a column counts, so this may
+    /// decode a column the query does not use, never miss one it does.
     fn preload(&self, sql: &str) -> Result<()> {
-        let words: std::collections::HashSet<String> = sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+        let words: std::collections::HashSet<String> = tokens(sql).into_iter().filter_map(|t| if let Token::Word(w) | Token::Name(w) = t { Some(w.to_lowercase()) } else { None }).collect();
         if selects_all(sql) {
             let all: Vec<ViewColumn> = self.view.columns.iter().map(|c| c.1).collect();
             return self.view.preload(&all);
@@ -677,15 +677,14 @@ mod tests {
 /// pylori`) where the columns of ranks hold names without it, with what to write instead.
 pub fn prefix_hint(sql: &str) -> Option<String> {
     const RANKS: [(&str, &str); 7] = [("d__", "domain"), ("p__", "phylum"), ("c__", "class"), ("o__", "order"), ("f__", "family"), ("g__", "genus"), ("s__", "species")];
-    let mut parts = sql.split('\'');
-    let code: Vec<&str> = parts.clone().step_by(2).collect();
-    let word = |w: &str| code.iter().flat_map(|c| c.split(|c: char| !c.is_alphanumeric() && c != '_')).any(|x| x.eq_ignore_ascii_case(w));
+    let tokens = tokens(sql);
+    let word = |w: &str| tokens.iter().any(|t| matches!(t, Token::Word(x) | Token::Name(x) if x.eq_ignore_ascii_case(w)));
     // the column `taxonomy` does have the prefixes
     if word("taxonomy") {
         return None;
     }
-    parts.next();
-    let (name, (prefix, column)) = parts.step_by(2).find_map(|t| RANKS.iter().find(|(p, c)| t.starts_with(p) && word(c)).map(|r| (t, *r)))?;
+    let texts = tokens.iter().filter_map(|t| if let Token::Text(s) = t { Some(s.as_str()) } else { None });
+    let (name, (prefix, column)) = texts.into_iter().find_map(|t| RANKS.iter().find(|(p, c)| t.starts_with(p) && word(c)).map(|r| (t, *r)))?;
     let bare = &name[prefix.len()..];
     Some(format!("the column {column} holds names without their rank prefix: '{bare}', not '{name}' (--taxon takes the prefix)"))
 }
@@ -696,6 +695,9 @@ mod hint_tests {
 
     #[test]
     fn rank_prefixes_in_queries() {
+        // an apostrophe in a comment or a quoted name does not start a text
+        assert!(prefix_hint("SELECT accession -- the species' genomes\nFROM genomes WHERE species = 's__A a'").unwrap().contains("'A a'"));
+        assert!(prefix_hint("SELECT \"3' end\" FROM genomes WHERE species = 's__A a'").unwrap().contains("'A a'"));
         assert!(prefix_hint("species = 's__Helicobacter pylori'").unwrap().contains("'Helicobacter pylori', not 's__Helicobacter pylori'"));
         assert!(prefix_hint("SELECT accession FROM genomes WHERE contigs > 1 AND Genus IN ('Vibrio', 'g__Escherichia')").unwrap().contains("column genus"));
         for q in ["species = 'Helicobacter pylori'", "taxonomy LIKE '%s__X'", "taxonomy LIKE 's__X' AND species = 's__X'", "note = 's__X'", "genus = 'it''s'", "genus = '", ""] {

@@ -22,7 +22,9 @@ No version has been released yet. Until one is, the archive format may change wi
 - Genes stored as coordinates, from Prodigal, NCBI, PGAP and other callers. The GFF, gene and protein
   files are written from them on request; `--gene-scores` also keeps Prodigal's scores.
 - `--representatives`: put species representatives at the front of their packs, and select them.
-- `build --genes` and `append --genes` take genes of any supported caller with `--gene-profile`.
+- `build --genes` and `append --genes` take genes of any supported caller with `--gene-profile`. A build
+  whose genes are refused leaves an archive at the output path alone, and keeps the new one, without
+  genes, as `NAME.without-genes.gcz`.
 - `stats` prints the number and size of tables and gene sets, and the unused space.
 - A Python module for reading archives, with type hints. `representatives=True` selects the species
   representatives, and `iter_gene_files` reads the genes of any number of genomes, one at a time.

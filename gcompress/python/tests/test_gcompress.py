@@ -59,6 +59,14 @@ def main(path, binary):
             pass
         else:
             raise AssertionError("a missing accession or taxon must raise KeyError")
+    # an empty accession is a miss like any other, not one to pass over
+    for call in (lambda: ar.genomes(accessions=[first, ""]), lambda: ar.gene_files([" "]), lambda: ar.iter_gene_files([""], set=next(iter(ar.gene_sets), None)), lambda: ar.fetch_regions([(" ", "c1", 1, 2)])):
+        try:
+            call()
+        except KeyError:
+            pass
+        else:
+            raise AssertionError("an empty accession must raise KeyError")
     # what a miss may have meant: another version of the accession, the taxon in another case
     base = first.rsplit(".", 1)[0]
     try:
