@@ -90,11 +90,6 @@ Mash does:
 > Ondov BD, *et al.* (2016). Mash: fast genome and metagenome distance estimation using MinHash. *Genome Biology* 17:132.
 > <https://doi.org/10.1186/s13059-016-0997-x>
 
-Genes are stored as coordinates, from which the files of Prodigal are written again:
-
-> Hyatt D, *et al.* (2010). Prodigal: prokaryotic gene recognition and translation initiation site identification. *BMC
-> Bioinformatics* 11:119. <https://doi.org/10.1186/1471-2105-11-119>
-
 The code is gCompress's own: none was taken from these programs.
 
 ## Contributing
