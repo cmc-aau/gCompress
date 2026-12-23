@@ -1764,15 +1764,19 @@ pub struct GeneRow {
 
 /// Read a genes table: tab-separated accession, GFF path, and optionally the translation table
 /// and the gene and protein FASTA paths (for the check at build). Empty fields are left out;
-/// lines starting with `#`, and a first line starting with `accession`, are skipped.
+/// lines starting with `#`, and a header row (first column `accession`), are skipped.
 pub fn read_genes_table(path: &std::path::Path) -> Result<Vec<GeneRow>> {
     let text = read_text_file(&path.to_string_lossy())?;
     let text = String::from_utf8(text).with_context(|| format!("{} is not UTF-8 text", path.display()))?;
     // a byte-order mark is not part of the first accession
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut rows = Vec::new();
+    let mut first = true;
     for (i, line) in text.lines().enumerate() {
-        if line.is_empty() || line.starts_with('#') || (i == 0 && line.starts_with("accession")) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if std::mem::take(&mut first) && crate::plan::is_header_row(line) {
             continue;
         }
         let f: Vec<&str> = line.split('\t').map(str::trim).collect();
@@ -1795,6 +1799,17 @@ mod tests {
 
     fn contig(name: &str, seq: &str) -> Contig {
         Contig { header: name.as_bytes().to_vec(), seq: seq.as_bytes().to_vec() }
+    }
+
+    #[test]
+    fn genes_table_header_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("genes.tsv");
+        for head in ["", "accession\tgff\n", "# made by hand\nAccession\tgff\n"] {
+            std::fs::write(&p, format!("{head}GCF_1.1\ta.gff\n")).unwrap();
+            let rows = read_genes_table(&p).unwrap();
+            assert_eq!(rows.iter().map(|r| r.accession.as_str()).collect::<Vec<_>>(), ["GCF_1.1"], "{head:?}");
+        }
     }
 
     /// The strings of NCBI's page, as copied from it (table, AAs, Starts).

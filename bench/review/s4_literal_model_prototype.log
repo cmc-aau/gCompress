@@ -1,5 +1,5 @@
 Prototype decoder for the single-table literal model (s4_literal_model_prototype.patch, src/bin/litbench.rs),
-timed against the committed literal decoder (HEAD 52ff19c) on literal runs dumped from real pooled packs
+timed against the committed literal decoder (HEAD 86836e7) on literal runs dumped from real pooled packs
 (GSEQ_DUMP=PREFIX gcompress -t 1 extract ... --null). Each decoder is timed over all literals of a pack, best
 of five, one process per pack pinned to its own core (taskset); the host was shared (load average 30-40).
 The diagonal predictions are read from the dump by both decoders, so neither pays for predict().
@@ -43,7 +43,7 @@ r232_1627.202551657.lits	size=-0.69%	cur_bits/lit=1.524	alt_bits/lit=1.513	cur_d
 r232_3166.204885666.lits	size=-0.25%	cur_bits/lit=1.674	alt_bits/lit=1.670	cur_dec=35.72ns/lit	alt_dec=16.52ns/lit	speedup=2.16x
 -- order 5 and prefetching (three repeats): no faster than order 6 without prefetching (17.9-22.8 ns per literal)
 
-Species packs (probe of s4_literal_model_probe.patch on HEAD 52ff19c, 18 species packs of campylo_tree.gcz):
+Species packs (probe of s4_literal_model_probe.patch on HEAD 86836e7, 18 species packs of campylo_tree.gcz):
 18 packs, 15.78 Gbp, 153.4 MB; literals 132 M (0.84% of bases), 17.0% of stream bits, 1.579 bits/literal
 o6_f126_flag12P: literal bits +4.2%, stream +0.71% (o4..o8 variants +0.65% to +0.96%)
 

@@ -1,5 +1,5 @@
-E3: seed index every 4th position instead of every 8th, with E1 and E2 in (main 08a199b).
-s8 = step 8 (default at 08a199b); s4 = step 4; s4x = step 4 with the index sized to its entries (E11), not a power of two.
+E3: seed index every 4th position instead of every 8th, with E1 and E2 in (main fadcc80).
+s8 = step 8 (default at fadcc80); s4 = step 4; s4x = step 4 with the index sized to its entries (E11), not a power of two.
 Shared host, AMD EPYC 7402, 96 threads, load 13-30. Builds: -t 16 --max-memory 0, variants alternated, two rounds.
 sparse = 738 genomes of R232 pooled packs 1328-1339 (--order sparse.acc); campy = Campylobacterales, 14,392 genomes (campylo_all.tsv, campylo_order_tree.txt).
 

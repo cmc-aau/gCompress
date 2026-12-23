@@ -1,4 +1,4 @@
-# Second review E10, E8, U4, U6, U11: before (binary at 180f43d) and after, 96-thread machine, local XFS (/tmp)
+# Second review E10, E8, U4, U6, U11: before (binary at 0d4de53) and after, 96-thread machine, local XFS (/tmp)
 item	test	data	before	after	note
 E10	table add (bac120 + ar53 metadata, 1.19 GB TSV)	archive of R232's 901,340 accessions, tiny genomes	35.0 s, 4.2 GB peak	18.7 s, 3.6 GB peak	rows in catalogue order, zstd 17
 E10	archive size after table add	same	160.4 MB	126.1 MB	the table alone: 138.5 MB -> 109.1 MB (107.5 MB at zstd 19)

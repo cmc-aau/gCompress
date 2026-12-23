@@ -1,26 +1,26 @@
-# Review E6, E7, E11 and U10 measurements (2026-12-22). Before: 02aa242; after: the working tree.
+# Review E6, E7, E11 and U10 measurements (2026-12-22). Before: 0320bc6; after: the working tree.
 # E7: R232 representatives archive (901,341 genomes), 96 threads unless noted, mean of the last 5 of 6 runs
 command	binary	wall_s	cpu_s	peak_MB
-list --genome	gcompress.02aa242	0.144	0.446	253
+list --genome	gcompress.0320bc6	0.144	0.446	253
 list --genome	gcompress	0.108	0.320	145
-list --genome --long	gcompress.02aa242	0.150	0.466	253
+list --genome --long	gcompress.0320bc6	0.150	0.466	253
 list --genome --long	gcompress	0.110	0.340	145
-extract --genome	gcompress.02aa242	0.340	0.648	383
+extract --genome	gcompress.0320bc6	0.340	0.648	383
 extract --genome	gcompress	0.296	0.514	225
-extract --genome --files gff	gcompress.02aa242	0.388	0.704	384
+extract --genome --files gff	gcompress.0320bc6	0.388	0.704	384
 extract --genome --files gff	gcompress	0.354	0.578	234
-extract --region	gcompress.02aa242	0.086	0.266	152
+extract --region	gcompress.0320bc6	0.086	0.266	152
 extract --region	gcompress	0.070	0.208	86
-list --list 200	gcompress.02aa242	0.220	0.532	254
+list --list 200	gcompress.0320bc6	0.220	0.532	254
 list --list 200	gcompress	0.110	0.352	146
-list --genome, 1 thread	gcompress.02aa242	0.290	0.286	243
+list --genome, 1 thread	gcompress.0320bc6	0.290	0.286	243
 list --genome, 1 thread	gcompress	0.210	0.204	119
-list --all (whole catalogue)	gcompress.02aa242	0.170	0.478	253
+list --all (whole catalogue)	gcompress.0320bc6	0.170	0.478	253
 list --all (whole catalogue)	gcompress	0.164	0.522	251
 
 # E6: Helicobacter archive (2,903 genomes) behind a 4 GiB tail, gcompress info
 case	wall_s
-02aa242, no side file	2.22, 1.98
+0320bc6, no side file	2.22, 1.98
 new, no side file	1.82, 1.94
 new, side file	0.01, 0.01
 new, side file naming no footer	1.99

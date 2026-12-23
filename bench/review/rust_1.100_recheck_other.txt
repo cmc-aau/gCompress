@@ -1,4 +1,4 @@
-# Rust 1.91.0 against 1.100.1 on gCompress 29bf3c2 (DESIGN.md §21.1): what bench.tsv does not hold.
+# Rust 1.91.0 against 1.100.1 on gCompress 740c286 (DESIGN.md §21.1): what bench.tsv does not hold.
 # what, rust, wall_s, user_s, sys_s, maxrss_kB (cargo build/test --release -j 16)
 compile 1.91.0 57.26 169.33 14.42 913028
 compile 1.100.1 56.76 158.96 13.81 911056

@@ -1,4 +1,4 @@
-# E4: build of 3,000 random R232 genomes (11 Gbp), 16 threads; old = d8247a8, new = with the check beside encoding
+# E4: build of 3,000 random R232 genomes (11 Gbp), 16 threads; old = 03af6b6, new = with the check beside encoding
 # run	wall_s	user_s	maxrss_kB
 old_A_cold	97.15	856.26	11295868
 new_B_cold	86.48	852.52	9562940

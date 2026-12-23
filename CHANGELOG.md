@@ -32,6 +32,8 @@ No version has been released yet. Until one is, the archive format may change wi
   0.2% in size.
 - Archives updated with `append` are extracted in about half the time and memory: R226 updated to R232 in 11 min
   and 42 GB instead of 22 min and 87 GB.
+- A header row in the genome table of `build`, `append` and `order` is skipped if its first column is
+  `accession`, as in the other tables and lists.
 - On macOS, half of the installed memory is taken as available when `--max-memory` is not given. There
   was no limit before.
 

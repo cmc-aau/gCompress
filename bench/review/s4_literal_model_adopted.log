@@ -1,5 +1,5 @@
 REVIEW S4: the single-table literal model adopted (branch lit-single-table, gseq GSQ5/GSQ6, container v3).
-old = HEAD 89f3855 (mixing model, binary arithmetic coder); new = this branch (order-6 table + hit flag, range coder).
+old = HEAD 8f57e28 (mixing model, binary arithmetic coder); new = this branch (order-6 table + hit flag, range coder).
 Shared host (AMD EPYC 7402, 96 threads), load average 13-40 during the timings.
 
 Builds: -t 32 --max-memory 0 build -g bench/m5/campylo_all.tsv --order bench/m5/campylo_order_tree.txt (14,392 genomes);

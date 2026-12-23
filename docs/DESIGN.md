@@ -1414,9 +1414,9 @@ both Campylobacterales archives verify, R232 passes `verify --quick`, and *E. co
 
 REVIEW §3 listed ideas for smaller archives, most of them unmeasured, against the literal model of the review.
 Since then the literal model has become the single table of §19.4, so each idea was measured again against the
-codec of `main` (2984869), for what it saves and for what it costs queries. Raw numbers are in
+codec of `main` (f4a5153), for what it saves and for what it costs queries. Raw numbers are in
 `bench/review/compression_reprofile.log`; the experimental code is `bench/review/compression_reprofile_experiments.patch`
-(applies to 2984869; features `probe`, `lit2`, `lit2_norate`, `lit2_noapm`, `lit2_noagree`).
+(applies to f4a5153; features `probe`, `lit2`, `lit2_norate`, `lit2_noapm`, `lit2_noagree`).
 
 Test sets:
 
@@ -1507,7 +1507,7 @@ that take 40 minutes, about 4 hours or 7–9 hours longer. The defaults stay as 
 mattering, every 4th position (0.4% for 1.3x) is the cheapest of the three.
 
 **Measured again after E2 (2026-12-21).** The faster encoder of the second review (REVIEW §9.2, E2) made every 4th
-position cost about what every 8th cost before it, so the setting was measured again, with E1 and E2 in (08a199b).
+position cost about what every 8th cost before it, so the setting was measured again, with E1 and E2 in (fadcc80).
 It was built three ways, alternately, at 16 threads with no memory budget: every 8th position, every 4th, and every
 4th with the index sized to its entries rather than rounded up to a power of two (REVIEW E11). Raw numbers are in
 `bench/review/review2/e3_seed_step.log`.
@@ -1598,7 +1598,7 @@ change was needed: the code compiles without warnings, clippy (`--all-targets`) 
 pass. The edition stays 2021. (Later, after the second review's U14, `rust-version` went back to `"1.91"`: it is a
 minimum, and 1.91.0 still builds the code; the toolchain file still selects 1.100.1.)
 
-Both compilers built commit 3ce0a26. Each test ran the two binaries alternately, in random order, on the sparse
+Both compilers built commit 115d7fc. Each test ran the two binaries alternately, in random order, on the sparse
 set of §20 (738 genomes, 2.46 Gbp, 12 pooled packs), on a host with a load of 7–30 from other work. Raw timings:
 `bench/review/rust_1.100_bench.tsv`.
 
@@ -1624,7 +1624,7 @@ new compiler; decoding is as fast as before, within the spread of repeated runs.
 ### 21.1 Repeated on the current code (2026-12-22)
 
 The comparison above predates the faster decoder and match finder (REVIEW E1, E2), the metadata tables (§23) and
-the genes (§24), so it was repeated on commit 29bf3c2. Both compilers built the same exported copy of that commit.
+the genes (§24), so it was repeated on commit 740c286. Both compilers built the same exported copy of that commit.
 Under each, the code compiles without warnings, clippy (`--all-targets`) reports nothing, and the 101 tests pass.
 Test sets: the sparse set of §20 and Campylobacterales (14,392 genomes, 49 pooled and 18 species packs, built with
 `--representatives`), the latter also with GTDB's Prodigal genes and with GTDB's metadata as a table. Each test ran
@@ -1689,7 +1689,7 @@ Not covered: the Python module and a full R232 build.
 
 ## 22. R232 rebuilt with representatives first (2026-12-19)
 
-The R232 archive was rebuilt with the codec of commit 64411ed (the single-table literal model of §19.4,
+The R232 archive was rebuilt with the codec of commit 2ca0c0d (the single-table literal model of §19.4,
 container version 3) and `--representatives` (§18.2), in the same genome order as the M5 build, so that one-genome
 queries for species representatives get the benefit of Q7. The archive built in M5 (`r232.gcz`, container version
 2) can no longer be read by this version. Script `bench/m5/run_r232_reps.sh`; logs `bench/m5/r232_reps_build.log`
@@ -1845,7 +1845,7 @@ this section has what changed on the way in and what was measured with all of th
   have waited for a reader), and the path is checked again once locked.
 - *`list` with missing accessions (U18)* prints nothing, rather than a header row, when none was found.
 
-**Measured** (before is commit 971893d; 12 threads, warm page cache):
+**Measured** (before is commit 9e6d736; 12 threads, warm page cache):
 
 | | Before | After |
 |---|---|---|
@@ -1860,7 +1860,7 @@ this section has what changed on the way in and what was measured with all of th
 - The rebuilt pooled packs hold the same files as before, and each binary verifies the other's archive. The
   Helicobacter gene files (8,709) are the same bytes from both.
 - The GFF files of eight gene callers for 15 genomes are stored, or refused, for the same genomes as before.
-- Each bug has a test that fails on 971893d, except B51 and B54 (`tests/locks.rs`, which needs the new library
+- Each bug has a test that fails on 9e6d736, except B51 and B54 (`tests/locks.rs`, which needs the new library
   calls) and B64 and B70 (unit and fuzz tests); B68 is in the Python module's test. All tests pass, clippy is clean,
   and the fuzz tests pass with overflow checks.
 - `verify -t 64` of the R232 archive with genes passed: the MD5s of 901,341 genomes, and the gene files of 901,340
@@ -1955,7 +1955,7 @@ directories. `info` and `stats` cut the paths that older archives hold, but the 
 ## 26. A release update at full size: R226 to R232 (2026-12-23)
 
 An archive of R226 was built and brought to R232 with `append`, as a user would at a new GTDB release. Script
-`bench/r226_update/run.sh` (its output, in `out/`, is not in the repository); 64 threads, commit 59895dd, one run of
+`bench/r226_update/run.sh` (its output, in `out/`, is not in the repository); 64 threads, commit 2cd5f3a, one run of
 each step, on a shared machine. Of R226's 732,475 genomes 725,524 are in R232, 95,477 of them with another taxonomy;
 6,951 were withdrawn and 175,817 are new.
 
@@ -1983,7 +1983,7 @@ which only a rebuild reclaims.
 **Reading after an update** was much slower than from a fresh archive, and most of that is fixed (REVIEW P3). 64 threads
 unless noted; `--null` throughout:
 
-| | Updated, commit 59895dd | Updated, with P3 | Fresh R232, with P3 |
+| | Updated, commit 2cd5f3a | Updated, with P3 | Fresh R232, with P3 |
 |---|---|---|---|
 | `extract --all` | 22 min 11 s, 87 GB | 10 min 38 s, 42 GB | 8 min 26 s, 41 GB |
 | its CPU time: user, system | 19,600 s, 19,300 s | 20,300 s, 3,800 s | 19,100 s, 2,400 s |

@@ -7,7 +7,7 @@
 /third_party/*
 !/third_party/README.md
 
-# GTDB downloads and genome tables (about 900 MB; see README.md)
+# GTDB downloads and genome tables (about 900 MB; see docs/DEVELOPMENT.md)
 /data/
 
 # Downloaded papers

@@ -1,4 +1,4 @@
-REVIEW section 3 reprofiled: size against query cost (DESIGN.md section 20). Codec of main 2984869 (single-table literal model).
+REVIEW section 3 reprofiled: size against query cost (DESIGN.md section 20). Codec of main f4a5153 (single-table literal model).
 Shared host: AMD EPYC 7402, 96 threads; an R232 rebuild ran at 48 threads throughout (load average up to 93).
 Test sets: sparse = 738 genomes of R232 pooled packs 1328-1339 (consecutive; 1.3-1.8 genomes per species; 2.46 Gbp);
   campy = Campylobacterales, 14,392 genomes (bench/m5/campylo_all.tsv, order campylo_order_tree.txt);

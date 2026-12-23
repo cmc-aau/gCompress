@@ -56,7 +56,7 @@ of it, and the codec is simple (`src/shard.cpp`, `src/mem_delta.cpp`):
 - **Output** keeps headers and sequence but not line breaks: lines are rewritten at a fixed width.
 
 **Method.** Both tools at 16 threads with their defaults, on the sparse set and Campylobacterales of DESIGN §20,
-with the gCompress of `main` (5c6b473). genopack was built twice: as it comes, and with the sketches and quality
+with the gCompress of `main` (a89549f). genopack was built twice: as it comes, and with the sketches and quality
 indexes off (`--no-sketch --no-gstx --no-pcore`) to isolate sequence storage. Queries used the same 30 genomes and
 10 genera as DESIGN §20.2, with the two tools run alternately. The host was loaded throughout by other work (load
 about 220 on 96 cores), which inflates wall times more than CPU times. Script and raw numbers:

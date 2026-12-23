@@ -121,17 +121,29 @@ pub fn check_pack_sizes(genomes: &[InputGenome], packs: &[Vec<usize>], ref_bases
     Ok(())
 }
 
+/// Whether the first line of a table or list that is neither blank nor a comment is a header row:
+/// its first column is called `accession`.
+pub(crate) fn is_header_row(line: &str) -> bool {
+    line.split('\t').next().unwrap_or("").trim().eq_ignore_ascii_case("accession")
+}
+
+/// Read a genome table: tab-separated accession, FASTA path, taxonomy and optionally the genome's
+/// size in bases. Blank lines, lines that start with `#` and a header row are skipped.
 pub fn read_genomes_tsv(path: &Path) -> Result<Vec<InputGenome>> {
     let f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut out = Vec::new();
     // the line each genome is on
     let mut line_of = Vec::new();
     let mut need_size = Vec::new();
+    let mut first = true;
     for (ln, line) in BufReader::new(f).lines().enumerate() {
         let line = line.with_context(|| format!("{}:{}", path.display(), ln + 1))?;
         // a byte-order mark is not part of the first accession
         let line = if ln == 0 { line.strip_prefix('\u{feff}').unwrap_or(&line) } else { &line };
         if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if std::mem::take(&mut first) && is_header_row(line) {
             continue;
         }
         let cols: Vec<&str> = line.split('\t').collect();
@@ -211,7 +223,7 @@ pub fn read_accessions(path: &Path) -> Result<Vec<String>> {
         let line = line.with_context(|| format!("reading {}", path.display()))?;
         let a = line.split('\t').next().unwrap_or("").trim();
         // the header row of a table (`list --long`, GTDB's metadata) is not an accession
-        if first && a.eq_ignore_ascii_case("accession") {
+        if first && is_header_row(&line) {
             first = false;
             continue;
         }
@@ -346,6 +358,24 @@ mod tests {
 
     fn g(acc: &str, tax: &str, bases: u64) -> InputGenome {
         InputGenome { accession: acc.into(), path: String::new(), taxonomy: tax.into(), est_bases: bases }
+    }
+
+    #[test]
+    fn genome_table_header_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("g.tsv");
+        let read = |text: &str| {
+            std::fs::write(&p, text).unwrap();
+            read_genomes_tsv(&p).map(|v| v.into_iter().map(|g| g.accession).collect::<Vec<_>>()).map_err(|e| format!("{e:#}"))
+        };
+        let row = "RS_GCF_1.1\ta.fna\td__Bacteria\t5\n";
+        for head in ["", "accession\tpath\ttaxonomy\tbases\n", "\u{feff}Accession\tpath\ttaxonomy\n", "# made by hand\n\naccession\tpath\n"] {
+            assert_eq!(read(&format!("{head}{row}")).unwrap(), ["GCF_1.1"], "{head:?}");
+        }
+        // only the first row can be a header
+        let e = read(&format!("{row}accession\tpath\n")).unwrap_err();
+        assert!(e.contains(":2: expected >= 3"), "{e}");
+        assert!(read("accession\tpath\ttaxonomy\n").unwrap_err().contains("lists no genomes"));
     }
 
     #[test]

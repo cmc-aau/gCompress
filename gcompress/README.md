@@ -1,37 +1,23 @@
-# gcompress
+# gCompress usage guide
 
-A Rust CLI and library for compressing large collections of genome assemblies (GTDB) into a single,
-taxonomy-aware archive. The container, catalogue, taxonomy-driven packing, byte-exact FASTA round trip,
-parallel extraction and all query paths work. Sequence data is compressed by default with **gseq**: a
-reference matcher with spaced seeds (forward, reverse-complement, rep/near/far matches over everything earlier in the
-pack), *jumps* that align the literal predictor to divergent homologues, range-coded tokens and a literal model
-that codes whether the base the alignment predicts is right, then the base from an order-6 table. It is 9–12%
-smaller than MBGC `-m 3` on pooled species representatives and on a single species, and
-decodes at about 110 MB/s per thread on a sample of R232's pooled packs, which are mostly literals (69 MB/s with the
-previous literal model), and at several hundred MB/s per thread on packs of one species. `--seq-codec zstd`
-keeps the fast zstd-long codec (≈ 45% larger). `extract` of a few genomes decodes only as far as needed. `build --anchors N`
-makes each genome decodable from the pack's first N genomes plus itself, which is faster for single genomes but much larger
-in species packs. The full GTDB R232 (901,341 genomes, 3.28 TB) compressed to 132.9 GB (24.7×) with the current
-literal model and `--representatives`, and decoded, with every genome's MD5 checked, at 4.3 GB/s on 64 threads
-(DESIGN §22). Prodigal's genes of all of it (3.04 billion genes) add 2.87 GB.
-See `../docs/DESIGN.md` §4.4, §11–§13, §19.
+This guide covers every command. For installing gCompress and a first archive, see the
+[quick start](../README.md#quick-start). `gcompress COMMAND --help` lists all options of a command.
 
-## Build
+- [Commands by example](#commands-by-example)
+- [Selecting genomes](#selecting-genomes), [removing and restoring](#removing-and-restoring-genomes),
+  [output files](#output-files), [updating the taxonomy](#updating-the-taxonomy)
+- [Logging and progress](#logging-and-progress), [tables](#tables), [metadata](#metadata)
+- [Metadata tables and SQL](#metadata-tables-and-sql), [genes](#genes)
+- [Subset and compact](#subset-and-compact), [contigs and regions](#contigs-and-regions)
+- [Query speed and pack order](#query-speed-and-pack-order), [compression options](#compression-options), [memory](#memory)
+- [Checking an archive](#checking-an-archive), [what is in an archive](#what-is-in-an-archive)
+- [Keeping genomes apart in a stream](#keeping-genomes-apart-in-a-stream), [safety of files](#safety-of-files)
+- [Rust library](#library), [Python module](#python)
+
+## Commands by example
 
 ```bash
-cargo build --release      # binary: target/release/gcompress (Rust 1.91 or later; rust-toolchain.toml selects 1.100.1)
-cargo test --release
-```
-
-Linux and macOS are supported, on x86-64 and on 64-bit ARM. `scripts/release.sh` makes the binaries of a release
-for all four from Linux: the Linux ones need glibc 2.17 or later (any distribution since 2014), the macOS ones
-macOS 11 or later. `conda/` holds the Bioconda recipe. Neither has been published yet. What changed between versions is in `../CHANGELOG.md`, and the licences
-of the packages in the binaries are in `THIRD_PARTY_LICENSES.txt`.
-
-## Usage
-
-```bash
-# genomes.tsv: accession <TAB> path/to/genome.fna[.gz] <TAB> GTDB taxonomy [<TAB> genome size bp]
+# genomes.tsv: accession <TAB> path/to/genome.fna[.gz] <TAB> GTDB taxonomy [<TAB> genome size bp]; a header row is skipped
 # recommended: order species by the GTDB tree and genomes of big species by MinHash similarity
 gcompress order -g genomes.tsv -o order.txt --tree bac120_r232.tree.gz --tree ar53_r232.tree.gz \
     --min-species-bases 2000000000
@@ -98,6 +84,8 @@ gcompress extract gtdb.gcz --all -O out/ --keep-going          # from a damaged 
 gcompress completions bash > ~/.local/share/bash-completion/completions/gcompress   # also zsh, fish, elvish, powershell
 ```
 
+### Selecting genomes
+
 Taxon queries match one rank exactly (`g__Escherichia`, `s__Escherichia coli`) or a `;`-separated
 prefix of the full taxonomy string. Accessions may carry GTDB's `RS_`/`GB_` prefixes.
 A requested accession that is missing, or a taxon with no genomes, gives a warning and exit code 1;
@@ -110,12 +98,16 @@ one accession per line in the first tab-separated column; blank lines, lines sta
 and a header row whose first column is `accession` are skipped. `--list` and `--regions` also read a
 pipe, such as the shell's `<(...)`. An empty `--list` or an empty accession is an error. An `append` with nothing to add, remove, reclassify or set leaves the archive untouched.
 
+### Removing and restoring genomes
+
 Removing a genome only drops it from the catalogue; its bytes stay in its pack. If the genome is
 in a later `append` table again and its file still has the same content (length and MD5),
 `append` restores it: it is listed again in its old pack and nothing is encoded. So a `--prune`
 with the wrong table is undone by an `append` with the right one, at the cost of one catalogue.
 A genome whose file has changed is encoded as new. With `--verify`, each restored genome is
 decoded from its pack and checked first.
+
+### Output files
 
 `extract -O` puts every file in one directory, which is 901,341 files for all of GTDB R232.
 `--nested` files each genome under directories made from its accession, as on the NCBI genomes
@@ -133,6 +125,8 @@ and 8.9 s with the temporary files beside their final ones). An output directory
 has files gets a warning, as files of the same names are replaced. `--skip-existing` keeps
 them instead and extracts only the genomes whose files (all those `--files` asks for) are not
 all there, which resumes a stopped extract; a pack with nothing to write is not decoded.
+
+### Updating the taxonomy
 
 `append -g` gives the genomes already in the archive the taxonomy of the table. An empty taxonomy
 field changes nothing: the genome keeps the taxonomy stored, as does a removed genome that comes
@@ -397,6 +391,15 @@ and `extract --genome` 0.30 s and 225 MB rather than 0.34 s and 383 MB. An acces
 not in the archive makes it read the whole catalogue, for the suggestions of what was meant;
 so does a column of a stored table in `list --columns`.
 
+### Compression options
+
+Sequence is compressed with gCompress's own codec, `gseq` ([format](../docs/FORMAT.md#packs)), which decodes at about
+110 MB/s per thread for packs of many species and at several hundred MB/s for packs of one species.
+
+`build --seq-codec zstd` uses zstd instead, which is faster and makes archives about 45% larger. `build --anchors N` makes
+each genome decodable from the first N genomes of its pack plus itself: single genomes are faster to fetch, but packs of
+one species become much larger.
+
 ### Memory
 
 A pack is encoded and decoded in memory, and one pack is in progress on every thread. Encoding
@@ -494,66 +497,7 @@ options keep them apart:
   Gene names are only unique within a genome (`contig_1_1` may be in many), so `-c` with the
   genes or proteins of several genomes warns when this option is not given.
 
-## Format (container v3)
-
-```
-superblock 16 B  "GCZARCH1" | u32 version | u32 reserved
-packs            decodable on their own, or after one reference pack; offsets in the catalogue
-tables           optional: "GCZT" | u8 1 | rows | columns | column directory | one zstd frame per column
-gene blobs       optional: "GCZG" | u8 1, 3, 5 (Prodigal) or 2, 4 (other GFF) | flags | genome directory | column directory | one zstd frame per column
-catalogue        "GCZC" | u8 3, 4, 5 or 6 | section table | sections, each a zstd frame
-footer 40 B      "GCZFOOT1" | catalogue offset | length | xxh3 | u32 version | u32 reserved
-```
-
-The **catalogue** (version 3) has a head (tool version, time, build parameters, metadata and the
-three counts), the pack table, the taxonomy strings in chunks of 16,384 and the genome table in
-chunks of 32,768. A genome chunk is laid out by column: accession lengths, accessions, taxon,
-pack, index in pack, FASTA bytes, bases, contigs, flags, MD5. Each section is compressed on its
-own, so the chunks are decompressed and parsed in parallel: the catalogue of GTDB R232
-(901,341 genomes, 27 MB) loads in 0.02 s on 96 threads and 0.03 s on 8, against 0.24 s for the
-layout before it, and is 13% smaller.
-
-An archive gets the lowest catalogue version that can hold what is in it, so that older builds
-can read as many archives as possible. Each version adds one section, and a later version may be
-without those of the versions before it:
-
-| version | written when the archive has | section added |
-|---|---|---|
-| 3 | nothing of the below | |
-| 4 | tables | the tables' directory: name, place, checksum, rows, column names, types and missing counts |
-| 5 | genes | the gene sets' directory: name, profile, scores, source; per set the gene blobs, each with its pack, place, checksum and the genomes it holds |
-| 6 | marked representatives | one bit per genome, set for species representatives |
-
-Container version 3 marks the sequence codec of the single-table literal model (DESIGN §19.4).
-Archives of containers 1 and 2 hold packs of the earlier codec, which this version does not
-decode: it says so and asks for a rebuild. (Their catalogue versions 1 and 2, one zstd frame
-over a single record stream, are still parsed.)
-
-A **pack** holds the genomes of one species, or of several small, taxonomically adjacent species
-(pooled until `--min-pack-bases`; large species are split at `--max-pack-bases`; a pack that `append` adds with a reference pack is
-split at the size of that pack, or at 250 Mbp if it is smaller, unless `--max-pack-bases` is given). Each pack stores
-five separately compressed streams:
-
-| stream | contents |
-|---|---|
-| `dir` | per genome: mode, record count, line width, width exceptions, final-newline flag |
-| `hdr` | header lines |
-| `len` | record lengths |
-| `seq` | residues with newlines removed (case and IUPAC kept); codec `gseq` (id 2) or zstd (id 1) |
-| `raw` | files that are not regular FASTA, or have CRLF line ends, stored verbatim (`build` and `append` warn about the latter) |
-
-`gseq` payload: `"GSQ5"`, residue/symbol counts, minimum match lengths, anchor end,
-block table (symbols and coded bytes per block), zstd(exception runs + lowercase runs), then one range-coded
-token stream per block. Decoding needs no index. `"GSQ6"` adds the length and xxh3 of a reference prefix:
-the symbols of another pack that matches may point into, used by packs added with `append`.
-`append` writes new packs, a new catalogue and footer after the old end of file.
-The dev command `gcompress codec-bench <list>` codes a list of FASTA files as one pack and prints
-size, speed and a bit budget.
-
-Every genome is checked with `render(parse(x)) == x` before it is stored structurally, and its MD5
-is kept in the catalogue. Packs and the catalogue carry xxh3 checksums.
-
-Safety of the files themselves:
+## Safety of files
 
 * `build` writes to `<output>.tmp` and renames it when complete, refuses to replace an existing
   archive without `--force`, and checks that the output can be written before it starts. Every
@@ -606,17 +550,8 @@ Safety of the files themselves:
   for gzip from the length in its trailer (zstd: estimated from the file size).
 * Genome files may be plain, gzip or zstd, recognised by their first bytes whatever their names.
   The input check refuses bzip2 and xz files.
-* gCompress's own code is safe Rust (`#![deny(unsafe_code)]`) except a few marked places: a cache
-  prefetch, which stable Rust offers only as `unsafe`, the call into the AVX2 MD5 once the
-  CPU is known to have AVX2, and SQLite's virtual-table interface and memory limit
-  (`docs/DESIGN.md` §19.8).
 * The readers treat every length in a file as untrusted: a damaged or hand-made archive gives an
-  error, not a panic or a huge allocation. `tests/hostile.rs` holds the cases and a mutation fuzz;
-  for a longer run, `GCOMPRESS_FUZZ_ITERS=20000 cargo test --test hostile mutation_fuzz` (a debug
-  build, so that arithmetic overflow is caught too; `GCOMPRESS_FUZZ_SEED` changes the mutations).
-* `tests/format.rs` pins the format: `tests/data/fixture.gcz`, made by an earlier build, must still
-  decode to the MD5s in `tests/data/fixture.tsv`. After a deliberate format change, make it again
-  with `tests/data/make_fixture.sh` and record the new digests as that script says.
+  error, not a panic or a huge allocation.
 
 ## Library
 

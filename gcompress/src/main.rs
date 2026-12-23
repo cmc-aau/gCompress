@@ -371,7 +371,8 @@ struct AppendArgs {
 
 #[derive(Args)]
 struct OrderArgs {
-    /// TSV: accession, FASTA path (.gz ok), GTDB taxonomy[, genome size bp]
+    /// TSV: accession, FASTA path (.gz ok), GTDB taxonomy[, genome size bp]; a header row is
+    /// skipped if its first column is `accession`
     #[arg(short, long)]
     genomes: PathBuf,
     /// Output: one accession per line
@@ -441,7 +442,8 @@ struct CodecBenchArgs {
 
 #[derive(Args)]
 struct BuildArgs {
-    /// TSV: accession, FASTA path (.gz ok), GTDB taxonomy[, genome size bp]
+    /// TSV: accession, FASTA path (.gz ok), GTDB taxonomy[, genome size bp]; a header row is
+    /// skipped if its first column is `accession`
     #[arg(short, long)]
     genomes: PathBuf,
     /// Output archive

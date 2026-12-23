@@ -1,4 +1,4 @@
-# E5: 2,903 Helicobacter genomes of r232_reps.gcz (12 packs, 4.55M genes, no scores), 16 threads; base = 29bf3c2+U13, t1 = codon tables
+# E5: 2,903 Helicobacter genomes of r232_reps.gcz (12 packs, 4.55M genes, no scores), 16 threads; base = 740c286+U13, t1 = codon tables
 # binary	test	wall_s	user_s	maxrss_kB
 base	verify	8.42	97.80	5196512
 base	genomes_null	5.80	21.09	2309328
