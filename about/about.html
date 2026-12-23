@@ -137,6 +137,48 @@ the version you used.</p>
 compiled into it have licences of their own, which are listed in
 <a class="reference external" href="https://github.com/cmc-aau/gCompress/blob/main/gcompress/THIRD_PARTY_LICENSES.txt">THIRD_PARTY_LICENSES.txt</a>.</p>
 </section>
+<section id="methods-it-is-built-on">
+<h2>Methods it is built on<a class="headerlink" href="#methods-it-is-built-on" title="Link to this heading"></a></h2>
+<p>Related genomes are compressed together: species by species, with small species pooled, and in the order of a phylogenetic tree
+if there is one. This follows the phylogenetic compression of MiniPhy:</p>
+<blockquote>
+<div><p>Břinda K, <em>et al.</em> (2025). Efficient and robust search of microbial genomes via phylogenetic compression. <em>Nature Methods</em>
+22:692–697. <a class="reference external" href="https://doi.org/10.1038/s41592-025-02625-2">https://doi.org/10.1038/s41592-025-02625-2</a></p>
+</div></blockquote>
+<p>Within a group, each genome is described by copies from all genomes before it, on either strand, as in MBGC2:</p>
+<blockquote>
+<div><p>Kowalski TM (2026). MBGC2: Boosting compression via efficient encoding of approximate matches in genome collections.
+<em>GigaScience</em> 15:giag008. <a class="reference external" href="https://doi.org/10.1093/gigascience/giag008">https://doi.org/10.1093/gigascience/giag008</a></p>
+</div></blockquote>
+<p>The copies are found with spaced seeds, which PatternHunter introduced. The bases in between are predicted from the closest
+relative, much as the copy experts of XM do:</p>
+<blockquote>
+<div><p>Ma B, Tromp J, Li M (2002). PatternHunter: faster and more sensitive homology search. <em>Bioinformatics</em> 18(3):440–445.
+<a class="reference external" href="https://doi.org/10.1093/bioinformatics/18.3.440">https://doi.org/10.1093/bioinformatics/18.3.440</a></p>
+<p>Cao MD, Dix TI, Allison L, Mears C (2007). A simple statistical algorithm for biological sequence compression. <em>2007 Data
+Compression Conference (DCC’07)</em>, 43–52. <a class="reference external" href="https://doi.org/10.1109/DCC.2007.7">https://doi.org/10.1109/DCC.2007.7</a></p>
+</div></blockquote>
+<p>Headers, lengths and sequence are stored in separate streams, as in NAF and Hecate:</p>
+<blockquote>
+<div><p>Kryukov K, Ueda MT, Nakagawa S, Imanishi T (2019). Nucleotide Archival Format (NAF) enables efficient lossless
+reference-free compression of DNA sequences. <em>Bioinformatics</em> 35(19):3826–3828.
+<a class="reference external" href="https://doi.org/10.1093/bioinformatics/btz144">https://doi.org/10.1093/bioinformatics/btz144</a></p>
+<p>Szewczyk K, Rahmann S (2026). Hecate: A Modular Genomic Compressor. <em>arXiv</em> 2603.15390. <a class="reference external" href="https://arxiv.org/abs/2603.15390">https://arxiv.org/abs/2603.15390</a></p>
+</div></blockquote>
+<p><code class="docutils literal notranslate"><span class="pre">gcompress</span> <span class="pre">order</span></code> puts similar genomes of a species next to each other. It estimates their similarity from MinHash sketches, as
+Mash does:</p>
+<blockquote>
+<div><p>Ondov BD, <em>et al.</em> (2016). Mash: fast genome and metagenome distance estimation using MinHash. <em>Genome Biology</em> 17:132.
+<a class="reference external" href="https://doi.org/10.1186/s13059-016-0997-x">https://doi.org/10.1186/s13059-016-0997-x</a></p>
+</div></blockquote>
+<p>Genes are stored as coordinates, from which the files of Prodigal are written again:</p>
+<blockquote>
+<div><p>Hyatt D, <em>et al.</em> (2010). Prodigal: prokaryotic gene recognition and translation initiation site identification. <em>BMC
+Bioinformatics</em> 11:119. <a class="reference external" href="https://doi.org/10.1186/1471-2105-11-119">https://doi.org/10.1186/1471-2105-11-119</a></p>
+</div></blockquote>
+<p>The code is gCompress’s own: none was taken from these programs.</p>
+<p><a class="reference internal" href="../how_it_works/compression.html"><span class="std std-doc">Compression methodology</span></a> explains how gCompress uses these methods.</p>
+</section>
 <section id="built-with">
 <h2>Built with<a class="headerlink" href="#built-with" title="Link to this heading"></a></h2>
 <p>Among others, <a class="reference external" href="https://facebook.github.io/zstd/">zstd</a> for everything but sequence, <a class="reference external" href="https://sqlite.org">SQLite</a> for queries,

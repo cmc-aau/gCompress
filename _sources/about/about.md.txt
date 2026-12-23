@@ -25,6 +25,17 @@ gCompress is open source, under the [MIT licence](https://github.com/cmc-aau/gCo
 compiled into it have licences of their own, which are listed in
 [THIRD_PARTY_LICENSES.txt](https://github.com/cmc-aau/gCompress/blob/main/gcompress/THIRD_PARTY_LICENSES.txt).
 
+## Methods it is built on
+
+% The text is that of the README, so that there is one list to keep up to date.
+
+```{include} ../../../README.md
+:start-after: "## Methods it is built on"
+:end-before: "## Contributing"
+```
+
+[](../how_it_works/compression.md) explains how gCompress uses these methods.
+
 ## Built with
 
 Among others, [zstd](https://facebook.github.io/zstd/) for everything but sequence, [SQLite](https://sqlite.org) for queries,
