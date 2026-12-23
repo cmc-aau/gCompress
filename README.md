@@ -54,6 +54,49 @@ for genome in ar.stream(ar.ids_in_taxon("g__Escherichia"), false) {
 }
 ```
 
+## Methods it is built on
+
+Related genomes are compressed together: species by species, with small species pooled, and in the order of a phylogenetic tree
+if there is one. This follows the phylogenetic compression of MiniPhy:
+
+> Břinda K, *et al.* (2025). Efficient and robust search of microbial genomes via phylogenetic compression. *Nature Methods*
+> 22:692–697. <https://doi.org/10.1038/s41592-025-02625-2>
+
+Within a group, each genome is described by copies from all genomes before it, on either strand, as in MBGC2:
+
+> Kowalski TM (2026). MBGC2: Boosting compression via efficient encoding of approximate matches in genome collections.
+> *GigaScience* 15:giag008. <https://doi.org/10.1093/gigascience/giag008>
+
+The copies are found with spaced seeds, which PatternHunter introduced. The bases in between are predicted from the closest
+relative, much as the copy experts of XM do:
+
+> Ma B, Tromp J, Li M (2002). PatternHunter: faster and more sensitive homology search. *Bioinformatics* 18(3):440–445.
+> <https://doi.org/10.1093/bioinformatics/18.3.440>
+>
+> Cao MD, Dix TI, Allison L, Mears C (2007). A simple statistical algorithm for biological sequence compression. *2007 Data
+> Compression Conference (DCC'07)*, 43–52. <https://doi.org/10.1109/DCC.2007.7>
+
+Headers, lengths and sequence are stored in separate streams, as in NAF and Hecate:
+
+> Kryukov K, Ueda MT, Nakagawa S, Imanishi T (2019). Nucleotide Archival Format (NAF) enables efficient lossless
+> reference-free compression of DNA sequences. *Bioinformatics* 35(19):3826–3828.
+> <https://doi.org/10.1093/bioinformatics/btz144>
+>
+> Szewczyk K, Rahmann S (2026). Hecate: A Modular Genomic Compressor. *arXiv* 2603.15390. <https://arxiv.org/abs/2603.15390>
+
+`gcompress order` puts similar genomes of a species next to each other. It estimates their similarity from MinHash sketches, as
+Mash does:
+
+> Ondov BD, *et al.* (2016). Mash: fast genome and metagenome distance estimation using MinHash. *Genome Biology* 17:132.
+> <https://doi.org/10.1186/s13059-016-0997-x>
+
+Genes are stored as coordinates, from which the files of Prodigal are written again:
+
+> Hyatt D, *et al.* (2010). Prodigal: prokaryotic gene recognition and translation initiation site identification. *BMC
+> Bioinformatics* 11:119. <https://doi.org/10.1186/1471-2105-11-119>
+
+The code is gCompress's own: none was taken from these programs.
+
 ## Contributing
 
 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) describes the repository, the tests and the design documents.

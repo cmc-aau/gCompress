@@ -71,6 +71,7 @@ GitHub Pages serves the branch `gh_pages`, which holds only the built site. Publ
 `CHANGELOG.md` (it is a page of the site) or the command line.
 
 Users' documentation belongs there. The `README.md` files only introduce gCompress and point to it.
+The section "Methods it is built on" is written in the front `README.md`, and the site's About page includes it from there.
 
 ## Releases
 
