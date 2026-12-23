@@ -217,7 +217,8 @@ genes, and the old ones become unused space that `info` reports and `compact` re
 genome that already has them are an error. `genes drop` removes a set, or the genes of listed genomes.
 
 `build` and `append` with `--genes` add genes once the genomes are stored (`build` checks first that every
-accession of the genes table is in its genome table). The genes of a genome that `append` removes are no longer
+accession of the genes table is in its genome table). `--gene-profile` says what the files are, as `--profile` of
+`genes add` does. The genes of a genome that `append` removes are no longer
 listed or counted; they come back if the genome is restored. `subset` and `compact` copy the blobs of the genomes they keep, as they are; a blob that still holds some
 removed genomes is copied whole, and `compact` does not rewrite it.
 
@@ -368,6 +369,7 @@ Built for NCBI's and PGAP's files on 2026-12-21 (§12), and for every other call
 ```
 gcompress build  -g genomes.tsv --genes prodigal=genes.tsv [--gene-scores] -o r232.gcz
 gcompress append r232.gcz -g new.tsv --genes prodigal=new_genes.tsv
+gcompress build  -g genomes.tsv --genes ncbi=ncbi_genes.tsv --gene-profile ncbi -o r232.gcz
 gcompress genes add  r232.gcz prodigal genes.tsv [--gene-scores] [--replace] [--refused FILE]
 gcompress genes add  r232.gcz ncbi ncbi_genes.tsv --profile ncbi
 gcompress genes drop r232.gcz prodigal [--list FILE]

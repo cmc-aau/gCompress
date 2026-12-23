@@ -63,6 +63,7 @@ csvtk filter2 -t -f '$checkm2_completeness >= 95' metadata.tsv | cut -f1 | gcomp
 # genes called by Prodigal, stored as coordinates (see "Genes" below); genes.tsv: accession <TAB> GFF
 gcompress -t 64 genes add gtdb.gcz prodigal genes.tsv           # add to an archive in place
 gcompress build -g genomes.tsv -o gtdb.gcz --genes prodigal=genes.tsv   # or while building (append takes it too)
+gcompress build -g genomes.tsv -o gtdb.gcz --genes ncbi=ncbi.tsv --gene-profile ncbi   # NCBI's genes; gff for Bakta, Prokka and others
 gcompress extract gtdb.gcz --taxon g__Escherichia --files gff,proteins -O out/   # <acc>_protein.gff and .faa
 gcompress extract gtdb.gcz --genome GCF_000005845.2 --files proteins -c > ecoli.faa
 
@@ -76,7 +77,7 @@ gcompress taxa  gtdb.gcz -r g                                  # genomes and pac
 gcompress taxa  gtdb.gcz -r species --taxon f__Enterobacteriaceae   # of one family; ranks go by letter or name
 gcompress extract gtdb.gcz --representatives --taxon g__Escherichia -O out/   # only the species representatives
 gcompress append gtdb.gcz --representatives reps.txt           # tell an archive which genomes these are
-gcompress stats gtdb.gcz                                       # key/value lines, per-stream sizes, full parameters
+gcompress stats gtdb.gcz                                       # key/value lines: sizes per stream, tables, genes, unused space, full parameters
 gcompress verify gtdb.gcz                                      # decode everything, check MD5s
 gcompress verify gtdb.gcz --quick                              # checksums of packs and catalogue only; decodes nothing
 gcompress verify gtdb.gcz --damaged lost.tsv                   # if it is damaged, list every genome that is lost

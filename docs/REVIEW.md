@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-22 20:21, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-22 20:53, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -37,7 +37,7 @@ reviewed.
 | 9. Second review (2026-12-21) | E1, E2: decoding about a quarter and encoding about a fifth faster on pooled packs, same format. E3 and C1 were measured and not adopted. All 29 bugs, B20–B48, are fixed. E4–E12 and U1–U14 are done (R232 plans 2.5–3.8x faster, build memory 12–32% lower, point lookups a quarter faster with 40% less memory) | none |
 | 10. Third review (2026-12-22) | all 24 bugs, B49–B72, and the smaller ones of §10.1; E13–E20 (pooled packs encode about 16% faster, gzip output at nearly the speed of plain, a genus's proteins in 20 GB, not 129); U15–U20 | none |
 | 11. Timing and size against earlier versions (2026-12-23) | no unexplained loss of speed or size | none: P1 (indexing reference packs), P2 (smaller packs in `append`) and P3 (extracting an updated archive in half the time) are done |
-| 12. Outside review (2026-12-23) | 21 of its 22 bugs are fixed or documented and one cannot happen; C2 makes R232 about 1.4% smaller without a format change | the small speedups E4, E8 and E10, and the features of §12.3 |
+| 12. Outside review (2026-12-23) | 21 of its 22 bugs are fixed or documented and one cannot happen; C2 makes R232 about 1.4% smaller without a format change | the larger and untested items of §12.3 |
 
 How far the addressed items were taken:
 
@@ -757,12 +757,30 @@ catalogues: both fixed. The command-line test `outside_review` covers most of th
 | E1 | A string is allocated for each gene's GC. | `verify` of 26 million genes: no difference | **dropped** |
 | E2 | Genes are translated for each candidate header style. | 15% of the time of `genes add` for *E. coli* with FASTA files, none without | **dropped** |
 | E5 | K-mers are hashed twice when indexed. | 2% slower on one pack, 3% faster on another | **dropped** |
-| E4, E8, E10 | A misspelt taxon takes 1.0 s, not 0.2; a Python iterator waits on a pool thread; `, *` inside a string in SQL reads every column (0.9 s, not 0.4). | confirmed | **open**, small |
+| E4 | The names suggested for a misspelt taxon are found slowly. | R232, median of five: a species 1.02 → 0.51 s, a genus 0.65 → 0.43 s (0.17 s of it opens the archive); the same suggestions for 12 names | **done** |
+| E8 | A Python iterator waits for its next genome on a thread of the pool, which other calls need. | a `contigs()` beside an iterator with one thread: 0.72 → 0.0006 s; no difference with the default threads | **done** |
+| E10 | `, *` inside a text in SQL reads every column. | such a query on R232's 113 columns 0.94 → 0.48 s | **done** |
+| E11 | An MD5 is formatted byte by byte. | `list --columns accession,md5` of R232 1.17 → 0.36 s, Python's `entries()` 1.9 → 1.1 s | **done**; the rest of E11 was only read |
 
-C8 (CRLF files) helps nothing in GTDB: R232 has no genome stored byte for byte. C3, C4, C7, C9, E6, E7, E9 and E11 were only read; none
+C8 (CRLF files) helps nothing in GTDB: R232 has no genome stored byte for byte. C3, C4, C7, C9, E6, E7 and E9 were only read; none
 looked worth more than a small gain.
 
 ### 12.3 Features it suggests
 
-**Open**: `build --genes` and `append --genes` for gene callers other than Prodigal; type hints and a selection of
-representatives in Python; tables, genes and unused space in `stats`; splitting `main.rs`.
+**Done** (test `outside_review_small_batch`, and `check_representatives` and `check_type_hints` of the Python test):
+
+- `build --genes` and `append --genes` take the genes of NCBI, Bakta, Prokka and others with `--gene-profile`. Scores
+  asked for with these are refused before anything is built.
+- `stats` prints `tables`, `table_bytes`, `gene_sets`, `genes`, `gene_bytes`, `unused_bytes` and `trailing_bytes`.
+- Tables and gene files compressed with bzip2 or xz are refused by name, and those that pzstd wrote are read.
+- Python: type hints (`gcompress.pyi`), `representatives=True` and `has_representatives`.
+
+**Open**, none of it needed for a release:
+
+- Python: gene files one at a time rather than in one dict, and tables to pandas or polars without a Python object for
+  each value. Both matter for very large selections.
+- `build --table` and `append --table` with the `--types`, `--null` and `--merge` of `table add`.
+- Splitting `main.rs`.
+- Compression, not tested: the second half of C2, a look at the next position before a short match is taken; C3 and C9
+  for tables (0.1 GB of R232) and gene coordinates (2.9 GB); C4, species that are not in the tree by GC content.
+  C7 and E6 need a new format version for very little.

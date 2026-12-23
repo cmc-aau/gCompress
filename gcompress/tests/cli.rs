@@ -2275,3 +2275,80 @@ fn hints_and_small_requests() {
     assert!(info.contains("order=order.txt") && info.contains("from genes.tsv") && params.contains("order=order.txt"), "{info}");
     assert!(!info.replace(&a, "").contains(dir_name) && !params.replace(&a, "").contains(dir_name), "{info}{params}");
 }
+
+/// Outside review, the small batch: genes of any profile while building and appending, what
+/// `stats` counts, compressed tables and genes that cannot be read, and hints.
+#[test]
+fn outside_review_small_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let acc = |i: usize| format!("GCF_{i:09}.1");
+    let genomes = write_genomes(d, 0..4, "all.tsv");
+    let rows = std::fs::read_to_string(p("all.tsv")).unwrap();
+    let mut gene_rows = Vec::new();
+    for (i, row) in rows.lines().enumerate() {
+        std::fs::write(p(&format!("g{i}.tsv")), format!("{row}\n")).unwrap();
+        std::fs::write(p(&format!("{i}.gff")), orf_gff(&genomes[&acc(i)])).unwrap();
+        gene_rows.push(format!("{}\t{}\n", acc(i), p(&format!("{i}.gff"))));
+        std::fs::write(p(&format!("genes{i}.tsv")), &gene_rows[i]).unwrap();
+    }
+    let genes = |set: &str, i: usize| format!("{set}={}", p(&format!("genes{i}.tsv")));
+    let a = p("a.gcz");
+    let build = |set: &str, more: &[&str]| [&["build", "-g", &p("g0.tsv"), "-o", &a, "--genes", &genes(set, 0), "-q"][..], more].concat().iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let refs = |v: &[String]| v.iter().map(String::as_str).collect::<Vec<_>>().join("\u{1}");
+    // scores are Prodigal's: refused before anything is built, in a dry run too
+    for dry in [&[][..], &["--dry-run"]] {
+        let args = build("ncbi", &[&["--gene-profile", "ncbi", "--gene-scores"][..], dry].concat());
+        let o = gcompress(&refs(&args).split('\u{1}').collect::<Vec<_>>());
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("--gene-scores applies to Prodigal's GFF files"), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    assert!(!d.join("a.gcz").exists());
+    let args = build("ncbi", &["--gene-profile", "ncbi"]);
+    ok(&refs(&args).split('\u{1}').collect::<Vec<_>>());
+    fails(&["append", &a, "-g", &p("g1.tsv"), "--genes", &genes("ncbi", 1), "-q"], "add ncbi genes with --gene-profile ncbi");
+    ok(&["append", &a, "-g", &p("g1.tsv"), "--genes", &genes("ncbi", 1), "--gene-profile", "ncbi", "-q"]);
+    ok(&["append", &a, "-g", &p("g2.tsv"), "--genes", &genes("any", 2), "--gene-profile", "gff", "-q"]);
+    for (i, set) in [(0, "ncbi"), (1, "ncbi"), (2, "any")] {
+        let gff = text_of(&["extract", &a, "--genome", &acc(i), "--set", set, "--files", "gff", "-c", "-q"]);
+        assert_eq!(gff, std::fs::read_to_string(p(&format!("{i}.gff"))).unwrap());
+    }
+
+    // `stats` counts tables, genes and unused space, as `info` does
+    std::fs::write(p("t.tsv"), format!("accession\tx\n{}\t1\n", acc(0))).unwrap();
+    ok(&["table", "add", &a, "t", &p("t.tsv"), "-q"]);
+    let stat = |k: &str| -> u64 { text_of(&["stats", &a]).lines().find_map(|l| l.strip_prefix(&format!("{k}\t"))).unwrap().parse().unwrap() };
+    assert_eq!((stat("tables"), stat("gene_sets"), stat("trailing_bytes")), (1, 2, 0));
+    let counts = text_of(&["list", &a, "--all", "--columns", "genes_ncbi,genes_any", "--no-header", "-q"]);
+    assert_eq!(stat("genes"), counts.split_whitespace().map(|n| n.parse::<u64>().unwrap()).sum::<u64>());
+    let schema = text_of(&["table", "schema", &a]);
+    assert_eq!(stat("table_bytes").to_string(), schema.lines().nth(1).unwrap().split('\t').nth(3).unwrap());
+    let before = stat("unused_bytes");
+    assert!(before > 0 && stat("gene_bytes") > 0, "earlier catalogues are unused space");
+    ok(&["table", "drop", &a, "t", "-q"]);
+    assert!(stat("unused_bytes") > before && stat("tables") == 0);
+
+    // compressed in a way that is not read: named, not "not UTF-8"
+    for (magic, what) in [(&b"BZh91AY&SY"[..], "bzip2"), (&[0xfd, b'7', b'z', b'X', b'Z', 0, 0, 4][..], "xz")] {
+        let f = p(&format!("t.tsv.{what}"));
+        std::fs::write(&f, magic).unwrap();
+        let message = format!("is {what}-compressed; gCompress reads plain, gzip and zstd files");
+        fails(&["table", "add", &a, "t", &f, "-q"], &message);
+        fails(&["genes", "add", &a, "n", &f, "-q"], &message);
+        std::fs::write(p("bad.tsv"), format!("{}\t{f}\n", acc(0))).unwrap();
+        fails(&["genes", "add", &a, "n", &p("bad.tsv"), "--profile", "gff", "-q"], &message);
+    }
+    // a table that starts with a skippable frame, as pzstd writes one
+    let mut z = vec![0x50, 0x2a, 0x4d, 0x18, 4, 0, 0, 0, 0, 0, 0, 0];
+    z.extend(zstd::bulk::compress(&std::fs::read(p("t.tsv")).unwrap(), 3).unwrap());
+    std::fs::write(p("t.tsv.zst"), z).unwrap();
+    ok(&["table", "add", &a, "t", &p("t.tsv.zst"), "-q"]);
+    // a file shorter than the longest magic
+    std::fs::write(p("tiny.tsv"), "a\n").unwrap();
+    assert!(!gcompress(&["table", "add", &a, "u", &p("tiny.tsv"), "-q"]).status.code().is_none_or(|c| c > 1));
+
+    // a misspelt taxon, by its own name and at its place in a lineage
+    fails(&["list", &a, "--taxon", "s__G1 alhpa"], "did you mean 's__G1 alpha'?");
+    let lineage = TAXA[0].rsplit_once(';').unwrap().0;
+    fails(&["list", &a, "--taxon", &format!("{lineage};s__G1 alhpa")], "s__G1 alpha'?");
+}

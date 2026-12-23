@@ -302,9 +302,21 @@ mod avx2 {
     }
 }
 
+/// An MD5 in hexadecimal.
+pub fn hex(md5: &[u8; 16]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    md5.iter().flat_map(|b| [DIGITS[usize::from(b >> 4)] as char, DIGITS[usize::from(b & 15)] as char]).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hexadecimal() {
+        let md5: [u8; 16] = std::array::from_fn(|i| (i * 17 + usize::from(i == 3)) as u8);
+        assert_eq!(hex(&md5), md5.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    }
 
     #[test]
     fn matches_single_buffer_md5() {

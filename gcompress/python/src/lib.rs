@@ -219,6 +219,19 @@ impl Archive {
         })
     }
 
+    /// Those of `ids` (all when `None`) that are species representatives; a ValueError when the
+    /// archive does not say which are.
+    fn representatives_of(&self, ids: Option<Vec<u32>>) -> PyResult<Vec<u32>> {
+        let core = self.core()?;
+        let c = &core.catalog;
+        if !c.has_representatives() {
+            return Err(PyValueError::new_err("the archive does not say which genomes are representatives; `gcompress append ARCHIVE --representatives FILE` stores it"));
+        }
+        let mut ids = ids.unwrap_or_else(|| (0..c.genomes.len() as u32).collect());
+        ids.retain(|&id| c.genomes[id as usize].representative);
+        Ok(ids)
+    }
+
     /// The genomes of `ids` (all when `None`) for which the SQL expression `expr` is true.
     fn ids_where(&self, py: Python<'_>, ids: Option<Vec<u32>>, expr: &str) -> PyResult<Vec<u32>> {
         let view = self.view(py)?;
@@ -437,12 +450,17 @@ impl Archive {
 
     /// Accessions of all genomes, or of those in `taxon` (e.g. "g__Escherichia"), and of
     /// those for which the SQL expression `where` is true (as `--where`: any column of the
-    /// catalogue or of the archive's tables, e.g. "checkm2_completeness >= 95").
-    #[pyo3(signature = (taxon=None, r#where=None))]
-    fn accessions(&self, py: Python<'_>, taxon: Option<&str>, r#where: Option<&str>) -> PyResult<Vec<String>> {
+    /// catalogue or of the archive's tables, e.g. "checkm2_completeness >= 95"). With
+    /// `representatives`, only the species representatives among them; a ValueError if the
+    /// archive does not say which these are.
+    #[pyo3(signature = (taxon=None, r#where=None, representatives=false))]
+    fn accessions(&self, py: Python<'_>, taxon: Option<&str>, r#where: Option<&str>, representatives: bool) -> PyResult<Vec<String>> {
         let core = self.core()?;
         let c = &core.catalog;
         let mut ids: Option<Vec<u32>> = taxon.map(|t| self.taxon_ids(t)).transpose()?;
+        if representatives {
+            ids = Some(self.representatives_of(ids)?);
+        }
         if let Some(w) = r#where {
             ids = Some(self.ids_where(py, ids, w)?);
         }
@@ -450,6 +468,12 @@ impl Archive {
             Some(ids) => ids.into_iter().map(|id| c.genomes[id as usize].accession.clone()).collect(),
             None => c.genomes.iter().map(|g| g.accession.clone()).collect(),
         })
+    }
+
+    /// Whether the archive says which genomes are species representatives.
+    #[getter]
+    fn has_representatives(&self) -> PyResult<bool> {
+        Ok(self.core()?.catalog.has_representatives())
     }
 
     /// Names of the tables of metadata in the archive.
@@ -519,20 +543,22 @@ impl Archive {
     }
 
     /// One tuple per genome (all, or those in `taxon`): accession, taxonomy, size of the
-    /// FASTA file in bytes, number of contigs, number of bases, MD5 of the file (hex).
-    #[pyo3(signature = (taxon=None))]
-    fn entries(&self, taxon: Option<&str>) -> PyResult<Vec<Entry>> {
+    /// FASTA file in bytes, number of contigs, number of bases, MD5 of the file (hex). With
+    /// `representatives`, only the species representatives, as for `accessions`.
+    #[pyo3(signature = (taxon=None, representatives=false))]
+    fn entries(&self, taxon: Option<&str>, representatives: bool) -> PyResult<Vec<Entry>> {
         let core = self.core()?;
         let c = &core.catalog;
-        let ids: Vec<u32> = match taxon {
-            Some(t) => self.taxon_ids(t)?,
-            None => (0..c.genomes.len() as u32).collect(),
+        let ids = taxon.map(|t| self.taxon_ids(t)).transpose()?;
+        let ids: Vec<u32> = match representatives {
+            true => self.representatives_of(ids)?,
+            false => ids.unwrap_or_else(|| (0..c.genomes.len() as u32).collect()),
         };
         Ok(ids
             .into_iter()
             .map(|id| {
                 let g = &c.genomes[id as usize];
-                let md5: String = g.md5.iter().map(|b| format!("{b:02x}")).collect();
+                let md5 = gcompress_core::md5mb::hex(&g.md5);
                 (g.accession.clone(), c.taxa[g.taxon as usize].clone(), g.raw_size, g.n_records, g.seq_len, md5)
             })
             .collect())
@@ -617,10 +643,11 @@ impl Archive {
 
     /// Iterate over genomes as (accession, taxonomy, fasta bytes): those in `taxon`, those
     /// listed in `accessions`, both, or every genome when neither is given; then only those
-    /// for which the SQL expression `where` is true. Genomes arrive in no particular order.
+    /// for which the SQL expression `where` is true, and with `representatives` only the
+    /// species representatives, as for `accessions`. Genomes arrive in no particular order.
     /// With `verify`, each is checked against its MD5.
-    #[pyo3(signature = (taxon=None, accessions=None, r#where=None, verify=false))]
-    fn genomes(&self, py: Python<'_>, taxon: Option<&str>, accessions: Option<&Bound<'_, PyAny>>, r#where: Option<&str>, verify: bool) -> PyResult<GenomeIter> {
+    #[pyo3(signature = (taxon=None, accessions=None, r#where=None, verify=false, representatives=false))]
+    fn genomes(&self, py: Python<'_>, taxon: Option<&str>, accessions: Option<&Bound<'_, PyAny>>, r#where: Option<&str>, verify: bool, representatives: bool) -> PyResult<GenomeIter> {
         let core = self.core()?;
         let c = &core.catalog;
         let mut ids: Vec<u32> = Vec::new();
@@ -635,6 +662,9 @@ impl Archive {
         }
         ids.sort_unstable();
         ids.dedup();
+        if representatives {
+            ids = self.representatives_of(Some(ids))?;
+        }
         if let Some(w) = r#where {
             ids = self.ids_where(py, Some(ids), w)?;
         }
@@ -720,8 +750,10 @@ impl GenomeIter {
         if self.pid != std::process::id() {
             return Err(PyRuntimeError::new_err("this genome iterator was made before the process forked; call genomes() in the child"));
         }
-        // waiting for the next genome must not hold the interpreter lock
-        let item = work(py, || self.stream.lock().unwrap_or_else(|e| e.into_inner()).next())?;
+        // waiting for the next genome must not hold the interpreter lock, nor a thread of the
+        // pool, which other calls may need: the stream has threads of its own
+        let next = std::panic::AssertUnwindSafe(|| self.stream.lock().unwrap_or_else(|e| e.into_inner()).next());
+        let item = py.detach(move || std::panic::catch_unwind(next)).map_err(internal)?;
         match item {
             None => Ok(None),
             Some(Err(e)) => Err(runtime(e)),

@@ -1741,18 +1741,9 @@ pub fn read_sets(r: &mut Reader, n: u64) -> Result<Vec<GeneSet>> {
     Ok(sets)
 }
 
-/// Read a text file, decompressing gzip or zstd.
+/// Read a text file, decompressing gzip or zstd; one compressed with bzip2 or xz is refused.
 pub fn read_text_file(path: &str) -> Result<Vec<u8>> {
-    let raw = std::fs::read(path).with_context(|| format!("reading {path}"))?;
-    if raw.starts_with(&[0x1f, 0x8b]) {
-        let mut out = Vec::with_capacity(raw.len() * 6);
-        flate2::read::MultiGzDecoder::new(&raw[..]).read_to_end(&mut out).with_context(|| format!("gunzip {path}"))?;
-        Ok(out)
-    } else if raw.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        zstd::stream::decode_all(&raw[..]).with_context(|| format!("unzstd {path}"))
-    } else {
-        Ok(raw)
-    }
+    crate::archive::read_genome_file(path)
 }
 
 /// One row of a genes table.

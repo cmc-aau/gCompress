@@ -403,12 +403,15 @@ unsafe impl VTabCursor for Cursor {
 }
 
 /// Whether `sql` selects every column (`SELECT *`, `t.*`): a `*` after SELECT, DISTINCT, ALL,
-/// a comma or a dot, not the `*` of `count(*)` or of a product.
+/// a comma or a dot, not the `*` of `count(*)`, of a product or of a text.
 fn selects_all(sql: &str) -> bool {
-    let lower = sql.to_lowercase();
-    lower.match_indices('*').any(|(i, _)| {
-        let before = lower[..i].trim_end();
-        before.ends_with(',') || before.ends_with('.') || ["select", "distinct", "all"].iter().any(|w| before.ends_with(w) && !before[..before.len() - w.len()].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+    tokens(sql).windows(2).any(|t| {
+        matches!(&t[1], Token::Op(o) if o == "*")
+            && match &t[0] {
+                Token::Word(w) => ["select", "distinct", "all"].iter().any(|k| w.eq_ignore_ascii_case(k)),
+                Token::Op(o) => o == "," || o == ".",
+                _ => false,
+            }
     })
 }
 
@@ -661,10 +664,10 @@ mod tests {
 
     #[test]
     fn star_means_every_column_only_where_it_does() {
-        for q in ["SELECT * FROM genomes", "select distinct * from t", "SELECT accession, * FROM genomes", "SELECT g.* FROM genomes g", "SELECT ALL *  FROM t"] {
+        for q in ["SELECT * FROM genomes", "select distinct * from t", "SELECT accession, * FROM genomes", "SELECT g.* FROM genomes g", "SELECT ALL *  FROM t", "SELECT 'a', * FROM t", "SELECT /* all */ * FROM t", "SELECT \"t\".* FROM t", "SELECT -- all\n * FROM t"] {
             assert!(selects_all(q), "{q}");
         }
-        for q in ["SELECT count(*) FROM genomes", "SELECT bases * 2 FROM genomes", "SELECT accession FROM genomes", "SELECT recall*2 FROM t", "SELECT overall * 2 FROM t"] {
+        for q in ["SELECT count(*) FROM genomes", "SELECT bases * 2 FROM genomes", "SELECT accession FROM genomes", "SELECT recall*2 FROM t", "SELECT overall * 2 FROM t", "SELECT 1 FROM t WHERE c = 'x, *'", "SELECT 1 FROM t WHERE c = 'it''s, *' AND d = 2", "SELECT \"a, *\" FROM t", "SELECT [a, *], `b, *` FROM t", "SELECT 1 -- , *\n FROM t", "SELECT 1 /* , * */ FROM t", "SELECT 'é, *"] {
             assert!(!selects_all(q), "{q}");
         }
     }

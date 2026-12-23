@@ -16,7 +16,7 @@ use crate::table::TableEntry;
 use crate::varint::{Reader, Writer};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const CATALOG_MAGIC: &[u8; 4] = b"GCZC";
 /// Version 1: no reference packs. Version 2 adds each pack's reference pack. Version 3 is the
@@ -836,13 +836,11 @@ impl Catalog {
             prefix += 1;
         }
         let head = comps[..prefix].join(";");
-        let mut names: Vec<&str> = if comps.len() == 1 {
+        let names: HashSet<&str> = if comps.len() == 1 {
             self.taxa.iter().flat_map(|t| t.split(';')).collect()
         } else {
             self.taxa.iter().filter(|t| head.is_empty() || taxon_matches(t, &head)).filter_map(|t| t.split(';').nth(prefix)).collect()
         };
-        names.sort_unstable();
-        names.dedup();
         let want = comps[prefix];
         let lower = want.to_lowercase();
         fn bare(n: &str) -> &str {
@@ -858,12 +856,13 @@ impl Catalog {
                 nl == lower || bare(&nl) == lower || extends(&nl, &lower) || extends(bare(&nl), &lower) || extends(&lower, &nl)
             })
             .collect();
+        near.sort_unstable();
         if near.is_empty() {
             // a few edits away, among names of the same rank when the query gives one
             let rank = want.split_once("__").map(|(r, _)| r);
             let pool = names.iter().copied().filter(|n| rank.is_none_or(|r| n.split_once("__").is_some_and(|(nr, _)| nr == r)));
             let close = crate::table::closest(want, pool);
-            near = close.iter().filter_map(|c| names.iter().copied().find(|n| n == c)).collect();
+            near = close.iter().filter_map(|c| names.get(c.as_str()).copied()).collect();
         }
         let more = near.len().saturating_sub(max);
         let full = |n: &str| if head.is_empty() { n.to_string() } else { format!("{head};{n}") };

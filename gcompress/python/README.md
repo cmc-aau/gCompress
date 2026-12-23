@@ -30,6 +30,11 @@ ar.accessions(taxon="s__Escherichia coli") # list of accessions
 ar.entries()                               # (accession, taxonomy, fasta_bytes, contigs, bases, md5) per genome
 ar.taxonomy("GCF_000005845.2")
 
+# species representatives, for archives told which these are (`--representatives FILE` of build or append);
+# genomes(), accessions() and entries() take it, alone or with the other selections
+ar.has_representatives
+ar.accessions(taxon="g__Escherichia", representatives=True)
+
 ar.contigs("GCF_000005845.2")              # [(name, length, description), ...]; no sequence is decoded
 ar.fetch("GCF_000005845.2", "NC_000913.3", 1001, 2000)   # str; positions from 1, both ends included
 ar.fetch("GCF_000005845.2", "NC_000913.3")               # the whole contig
@@ -78,7 +83,8 @@ archive queried last applies to all.
 
 A missing accession raises `KeyError`, and so does a taxon with no genomes: the message says what
 may have been meant (`s__Helicobacter pylori_C` for `s__Helicobacter pylori`, `GCF_000005845.2`
-for `GCF_000005845`). A bad region raises `ValueError`, as does `caller_gc=True` for genes that are not Prodigal's, a file that cannot be opened `OSError`,
+for `GCF_000005845`). A bad region raises `ValueError`, as do `caller_gc=True` for genes that
+are not Prodigal's and `representatives=True` where the archive does not say which these are, a file that cannot be opened `OSError`,
 and damage found while decoding `RuntimeError`, as does a bug in gCompress (a Rust panic), so
 `except Exception` catches every error.
 
@@ -93,6 +99,8 @@ module keeps its own thread pool and makes a new one in a child process, so it w
 their estimated memory. The default is the command line's: 80% of the memory available to the
 process (what is left under the job's control group limit with Slurm or systemd, if lower than the
 machine's free memory); `max_memory=0` sets no limit.
+
+The module comes with type hints (`gcompress.pyi`), for editors and for checkers such as mypy.
 
 `tests/test_gcompress.py ARCHIVE GCOMPRESS_BINARY` checks the module against the command-line
 tool on any archive; without arguments it uses the crate's format fixture. From the crate,

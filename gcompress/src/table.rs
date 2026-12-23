@@ -1215,16 +1215,18 @@ impl BufRead for Ahead {
 }
 
 fn open_text(path: &Path) -> Result<Box<dyn BufRead>> {
+    use crate::archive::InputCompression;
     let mut f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut magic = [0u8; 4];
-    let n = f.read(&mut magic)?;
-    let head = std::io::Cursor::new(magic[..n].to_vec()).chain(f);
-    Ok(if n >= 2 && magic[..2] == [0x1f, 0x8b] {
-        Box::new(Ahead::new(flate2::read::MultiGzDecoder::new(head))?)
-    } else if n == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
-        Box::new(Ahead::new(zstd::stream::read::Decoder::new(head)?)?)
-    } else {
-        Box::new(BufReader::with_capacity(1 << 20, head))
+    // read, not sought: the table may be a pipe
+    let mut magic = Vec::with_capacity(6);
+    f.by_ref().take(6).read_to_end(&mut magic)?;
+    let kind = crate::archive::input_compression(&magic);
+    let head = std::io::Cursor::new(magic).chain(f);
+    Ok(match kind {
+        InputCompression::Gzip => Box::new(Ahead::new(flate2::read::MultiGzDecoder::new(head))?),
+        InputCompression::Zstd => Box::new(Ahead::new(zstd::stream::read::Decoder::new(head)?)?),
+        InputCompression::Unsupported(what) => bail!("{} is {what}-compressed; gCompress reads plain, gzip and zstd files", path.display()),
+        InputCompression::Plain => Box::new(BufReader::with_capacity(1 << 20, head)),
     })
 }
 
@@ -1914,7 +1916,7 @@ impl GenomeView {
                 CatColumn::FastaBytes => Cell::Int(g.raw_size as i64),
                 CatColumn::Contigs => Cell::Int(i64::from(g.n_records)),
                 CatColumn::Bases => Cell::Int(g.seq_len as i64),
-                CatColumn::Md5 => Cell::Owned(g.md5.iter().map(|b| format!("{b:02x}")).collect()),
+                CatColumn::Md5 => Cell::Owned(crate::md5mb::hex(&g.md5)),
                 CatColumn::Verbatim => Cell::Bool(g.raw_mode),
                 CatColumn::Representative => match *self.has_representatives.get_or_init(|| cat.has_representatives()) {
                     true => Cell::Bool(g.representative),
@@ -1983,30 +1985,58 @@ pub fn rank_of(taxonomy: &str, r: char) -> &str {
 
 /// Up to three of `names` closest to `name` by edit distance (ignoring case), if any is close.
 pub fn closest<'a>(name: &str, names: impl Iterator<Item = &'a str>) -> Vec<String> {
-    fn dist(a: &str, b: &str) -> usize {
-        let (a, b): (Vec<char>, Vec<char>) = (a.to_lowercase().chars().collect(), b.to_lowercase().chars().collect());
-        let mut prev: Vec<usize> = (0..=b.len()).collect();
-        for i in 1..=a.len() {
-            let mut cur = vec![i; b.len() + 1];
-            for j in 1..=b.len() {
-                cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + usize::from(a[i - 1] != b[j - 1]));
-            }
-            prev = cur;
-        }
-        prev[b.len()]
-    }
     let limit = (name.chars().count() / 3).max(2);
-    let mut scored: Vec<(usize, &str)> = names
-        .map(|n| {
-            let d = dist(name, n);
-            // a name that contains the word asked for counts as close too
-            let d = if n.to_lowercase().contains(&name.to_lowercase()) && name.len() >= 3 { d.min(1) } else { d };
-            (d, n)
-        })
-        .filter(|(d, _)| *d <= limit)
-        .collect();
+    let text = name.to_lowercase();
+    let want: Vec<char> = text.chars().collect();
+    // kept from one name to the next: GTDB has 200,000 of them
+    let (mut lower, mut chars, mut prev, mut cur) = (String::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut scored: Vec<(usize, &str)> = Vec::new();
+    for n in names {
+        lower.clear();
+        if n.is_ascii() {
+            lower.push_str(n);
+            lower.make_ascii_lowercase();
+        } else {
+            lower.push_str(&n.to_lowercase());
+        }
+        // a name that contains the word asked for counts as close too
+        if name.len() >= 3 && lower.len() >= text.len() && lower.contains(&text) {
+            scored.push((usize::from(lower != text), n));
+            continue;
+        }
+        chars.clear();
+        chars.extend(lower.chars());
+        if let Some(d) = distance_within(&want, &chars, limit, &mut prev, &mut cur) {
+            scored.push((d, n));
+        }
+    }
     scored.sort();
     scored.into_iter().take(3).map(|(_, n)| n.to_string()).collect()
+}
+
+/// The edit distance of `a` and `b` if it is at most `limit`. `prev` and `cur` are room for it.
+fn distance_within(a: &[char], b: &[char], limit: usize, prev: &mut Vec<usize>, cur: &mut Vec<usize>) -> Option<usize> {
+    if a.len().abs_diff(b.len()) > limit {
+        return None;
+    }
+    prev.clear();
+    prev.extend(0..=b.len());
+    for (i, x) in a.iter().enumerate() {
+        cur.clear();
+        cur.push(i + 1);
+        let mut least = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let d = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + usize::from(x != y));
+            least = least.min(d);
+            cur.push(d);
+        }
+        // no later row has a smaller value than the least of this one
+        if least > limit {
+            return None;
+        }
+        std::mem::swap(prev, cur);
+    }
+    Some(prev[b.len()]).filter(|&d| d <= limit)
 }
 
 /// A summary of a column for `table schema --summary`: missing values, distinct values, and
@@ -2351,5 +2381,22 @@ mod tests {
         assert_eq!(closest("checkm2_completenes", names.iter().copied())[0], "checkm2_completeness");
         assert_eq!(closest("completeness", names.iter().copied()), ["checkm2_completeness"]);
         assert!(closest("zzzzzz", names.iter().copied()).is_empty());
+        assert_eq!(closest("GÉNUS", ["génus", "genus", "species"].into_iter()), ["génus", "genus"]);
+        // against the plain distance, with and without the limit reached
+        fn plain(a: &[char], b: &[char]) -> usize {
+            match (a, b) {
+                ([], x) | (x, []) => x.len(),
+                ([x, a1 @ ..], [y, b1 @ ..]) => (plain(a1, b1) + usize::from(x != y)).min(plain(a1, b) + 1).min(plain(a, b1) + 1),
+            }
+        }
+        let words: Vec<Vec<char>> = ["", "a", "ab", "ba", "abcab", "bcaab", "ccccc", "abcabc", "xbcabz"].iter().map(|w| w.chars().collect()).collect();
+        let (mut prev, mut cur) = (Vec::new(), Vec::new());
+        for a in &words {
+            for b in &words {
+                for limit in 0..7 {
+                    assert_eq!(distance_within(a, b, limit, &mut prev, &mut cur), Some(plain(a, b)).filter(|&d| d <= limit), "{a:?} {b:?} {limit}");
+                }
+            }
+        }
     }
 }

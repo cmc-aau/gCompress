@@ -22,7 +22,10 @@ No version has been released yet. Until one is, the archive format may change wi
 - Genes stored as coordinates, from Prodigal, NCBI, PGAP and other callers. The GFF, gene and protein
   files are written from them on request; `--gene-scores` also keeps Prodigal's scores.
 - `--representatives`: put species representatives at the front of their packs, and select them.
-- A Python module for reading archives.
+- `build --genes` and `append --genes` take genes of any supported caller with `--gene-profile`.
+- `stats` prints the number and size of tables and gene sets, and the unused space.
+- A Python module for reading archives, with type hints. `representatives=True` selects the species
+  representatives.
 - Binaries for Linux and macOS, and a Bioconda recipe (neither published yet).
 
 ### Changed
@@ -39,6 +42,9 @@ No version has been released yet. Until one is, the archive format may change wi
 - The default memory budget leaves out what other programs in the same Slurm job or control group use.
 - `build --genes` and `append --genes` check their gene files on all threads, which saves hours for all of GTDB on a
   network file system.
+- Listing the MD5s of all of GTDB takes 0.4 s instead of 1.2 s, and the names suggested for a misspelt taxon are
+  found in half the time.
+- Tables and gene files compressed with bzip2 or xz are refused by name, not as "not UTF-8".
 - A header row in the genome table of `build`, `append` and `order` is skipped if its first column is
   `accession`, as in the other tables and lists.
 - On macOS, half of the installed memory is taken as available when `--max-memory` is not given. There

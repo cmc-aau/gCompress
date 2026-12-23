@@ -6,11 +6,15 @@ ARCHIVE is any gCompress archive; the binary is used to produce the expected out
 arguments the crate's fixture (tests/data/fixture.gcz) and target/release/gcompress are used.
 `GCOMPRESS_PYTHON=python cargo test --release --test python` runs this from cargo.
 """
+import ast
 import hashlib
+import inspect
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -130,6 +134,8 @@ def main(path, binary):
             raise AssertionError("a missing accession must raise KeyError")
     check_genes(ar, path, binary)
     check_tables(ar, path, binary)
+    check_representatives(ar, path, binary)
+    check_type_hints()
     try:
         gcompress.Archive(path + ".missing")
     except OSError:
@@ -162,6 +168,83 @@ def check_close(path, first):
         pass
     else:
         raise AssertionError("a closed archive cannot be entered again")
+
+
+def check_representatives(ar, path, binary):
+    """`representatives=True`, on this archive and on a copy that marks some or none."""
+
+    def refused(archive):
+        for call in (lambda: archive.accessions(representatives=True), lambda: archive.entries(representatives=True), lambda: archive.genomes(representatives=True)):
+            try:
+                call()
+            except ValueError as e:
+                assert "does not say which genomes are representatives" in str(e), e
+            else:
+                raise AssertionError("an archive that marks no representatives must raise ValueError")
+
+    def selected(archive, reps, taxon):
+        assert archive.has_representatives
+        assert archive.accessions(representatives=True) == [a for a in archive.accessions() if a in reps]
+        assert archive.entries(representatives=True) == [e for e in archive.entries() if e[0] in reps]
+        of_taxon = [a for a in archive.accessions(taxon=taxon) if a in reps]
+        assert archive.accessions(taxon=taxon, representatives=True) == of_taxon
+        assert archive.entries(taxon=taxon, representatives=True) == [e for e in archive.entries(taxon=taxon) if e[0] in reps]
+        assert sorted(a for a, _, _ in archive.genomes(taxon=taxon, representatives=True)) == sorted(of_taxon)
+        assert sorted(a for a, _, _ in archive.genomes(accessions=reps[:1], where="fasta_bytes > 0", representatives=True)) == reps[:1]
+        assert archive.accessions(where="bases < 0", representatives=True) == []
+
+    if ar.has_representatives:
+        reps = cli(binary, "list", path, "--representatives").decode().split()
+        selected(ar, reps, ar.taxonomy(reps[0]).split(";")[-1])
+        return
+    refused(ar)
+    if len(ar) > 1000:
+        return
+    with tempfile.TemporaryDirectory() as d:
+        copy, listed = os.path.join(d, "copy.gcz"), os.path.join(d, "reps.txt")
+        shutil.copyfile(path, copy)
+        reps = ar.accessions()[::2]
+        with open(listed, "w") as f:
+            f.write("\n".join(reps))
+        cli(binary, "append", copy, "--representatives", listed)
+        with gcompress.Archive(copy) as marked:
+            selected(marked, reps, ar.taxonomy(reps[0]).split(";")[-1])
+
+
+def check_type_hints():
+    """gcompress.pyi has the module's classes, methods, properties and arguments, and no others."""
+    pyi = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "gcompress.pyi")
+    with open(pyi) as f:
+        body = ast.parse(f.read()).body
+
+    def arguments(f):
+        a = f.args
+        names = [x.arg for x in a.posonlyargs + a.args if x.arg not in ("self", "cls")]
+        return names, [ast.literal_eval(d) for d in a.defaults]
+
+    def real(obj):
+        ps = [p for p in inspect.signature(obj).parameters.values() if p.name != "self" and p.kind != p.VAR_POSITIONAL]
+        return [p.name for p in ps], [p.default for p in ps if p.default is not p.empty]
+
+    functions = {f.name: f for f in body if isinstance(f, ast.FunctionDef)}
+    classes = {c.name: c for c in body if isinstance(c, ast.ClassDef)}
+    public = {n for n in dir(gcompress) if not n.startswith("_") and n != "gcompress"}
+    assert public == set(functions) | set(classes), (public, set(functions) | set(classes))
+    for name, f in functions.items():
+        assert arguments(f) == real(getattr(gcompress, name)), name
+    for name, c in classes.items():
+        cls = getattr(gcompress, name)
+        hinted = {f.name: f for f in c.body if isinstance(f, ast.FunctionDef)}
+        own = {n for n in vars(cls) if not n.startswith("__")}
+        assert own == {n for n in hinted if not n.startswith("__")}, (name, own, set(hinted))
+        for n, f in hinted.items():
+            assert hasattr(cls, n), (name, n)
+            is_property = any(isinstance(x, ast.Name) and x.id == "property" for x in f.decorator_list)
+            assert is_property == inspect.isdatadescriptor(vars(cls).get(n)), (name, n)
+            if not is_property and not n.startswith("__"):
+                assert arguments(f) == real(getattr(cls, n)), (name, n, arguments(f), real(getattr(cls, n)))
+        if "__new__" in hinted:
+            assert arguments(hinted["__new__"]) == real(cls), name
 
 
 def check_genes(ar, path, binary):
