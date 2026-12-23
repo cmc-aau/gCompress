@@ -1,0 +1,197 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Installing gCompress &mdash; gCompress documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=03e43079" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
+      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=2972edf3" />
+
+  
+    <link rel="canonical" href="https://cmc-aau.github.io/gCompress/getting_started/installing.html" />
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=01f34227"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+      <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
+      <script src="../_static/copybutton.js?v=f281be69"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Quick start" href="quick_start.html" />
+    <link rel="prev" title="gCompress" href="../index.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            gCompress
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../index.html">Home</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Installing gCompress</a></li>
+<li class="toctree-l1"><a class="reference internal" href="quick_start.html">Quick start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="your_genomes.html">Your own genomes</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../using/building.html">Building an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/extracting.html">Extracting genomes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/exploring.html">Looking into an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/taxonomy.html">Names, taxonomy and ranks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/metadata.html">Metadata and SQL</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/genes.html">Genes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/updating.html">Updating an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/checking.html">Checking an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/resources.html">Threads, memory and logging</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/python.html">Python module</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/rust.html">Rust library</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/commands.html">Command reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">How gCompress Works</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../how_it_works/file_format.html">File format</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../how_it_works/compression.html">Compression methodology</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Validation</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../validation.html">Validation</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">About</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../about/about.html">About gCompress</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/changelog.html">Changelog</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">gCompress</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content style-external-links">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Installing gCompress</li>
+      <li class="wy-breadcrumbs-aside">
+              <a href="https://github.com/cmc-aau/gCompress/blob/main/docs/src/getting_started/installing.md" class="fa fa-github"> Edit on GitHub</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="installing-gcompress">
+<h1>Installing gCompress<a class="headerlink" href="#installing-gcompress" title="Link to this heading"></a></h1>
+<p>There is no release yet, so gCompress has to be built from source. Ready-made binaries and a Bioconda package are
+planned.</p>
+<section id="requirements">
+<h2>Requirements<a class="headerlink" href="#requirements" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>Linux or macOS, on x86-64 or 64-bit ARM. Windows is not supported.</p></li>
+<li><p><a class="reference external" href="https://rustup.rs">Rust</a> 1.91 or later. With <code class="docutils literal notranslate"><span class="pre">rustup</span></code>, the version gCompress is developed with is installed on the
+first build.</p></li>
+<li><p>A C compiler, such as <code class="docutils literal notranslate"><span class="pre">gcc</span></code> or <code class="docutils literal notranslate"><span class="pre">clang</span></code>.</p></li>
+</ul>
+</section>
+<section id="building-from-source">
+<h2>Building from source<a class="headerlink" href="#building-from-source" title="Link to this heading"></a></h2>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>git<span class="w"> </span>clone<span class="w"> </span>https://github.com/cmc-aau/gCompress.git
+<span class="nb">cd</span><span class="w"> </span>gCompress/gcompress
+cargo<span class="w"> </span>build<span class="w"> </span>--release
+</pre></div>
+</div>
+<p>The program is <code class="docutils literal notranslate"><span class="pre">target/release/gcompress</span></code>. Put it on your <code class="docutils literal notranslate"><span class="pre">PATH</span></code>, for this shell:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">PATH</span><span class="o">=</span><span class="s2">"</span><span class="nv">$PWD</span><span class="s2">/target/release:</span><span class="nv">$PATH</span><span class="s2">"</span>
+</pre></div>
+</div>
+<p>or for good, in <code class="docutils literal notranslate"><span class="pre">~/.cargo/bin</span></code>:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>cargo<span class="w"> </span>install<span class="w"> </span>--path<span class="w"> </span>.
+</pre></div>
+</div>
+<p>Check the installation:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gcompress<span class="w"> </span>--version
+</pre></div>
+</div>
+</section>
+<section id="tab-completion">
+<h2>Tab completion<a class="headerlink" href="#tab-completion" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">gcompress</span> <span class="pre">completions</span></code> prints a completion script for <code class="docutils literal notranslate"><span class="pre">bash</span></code>, <code class="docutils literal notranslate"><span class="pre">zsh</span></code>, <code class="docutils literal notranslate"><span class="pre">fish</span></code>, <code class="docutils literal notranslate"><span class="pre">elvish</span></code> or <code class="docutils literal notranslate"><span class="pre">powershell</span></code>:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gcompress<span class="w"> </span>completions<span class="w"> </span>bash<span class="w"> </span>&gt;<span class="w"> </span>~/.local/share/bash-completion/completions/gcompress
+</pre></div>
+</div>
+</section>
+<section id="python-module">
+<h2>Python module<a class="headerlink" href="#python-module" title="Link to this heading"></a></h2>
+<p>The <a class="reference internal" href="../using/python.html"><span class="std std-doc">Python module</span></a> is built from the same repository, and needs the same Rust toolchain:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span>./gcompress/python<span class="w">      </span><span class="c1"># from the top of the repository</span>
+</pre></div>
+</div>
+</section>
+<section id="hardware">
+<h2>Hardware<a class="headerlink" href="#hardware" title="Link to this heading"></a></h2>
+<p>Reading an archive needs little: one genome of the full GTDB takes about a second and a few hundred megabytes.
+Building one is another matter. One pack of genomes is encoded on each thread, and a pack of 2 billion bases needs 5 to
+7 GB while it is encoded. gCompress plans for the memory that is free, or for what <code class="docutils literal notranslate"><span class="pre">--max-memory</span></code> says, and starts fewer
+packs at once if they would not fit. See <a class="reference internal" href="../using/resources.html"><span class="std std-doc">Threads, memory and logging</span></a>.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="../index.html" class="btn btn-neutral float-left" title="gCompress" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="quick_start.html" class="btn btn-neutral float-right" title="Quick start" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2026, Donovan Parks.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

@@ -1,0 +1,240 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Your own genomes &mdash; gCompress documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=03e43079" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
+      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=2972edf3" />
+
+  
+    <link rel="canonical" href="https://cmc-aau.github.io/gCompress/getting_started/your_genomes.html" />
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=01f34227"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+      <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
+      <script src="../_static/copybutton.js?v=f281be69"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Building an archive" href="../using/building.html" />
+    <link rel="prev" title="Quick start" href="quick_start.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            gCompress
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../index.html">Home</a></li>
+<li class="toctree-l1"><a class="reference internal" href="installing.html">Installing gCompress</a></li>
+<li class="toctree-l1"><a class="reference internal" href="quick_start.html">Quick start</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Your own genomes</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../using/building.html">Building an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/extracting.html">Extracting genomes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/exploring.html">Looking into an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/taxonomy.html">Names, taxonomy and ranks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/metadata.html">Metadata and SQL</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/genes.html">Genes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/updating.html">Updating an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/checking.html">Checking an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/resources.html">Threads, memory and logging</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/python.html">Python module</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/rust.html">Rust library</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../using/commands.html">Command reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">How gCompress Works</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../how_it_works/file_format.html">File format</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../how_it_works/compression.html">Compression methodology</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Validation</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../validation.html">Validation</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">About</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../about/about.html">About gCompress</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/changelog.html">Changelog</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">gCompress</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content style-external-links">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Your own genomes</li>
+      <li class="wy-breadcrumbs-aside">
+              <a href="https://github.com/cmc-aau/gCompress/blob/main/docs/src/getting_started/your_genomes.md" class="fa fa-github"> Edit on GitHub</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="your-own-genomes">
+<h1>Your own genomes<a class="headerlink" href="#your-own-genomes" title="Link to this heading"></a></h1>
+<section id="the-genome-table">
+<h2>The genome table<a class="headerlink" href="#the-genome-table" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">build</span></code> reads a tab-separated table with one genome per line:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Column</p></th>
+<th class="head"><p>Contents</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>1</p></td>
+<td><p>Accession, or any other unique name without spaces or slashes</p></td>
+</tr>
+<tr class="row-odd"><td><p>2</p></td>
+<td><p>Path of the FASTA file: plain, gzip or zstd</p></td>
+</tr>
+<tr class="row-even"><td><p>3</p></td>
+<td><p>Taxonomy: a lineage with <code class="docutils literal notranslate"><span class="pre">;</span></code> between its names, or empty</p></td>
+</tr>
+<tr class="row-odd"><td><p>4</p></td>
+<td><p>Optional: genome size in bases, which saves looking it up in the file</p></td>
+</tr>
+</tbody>
+</table>
+<p>For example:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>accession	path	taxonomy
+GCF_000005845.2	/data/GCF_000005845.2_genomic.fna.gz	d__Bacteria;p__Pseudomonadota;c__Gammaproteobacteria;o__Enterobacterales;f__Enterobacteriaceae;g__Escherichia;s__Escherichia coli
+mouse-gut.bin.12	/data/bins/mouse-gut.bin.12.fna	d__Bacteria;p__Bacteroidota
+sample7	/data/sample7.fna.zst	
+</pre></div>
+</div>
+<p>A header row is skipped if its first column is <code class="docutils literal notranslate"><span class="pre">accession</span></code>. Blank lines and lines that start with <code class="docutils literal notranslate"><span class="pre">#</span></code> are skipped too.</p>
+<p><strong>Names</strong> are stored as given, and every other file given to gCompress (orders, lists, metadata, genes, trees) must
+name the genome the same way.</p>
+<p><strong>Taxonomy</strong> decides which genomes are compressed together. Genomes with the same lineage share a pack, and small groups
+share one with their neighbours in lineage order. Any lineage works, with rank prefixes or without. See
+<a class="reference internal" href="../using/taxonomy.html"><span class="std std-doc">Names, taxonomy and ranks</span></a>.</p>
+</section>
+<section id="genomes-without-a-taxonomy">
+<h2>Genomes without a taxonomy<a class="headerlink" href="#genomes-without-a-taxonomy" title="Link to this heading"></a></h2>
+<p>Leave the third column empty. Similar genomes are then stored together only if an order says so, and <code class="docutils literal notranslate"><span class="pre">order</span></code> works one
+out from the genomes themselves:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gcompress<span class="w"> </span>order<span class="w"> </span>-g<span class="w"> </span>genomes.tsv<span class="w"> </span>-o<span class="w"> </span>order.txt
+gcompress<span class="w"> </span>build<span class="w"> </span>-g<span class="w"> </span>genomes.tsv<span class="w"> </span>--order<span class="w"> </span>order.txt<span class="w"> </span>--max-pack-bases<span class="w"> </span><span class="m">250000000</span><span class="w"> </span>-o<span class="w"> </span>mine.gcz
+</pre></div>
+</div>
+<p>Without a taxonomy all genomes form one group, which is cut into packs of 2 billion bases unless <code class="docutils literal notranslate"><span class="pre">--max-pack-bases</span></code>
+says otherwise. Packs that large are slow to build and to read single genomes from when their genomes are mixed.</p>
+<p>What this costs, on 3,000 random GTDB genomes of 1,978 species (10.8 GB of FASTA), built with 24 threads:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Genome table</p></th>
+<th class="head"><p>Archive</p></th>
+<th class="head"><p>Build</p></th>
+<th class="head"><p>Reading one genome</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>with GTDB’s taxonomy</p></td>
+<td><p>1.33 GB</p></td>
+<td><p>76 s</p></td>
+<td><p>0.9 s</p></td>
+</tr>
+<tr class="row-odd"><td><p>no taxonomy, as above (<code class="docutils literal notranslate"><span class="pre">order</span></code>, packs of 250 Mbp)</p></td>
+<td><p>1.42 GB</p></td>
+<td><p>23 s to order, 112 s</p></td>
+<td><p>1.8 s</p></td>
+</tr>
+<tr class="row-even"><td><p>no taxonomy, <code class="docutils literal notranslate"><span class="pre">order</span></code>, default packs</p></td>
+<td><p>1.37 GB</p></td>
+<td><p>23 s to order, 9 min</p></td>
+<td><p>8 s</p></td>
+</tr>
+<tr class="row-odd"><td><p>no taxonomy, no order, packs of 250 Mbp</p></td>
+<td><p>1.85 GB</p></td>
+<td><p>109 s</p></td>
+<td><p>1.5 s</p></td>
+</tr>
+<tr class="row-even"><td><p>no taxonomy, no order, default packs</p></td>
+<td><p>1.54 GB</p></td>
+<td><p>10 min</p></td>
+<td><p>10 s</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="check-first-build-later">
+<h2>Check first, build later<a class="headerlink" href="#check-first-build-later" title="Link to this heading"></a></h2>
+<p>For a large collection, let gCompress check everything it can before it starts:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gcompress<span class="w"> </span>build<span class="w"> </span>-g<span class="w"> </span>genomes.tsv<span class="w"> </span>-o<span class="w"> </span>collection.gcz<span class="w"> </span>--dry-run<span class="w"> </span>&gt;<span class="w"> </span>plan.tsv
+</pre></div>
+</div>
+<p>This opens every input file, reads the tables and genes if any are given, reports all problems it finds, and prints which
+genomes would be packed together. Nothing is written.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="quick_start.html" class="btn btn-neutral float-left" title="Quick start" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="../using/building.html" class="btn btn-neutral float-right" title="Building an archive" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2026, Donovan Parks.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

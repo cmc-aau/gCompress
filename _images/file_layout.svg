@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 190" role="img" aria-label="Layout of a .gcz file">
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" fill="#51636d"/></marker></defs>
+<rect x="15" y="80" width="92" height="56" fill="#dfe6ea" stroke="#fff" stroke-width="2"/>
+<text x="61.0" y="105" font-size="14" fill="#24323a" text-anchor="middle" font-weight="700" font-family="Lato, Helvetica, Arial, sans-serif">Superblock</text>
+<text x="61.0" y="124" font-size="12" fill="#51636d" text-anchor="middle" font-weight="400" font-family="Lato, Helvetica, Arial, sans-serif">16 B</text>
+<rect x="107" y="80" width="84" height="56" fill="#b9dcea" stroke="#fff" stroke-width="2"/>
+<text x="149.0" y="113" font-size="14" fill="#24323a" text-anchor="middle" font-weight="700" font-family="Lato, Helvetica, Arial, sans-serif">Pack</text>
+<rect x="191" y="80" width="84" height="56" fill="#b9dcea" stroke="#fff" stroke-width="2"/>
+<text x="233.0" y="113" font-size="14" fill="#24323a" text-anchor="middle" font-weight="700" font-family="Lato, Helvetica, Arial, sans-serif">Pack</text>
+<rect x="275" y="80" width="44" height="56" fill="#b9dcea" stroke="#fff" stroke-width="2"/>
+<text x="297.0" y="113" font-size="14" fill="#24323a" text-anchor="middle" font-weight="700" font-family="Lato, Helvetica, Arial, sans-serif">…</text>
+<rect x="319" y="80" width="84" height="56" fill="#b9dcea" stroke="#fff" stroke-width="2"/>
+<text x="361.0" y="113" font-size="14" fill="#24323a" text-anchor="middle" font-weight="700" font-family="Lato, Helvetica, Arial, sans-serif">Pack</text>
+<rect x="403" y="80" width="90" height="56" fill="#f3e3bd" stroke="#fff" stroke-width="2"/>
+<text x="448.0" y="105" font-size="14" fill="#24323a" text-anchor="middle" font-weight="700" font-family="Lato, Helvetica, Arial, sans-serif">Tables</text>
+<text x="448.0" y="124" font-size="12" fill="#51636d" text-anchor="middle" font-weight="400" font-family="Lato, Helvetica, Arial, sans-serif">optional</text>
+<rect x="493" y="80" width="100" height="56" fill="#d5e8c8" stroke="#fff" stroke-width="2"/>
+<text x="543.0" y="105" font-size="14" fill="#24323a" text-anchor="middle" font-weight="700" font-family="Lato, Helvetica, Arial, sans-serif">Gene blobs</text>
+<text x="543.0" y="124" font-size="12" fill="#51636d" text-anchor="middle" font-weight="400" font-family="Lato, Helvetica, Arial, sans-serif">optional</text>
+<rect x="593" y="80" width="120" height="56" fill="#8fc3d8" stroke="#fff" stroke-width="2"/>
+<text x="653.0" y="113" font-size="14" fill="#24323a" text-anchor="middle" font-weight="700" font-family="Lato, Helvetica, Arial, sans-serif">Catalogue</text>
+<rect x="713" y="80" width="92" height="56" fill="#dfe6ea" stroke="#fff" stroke-width="2"/>
+<text x="759.0" y="105" font-size="14" fill="#24323a" text-anchor="middle" font-weight="700" font-family="Lato, Helvetica, Arial, sans-serif">Footer</text>
+<text x="759.0" y="124" font-size="12" fill="#51636d" text-anchor="middle" font-weight="400" font-family="Lato, Helvetica, Arial, sans-serif">40 B</text>
+<path d="M759.0 80 C759.0 52 607 52 607 76" fill="none" stroke="#51636d" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="805" y="48" font-size="12.5" fill="#51636d" text-anchor="end" font-weight="400" font-family="Lato, Helvetica, Arial, sans-serif">1. the footer points to the catalogue</text>
+<path d="M653 136 V160 H149" fill="none" stroke="#51636d" stroke-width="1.5"/>
+<path d="M149.0 160 V140" fill="none" stroke="#51636d" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M233.0 160 V140" fill="none" stroke="#51636d" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M361.0 160 V140" fill="none" stroke="#51636d" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M448.0 160 V140" fill="none" stroke="#51636d" stroke-width="1.5" marker-end="url(#a)"/>
+<path d="M543.0 160 V140" fill="none" stroke="#51636d" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="149" y="180" font-size="12.5" fill="#51636d" text-anchor="start" font-weight="400" font-family="Lato, Helvetica, Arial, sans-serif">2. the catalogue has the place of every pack, table and gene blob</text>
+<text x="15" y="30" font-size="15" fill="#24323a" text-anchor="start" font-weight="700" font-family="Lato, Helvetica, Arial, sans-serif">collection.gcz</text>
+</svg>

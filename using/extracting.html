@@ -1,0 +1,259 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Extracting genomes &mdash; gCompress documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=03e43079" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
+      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=2972edf3" />
+
+  
+    <link rel="canonical" href="https://cmc-aau.github.io/gCompress/using/extracting.html" />
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=01f34227"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+      <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
+      <script src="../_static/copybutton.js?v=f281be69"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Looking into an archive" href="exploring.html" />
+    <link rel="prev" title="Building an archive" href="building.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            gCompress
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../index.html">Home</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../getting_started/installing.html">Installing gCompress</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../getting_started/quick_start.html">Quick start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../getting_started/your_genomes.html">Your own genomes</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="building.html">Building an archive</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Extracting genomes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="exploring.html">Looking into an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="taxonomy.html">Names, taxonomy and ranks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="metadata.html">Metadata and SQL</a></li>
+<li class="toctree-l1"><a class="reference internal" href="genes.html">Genes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="updating.html">Updating an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="checking.html">Checking an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="resources.html">Threads, memory and logging</a></li>
+<li class="toctree-l1"><a class="reference internal" href="python.html">Python module</a></li>
+<li class="toctree-l1"><a class="reference internal" href="rust.html">Rust library</a></li>
+<li class="toctree-l1"><a class="reference internal" href="commands.html">Command reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">How gCompress Works</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../how_it_works/file_format.html">File format</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../how_it_works/compression.html">Compression methodology</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Validation</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../validation.html">Validation</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">About</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../about/about.html">About gCompress</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/changelog.html">Changelog</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">gCompress</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content style-external-links">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Extracting genomes</li>
+      <li class="wy-breadcrumbs-aside">
+              <a href="https://github.com/cmc-aau/gCompress/blob/main/docs/src/using/extracting.md" class="fa fa-github"> Edit on GitHub</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="extracting-genomes">
+<h1>Extracting genomes<a class="headerlink" href="#extracting-genomes" title="Link to this heading"></a></h1>
+<p><code class="docutils literal notranslate"><span class="pre">extract</span></code> takes a selection of genomes and a place to write them:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gcompress<span class="w"> </span>extract<span class="w"> </span>collection.gcz<span class="w"> </span>--all<span class="w"> </span>-O<span class="w"> </span>out/<span class="w">                             </span><span class="c1"># one file per genome</span>
+gcompress<span class="w"> </span>extract<span class="w"> </span>collection.gcz<span class="w"> </span>--taxon<span class="w"> </span>g__Escherichia<span class="w"> </span>-O<span class="w"> </span>escherichia/<span class="w">    </span><span class="c1"># the genomes of a taxon</span>
+gcompress<span class="w"> </span>extract<span class="w"> </span>collection.gcz<span class="w"> </span>--list<span class="w"> </span>accessions.txt<span class="w"> </span>-O<span class="w"> </span>out/<span class="w">             </span><span class="c1"># a list of names</span>
+gcompress<span class="w"> </span>extract<span class="w"> </span>collection.gcz<span class="w"> </span>--genome<span class="w"> </span>GCF_000005845.2<span class="w"> </span>-c<span class="w"> </span>&gt;<span class="w"> </span>ecoli.fna<span class="w">   </span><span class="c1"># one genome, to standard output</span>
+</pre></div>
+</div>
+<section id="selecting">
+<h2>Selecting<a class="headerlink" href="#selecting" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Selects</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--all</span></code></p></td>
+<td><p>every genome</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--taxon</span> <span class="pre">NAME</span></code></p></td>
+<td><p>a taxon by one of its names (<code class="docutils literal notranslate"><span class="pre">g__Escherichia</span></code>), or by a lineage from its start (<code class="docutils literal notranslate"><span class="pre">d__Bacteria;p__Bacillota</span></code>). May be repeated</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--genome</span> <span class="pre">NAME</span></code></p></td>
+<td><p>one genome. May be repeated</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--list</span> <span class="pre">FILE</span></code></p></td>
+<td><p>the genomes named in the first column of a file; <code class="docutils literal notranslate"><span class="pre">-</span></code> reads standard input</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--representatives</span></code></p></td>
+<td><p>the genomes marked as representatives, alone or among those selected otherwise</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--where</span> <span class="pre">EXPR</span></code></p></td>
+<td><p>the genomes for which an SQL expression is true, alone or among those selected otherwise</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--sql</span> <span class="pre">QUERY</span></code></p></td>
+<td><p>the genomes named in the first column of a query’s result</p></td>
+</tr>
+</tbody>
+</table>
+<p>The same options work for <code class="docutils literal notranslate"><span class="pre">list</span></code>, <code class="docutils literal notranslate"><span class="pre">taxa</span></code> and <code class="docutils literal notranslate"><span class="pre">subset</span></code>. <code class="docutils literal notranslate"><span class="pre">--where</span></code> and <code class="docutils literal notranslate"><span class="pre">--sql</span></code> are described in <a class="reference internal" href="metadata.html"><span class="std std-doc">Metadata and SQL</span></a>.</p>
+<p>A taxon is matched exactly: <code class="docutils literal notranslate"><span class="pre">s__Helicobacter</span> <span class="pre">pylori</span></code> does not select <code class="docutils literal notranslate"><span class="pre">s__Helicobacter</span> <span class="pre">pylori_C</span></code>. If a name is not found,
+the message suggests what may have been meant, everything else is still extracted, and the exit status is 1.</p>
+</section>
+<section id="writing-files">
+<h2>Writing files<a class="headerlink" href="#writing-files" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">-O</span> <span class="pre">DIR</span></code> writes one <code class="docutils literal notranslate"><span class="pre">NAME.fna</span></code> per genome.</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Does</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--gzip</span> <span class="pre">LEVEL</span></code></p></td>
+<td><p>writes <code class="docutils literal notranslate"><span class="pre">NAME.fna.gz</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--nested</span></code></p></td>
+<td><p>files genomes under directories made from their accessions, as NCBI does: <code class="docutils literal notranslate"><span class="pre">GCF/000/005/845/GCF_000005845.2.fna</span></code>. Useful from some 100,000 genomes on</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--skip-existing</span></code></p></td>
+<td><p>leaves out genomes whose files are there already, which resumes a stopped extraction</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--verify</span></code></p></td>
+<td><p>checks each genome against its MD5 before writing it</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--keep-going</span></code></p></td>
+<td><p>writes what it can from a damaged archive, and reports the rest</p></td>
+</tr>
+</tbody>
+</table>
+<p>A file with its final name is always complete: each is written under a temporary name and then renamed.</p>
+</section>
+<section id="streaming">
+<h2>Streaming<a class="headerlink" href="#streaming" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">-c</span></code> writes genomes to standard output one after the other, in no fixed order. Two options keep them apart:</p>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">--tar</span></code></dt><dd><p>writes a tar stream with a member per genome, which any tar reader can take as it arrives:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gcompress<span class="w"> </span>extract<span class="w"> </span>collection.gcz<span class="w"> </span>--taxon<span class="w"> </span>g__Escherichia<span class="w"> </span>--tar<span class="w"> </span><span class="p">|</span><span class="w"> </span>tar<span class="w"> </span>-xf<span class="w"> </span>-<span class="w"> </span>-C<span class="w"> </span>out/
+</pre></div>
+</div>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--tag-headers</span></code></dt><dd><p>puts the genome’s name in front of every sequence name, for tools that read FASTA. <code class="docutils literal notranslate"><span class="pre">&gt;NC_000913.3</span> <span class="pre">...</span></code> becomes
+<code class="docutils literal notranslate"><span class="pre">&gt;GCF_000005845.2|NC_000913.3</span> <span class="pre">...</span></code>.</p>
+</dd>
+</dl>
+<p>From Python, without files in between:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">subprocess</span><span class="o">,</span><span class="w"> </span><span class="nn">tarfile</span>
+<span class="n">p</span> <span class="o">=</span> <span class="n">subprocess</span><span class="o">.</span><span class="n">Popen</span><span class="p">([</span><span class="s2">"gcompress"</span><span class="p">,</span> <span class="s2">"extract"</span><span class="p">,</span> <span class="s2">"collection.gcz"</span><span class="p">,</span> <span class="s2">"--taxon"</span><span class="p">,</span> <span class="s2">"g__Escherichia"</span><span class="p">,</span> <span class="s2">"--tar"</span><span class="p">],</span> <span class="n">stdout</span><span class="o">=</span><span class="n">subprocess</span><span class="o">.</span><span class="n">PIPE</span><span class="p">)</span>
+<span class="k">with</span> <span class="n">tarfile</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="n">fileobj</span><span class="o">=</span><span class="n">p</span><span class="o">.</span><span class="n">stdout</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"r|"</span><span class="p">)</span> <span class="k">as</span> <span class="n">tar</span><span class="p">:</span>
+    <span class="k">for</span> <span class="n">member</span> <span class="ow">in</span> <span class="n">tar</span><span class="p">:</span>                       <span class="c1"># member.name is "&lt;accession&gt;.fna"</span>
+        <span class="n">fasta</span> <span class="o">=</span> <span class="n">tar</span><span class="o">.</span><span class="n">extractfile</span><span class="p">(</span><span class="n">member</span><span class="p">)</span><span class="o">.</span><span class="n">read</span><span class="p">()</span>
+<span class="k">if</span> <span class="n">p</span><span class="o">.</span><span class="n">wait</span><span class="p">()</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">:</span>
+    <span class="k">raise</span> <span class="ne">RuntimeError</span><span class="p">(</span><span class="s2">"gcompress failed"</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>If a genome cannot be decoded, the stream ends in a way that makes <code class="docutils literal notranslate"><span class="pre">tar</span></code> fail, so that some of the genomes are never
+taken for all of them. The <a class="reference internal" href="python.html"><span class="std std-doc">Python module</span></a> does the same without a second program.</p>
+</section>
+<section id="contigs-and-regions">
+<h2>Contigs and regions<a class="headerlink" href="#contigs-and-regions" title="Link to this heading"></a></h2>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gcompress<span class="w"> </span>extract<span class="w"> </span>collection.gcz<span class="w"> </span>--region<span class="w"> </span>GCF_000005845.2:NC_000913.3<span class="w">                   </span><span class="c1"># a contig, as it is in the file</span>
+gcompress<span class="w"> </span>extract<span class="w"> </span>collection.gcz<span class="w"> </span>--region<span class="w"> </span>GCF_000005845.2:NC_000913.3:1000001-1001000<span class="w">   </span><span class="c1"># part of one</span>
+gcompress<span class="w"> </span>extract<span class="w"> </span>collection.gcz<span class="w"> </span>--regions<span class="w"> </span>regions.txt<span class="w"> </span>--tag-headers<span class="w">                    </span><span class="c1"># many, one per line</span>
+</pre></div>
+</div>
+<p>Positions count from 1, and both ends are included. The output keeps the order asked for. A region takes about as long
+as its genome, since the sequence before it has to be decoded either way.</p>
+</section>
+<section id="speed">
+<h2>Speed<a class="headerlink" href="#speed" title="Link to this heading"></a></h2>
+<p>A genome is read by decoding its pack from the start up to that genome. For several genomes of a pack, one call reads
+the pack once, so one <code class="docutils literal notranslate"><span class="pre">extract</span> <span class="pre">--list</span></code> is much faster than a loop over <code class="docutils literal notranslate"><span class="pre">--genome</span></code>. For all of GTDB R232 on 64 threads,
+decoding every genome takes about 8 minutes, and reading one genome about a second.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="building.html" class="btn btn-neutral float-left" title="Building an archive" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="exploring.html" class="btn btn-neutral float-right" title="Looking into an archive" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2026, Donovan Parks.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

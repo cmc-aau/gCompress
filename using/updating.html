@@ -1,0 +1,193 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Updating an archive &mdash; gCompress documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=03e43079" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
+      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=2972edf3" />
+
+  
+    <link rel="canonical" href="https://cmc-aau.github.io/gCompress/using/updating.html" />
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=01f34227"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+      <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
+      <script src="../_static/copybutton.js?v=f281be69"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Checking an archive" href="checking.html" />
+    <link rel="prev" title="Genes" href="genes.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            gCompress
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../index.html">Home</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../getting_started/installing.html">Installing gCompress</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../getting_started/quick_start.html">Quick start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../getting_started/your_genomes.html">Your own genomes</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="building.html">Building an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="extracting.html">Extracting genomes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="exploring.html">Looking into an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="taxonomy.html">Names, taxonomy and ranks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="metadata.html">Metadata and SQL</a></li>
+<li class="toctree-l1"><a class="reference internal" href="genes.html">Genes</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Updating an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="checking.html">Checking an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="resources.html">Threads, memory and logging</a></li>
+<li class="toctree-l1"><a class="reference internal" href="python.html">Python module</a></li>
+<li class="toctree-l1"><a class="reference internal" href="rust.html">Rust library</a></li>
+<li class="toctree-l1"><a class="reference internal" href="commands.html">Command reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">How gCompress Works</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../how_it_works/file_format.html">File format</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../how_it_works/compression.html">Compression methodology</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Validation</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../validation.html">Validation</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">About</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../about/about.html">About gCompress</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/changelog.html">Changelog</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">gCompress</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content style-external-links">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Updating an archive</li>
+      <li class="wy-breadcrumbs-aside">
+              <a href="https://github.com/cmc-aau/gCompress/blob/main/docs/src/using/updating.md" class="fa fa-github"> Edit on GitHub</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="updating-an-archive">
+<h1>Updating an archive<a class="headerlink" href="#updating-an-archive" title="Link to this heading"></a></h1>
+<p><code class="docutils literal notranslate"><span class="pre">append</span></code> changes an archive in place. It can add genomes, take over a new taxonomy, and drop genomes that were
+withdrawn, all in one step.</p>
+<section id="a-new-release">
+<h2>A new release<a class="headerlink" href="#a-new-release" title="Link to this heading"></a></h2>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gcompress<span class="w"> </span>append<span class="w"> </span>gtdb.gcz<span class="w"> </span>-g<span class="w"> </span>r233_genomes.tsv<span class="w"> </span>--prune<span class="w"> </span>--dry-run<span class="w"> </span>&gt;<span class="w"> </span>changes.tsv<span class="w">    </span><span class="c1"># what would change</span>
+gcompress<span class="w"> </span>append<span class="w"> </span>gtdb.gcz<span class="w"> </span>-g<span class="w"> </span>r233_genomes.tsv<span class="w"> </span>--order<span class="w"> </span>order.txt<span class="w"> </span>--prune<span class="w"> </span>--verify
+</pre></div>
+</div>
+<ul class="simple">
+<li><p><strong>New genomes</strong> are compressed against the pack of their nearest relatives already in the archive.</p></li>
+<li><p><strong>Genomes already there</strong> get the taxonomy of the new table. An empty taxonomy changes nothing. Their sequences are
+kept, even if the file has changed.</p></li>
+<li><p><strong>Genomes missing from the table</strong> are removed with <code class="docutils literal notranslate"><span class="pre">--prune</span></code>. <code class="docutils literal notranslate"><span class="pre">--remove</span> <span class="pre">FILE</span></code> removes the ones listed instead.</p></li>
+</ul>
+<p><code class="docutils literal notranslate"><span class="pre">--dry-run</span></code> prints a line per change: <code class="docutils literal notranslate"><span class="pre">add</span></code>, <code class="docutils literal notranslate"><span class="pre">restore</span></code>, <code class="docutils literal notranslate"><span class="pre">remove</span></code> or <code class="docutils literal notranslate"><span class="pre">reclassify</span></code>, with the old and new taxonomy.</p>
+<p>Bringing an archive of GTDB R226 to R232 (175,817 new genomes, 6,951 withdrawn, 95,477 reclassified) took an hour on 64
+threads with <code class="docutils literal notranslate"><span class="pre">--verify</span></code>. The result is 0.2% larger than an archive of R232 built afresh. Reading all of it takes about a
+quarter longer, since a pack of new genomes is decoded together with the pack it refers to.</p>
+<p><code class="docutils literal notranslate"><span class="pre">append</span></code> also takes <code class="docutils literal notranslate"><span class="pre">--representatives</span></code>, <code class="docutils literal notranslate"><span class="pre">--ranks</span></code>, <code class="docutils literal notranslate"><span class="pre">--meta</span></code>, <code class="docutils literal notranslate"><span class="pre">--table</span></code> and <code class="docutils literal notranslate"><span class="pre">--genes</span></code>. Tables and genes that are already in
+the archive are left as they are.</p>
+</section>
+<section id="removed-genomes">
+<h2>Removed genomes<a class="headerlink" href="#removed-genomes" title="Link to this heading"></a></h2>
+<p>Removing a genome takes it off the list; its bytes stay in its pack. If it is in a later genome table again, with the same
+content, it is listed again and nothing is encoded. A <code class="docutils literal notranslate"><span class="pre">--prune</span></code> with the wrong table is therefore undone by an <code class="docutils literal notranslate"><span class="pre">append</span></code>
+with the right one.</p>
+</section>
+<section id="compact-and-subset">
+<span id="id1"></span><h2>compact and subset<a class="headerlink" href="#compact-and-subset" title="Link to this heading"></a></h2>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gcompress<span class="w"> </span>compact<span class="w"> </span>gtdb.gcz<span class="w"> </span>-o<span class="w"> </span>gtdb.compact.gcz
+gcompress<span class="w"> </span>subset<span class="w"> </span>gtdb.gcz<span class="w"> </span>--taxon<span class="w"> </span>g__Escherichia<span class="w"> </span>-o<span class="w"> </span>escherichia.gcz
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">compact</span></code> writes a new archive without what updates left behind: packs whose genomes were all removed, replaced tables and
+genes, and earlier catalogues. <code class="docutils literal notranslate"><span class="pre">info</span></code> says how much that is.</p>
+<p><code class="docutils literal notranslate"><span class="pre">subset</span></code> writes a new archive with a selection of genomes. Both copy packs as they are, at the speed of the disk. A pack is
+copied whole if any of its genomes is wanted, so for the smallest possible archive of a selection, extract it and build it
+anew.</p>
+</section>
+<section id="if-an-update-is-interrupted">
+<h2>If an update is interrupted<a class="headerlink" href="#if-an-update-is-interrupted" title="Link to this heading"></a></h2>
+<p>An archive is only ever added to at its end, so an interrupted <code class="docutils literal notranslate"><span class="pre">append</span></code>, <code class="docutils literal notranslate"><span class="pre">table</span> <span class="pre">add</span></code> or <code class="docutils literal notranslate"><span class="pre">genes</span> <span class="pre">add</span></code> leaves it as it was
+before. It still opens, with a warning, and the next change cleans it up. To do that at once:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gcompress<span class="w"> </span>repair<span class="w"> </span>gtdb.gcz
+</pre></div>
+</div>
+<p>Two changes at the same time are not possible: the second one stops with an error.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="genes.html" class="btn btn-neutral float-left" title="Genes" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="checking.html" class="btn btn-neutral float-right" title="Checking an archive" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2026, Donovan Parks.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

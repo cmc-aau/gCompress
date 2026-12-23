@@ -1,0 +1,648 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Command reference &mdash; gCompress documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=03e43079" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
+      <link rel="stylesheet" type="text/css" href="../_static/theme_overrides.css?v=2972edf3" />
+
+  
+    <link rel="canonical" href="https://cmc-aau.github.io/gCompress/using/commands.html" />
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=01f34227"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+      <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
+      <script src="../_static/copybutton.js?v=f281be69"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="File format" href="../how_it_works/file_format.html" />
+    <link rel="prev" title="Rust library" href="rust.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            gCompress
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../index.html">Home</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../getting_started/installing.html">Installing gCompress</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../getting_started/quick_start.html">Quick start</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../getting_started/your_genomes.html">Your own genomes</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Using gCompress</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="building.html">Building an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="extracting.html">Extracting genomes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="exploring.html">Looking into an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="taxonomy.html">Names, taxonomy and ranks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="metadata.html">Metadata and SQL</a></li>
+<li class="toctree-l1"><a class="reference internal" href="genes.html">Genes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="updating.html">Updating an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="checking.html">Checking an archive</a></li>
+<li class="toctree-l1"><a class="reference internal" href="resources.html">Threads, memory and logging</a></li>
+<li class="toctree-l1"><a class="reference internal" href="python.html">Python module</a></li>
+<li class="toctree-l1"><a class="reference internal" href="rust.html">Rust library</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Command reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">How gCompress Works</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../how_it_works/file_format.html">File format</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../how_it_works/compression.html">Compression methodology</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Validation</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../validation.html">Validation</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">About</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../about/about.html">About gCompress</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../about/changelog.html">Changelog</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">gCompress</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content style-external-links">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Command reference</li>
+      <li class="wy-breadcrumbs-aside">
+              <a href="https://github.com/cmc-aau/gCompress/blob/main/docs/src/using/commands.md" class="fa fa-github"> Edit on GitHub</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="command-reference">
+<h1>Command reference<a class="headerlink" href="#command-reference" title="Link to this heading"></a></h1>
+<!-- Written by docs/make_commands.py from `gcompress --help`. Do not edit: run `make commands` in docs/. -->
+<p>Every command and option, as <code class="docutils literal notranslate"><span class="pre">gcompress</span> <span class="pre">COMMAND</span> <span class="pre">--help</span></code> prints them.</p>
+<section id="options-of-every-command">
+<h2>Options of every command<a class="headerlink" href="#options-of-every-command" title="Link to this heading"></a></h2>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">-t,</span> <span class="pre">--threads</span> <span class="pre">&lt;THREADS&gt;</span></code></dt><dd><p>Worker threads (default: all cores; at most 4096)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--max-memory</span> <span class="pre">&lt;SIZE&gt;</span></code></dt><dd><p>Memory to plan for, e.g. 64G or 800M: fewer packs are encoded or decoded at once when their estimated memory would exceed it. 0 sets no limit [default: 80% of the memory available at start: free memory, or the job’s control group limit if lower]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">-q,</span> <span class="pre">--quiet</span></code></dt><dd><p>Log only warnings and errors, and show no progress</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">-h,</span> <span class="pre">--help</span></code></dt><dd><p>Print help</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">-V,</span> <span class="pre">--version</span></code></dt><dd><p>Print version</p>
+</dd>
+</dl>
+</section>
+<section id="build">
+<h2>build<a class="headerlink" href="#build" title="Link to this heading"></a></h2>
+<p>Build an archive from a genome table</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress build [OPTIONS] --genomes &lt;GENOMES&gt; --output &lt;OUTPUT&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">-g,</span> <span class="pre">--genomes</span> <span class="pre">&lt;GENOMES&gt;</span></code></dt><dd><p>TSV: accession, FASTA path (.gz ok), taxonomy[, genome size bp]; a header row is skipped if its first column is <code class="docutils literal notranslate"><span class="pre">accession</span></code>. The taxonomy is a lineage, its names separated by <code class="docutils literal notranslate"><span class="pre">;</span></code> (e.g. d__Bacteria;…;s__Escherichia coli), and may be empty; genomes with the same one are packed together</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">-o,</span> <span class="pre">--output</span> <span class="pre">&lt;OUTPUT&gt;</span></code></dt><dd><p>Output archive</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--order</span> <span class="pre">&lt;ORDER&gt;</span></code></dt><dd><p>Optional genome order (one accession per line), applied among genomes with the same taxonomy</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--representatives</span> <span class="pre">&lt;REPRESENTATIVES&gt;</span></code></dt><dd><p>Accessions of the representative genomes (for GTDB, the species representatives): they go to the front of their pack, so the genomes asked for most often need the least decoding, and are marked in the archive (see –representatives of extract and list) [alias: –reps]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--min-pack-bases</span> <span class="pre">&lt;MIN_PACK_BASES&gt;</span></code></dt><dd><p>Pool genomes whose taxonomy has fewer than this many bases with those of taxonomic neighbours [default: 200000000]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--max-pack-bases</span> <span class="pre">&lt;MAX_PACK_BASES&gt;</span></code></dt><dd><p>Split packs larger than this many bases (at most 4,000,000,000) [default: 2000000000]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--seq-codec</span> <span class="pre">&lt;SEQ_CODEC&gt;</span></code></dt><dd><p>Sequence codec: gseq (reference matching + adaptive range coding) or zstd (fast, larger) [default: gseq] [possible values: gseq, zstd]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--anchors</span> <span class="pre">&lt;ANCHORS&gt;</span></code></dt><dd><p>gseq anchor mode: genomes after the first N of each pack reference only those N anchors and themselves, so a single genome decodes without the rest of its pack (0 = off) [default: 0]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--level</span> <span class="pre">&lt;LEVEL&gt;</span></code></dt><dd><p>zstd level for sequence data (zstd codec) [default: 15]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--window-log</span> <span class="pre">&lt;WINDOW_LOG&gt;</span></code></dt><dd><p>Maximum zstd window log for sequence data (zstd codec) [default: 30]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--meta</span> <span class="pre">&lt;KEY=VALUE&gt;</span></code></dt><dd><p>Record a metadata value in the archive, KEY=VALUE (repeatable), e.g. release=R232; <code class="docutils literal notranslate"><span class="pre">info</span></code> shows it</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--ranks</span> <span class="pre">&lt;NAME,NAME,...&gt;</span></code></dt><dd><p>Name the ranks of the taxonomy, first to last, e.g. kingdom,phylum,class,order,family,genus,species: each is then a column of the genomes (<code class="docutils literal notranslate"><span class="pre">list</span> <span class="pre">--columns</span></code>, –where, SQL) and a rank for <code class="docutils literal notranslate"><span class="pre">taxa</span> <span class="pre">-r</span></code>, with the name at that place of a genome’s lineage. Without it, lineages written d__…;p__…;…;s__… have the columns domain to species</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--representative-column</span> <span class="pre">&lt;NAME&gt;</span></code></dt><dd><p>The name of the column that says which genomes are representatives (see –representatives), in <code class="docutils literal notranslate"><span class="pre">list</span> <span class="pre">--columns</span></code>, –where and SQL [default: representative]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--table</span> <span class="pre">&lt;NAME=FILE&gt;</span></code></dt><dd><p>Store a table of per-genome metadata, NAME=FILE[,FILE…] (repeatable): TSV, or CSV by name; plain, gzip or zstd. Rows are keyed by the column <code class="docutils literal notranslate"><span class="pre">accession</span></code>, else the first column; see <code class="docutils literal notranslate"><span class="pre">gcompress</span> <span class="pre">table</span> <span class="pre">add</span></code> for more options</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--genes</span> <span class="pre">&lt;SET=FILE&gt;</span></code></dt><dd><p>Store genes too, SET=FILE: a genes table (see <code class="docutils literal notranslate"><span class="pre">gcompress</span> <span class="pre">genes</span> <span class="pre">add</span></code>). The table and the genes of its first genome are checked before anything is written, the rest once the genomes are stored; if genes are then refused, the archive is left as it was</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--gene-profile</span> <span class="pre">&lt;GENE_PROFILE&gt;</span></code></dt><dd><p>With –genes, what the GFF files are: prodigal, ncbi (NCBI’s, from PGAP, RefSeq or GenBank) or gff (any GFF3, e.g. Bakta or Prokka); see <code class="docutils literal notranslate"><span class="pre">gcompress</span> <span class="pre">genes</span> <span class="pre">add</span> <span class="pre">--profile</span></code> [default: prodigal] [possible values: prodigal, ncbi, gff]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--gene-scores</span></code></dt><dd><p>With –genes, keep Prodigal’s scores</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--keep-going</span></code></dt><dd><p>Leave out a genome whose input file cannot be read (missing, unreadable, truncated gzip, bzip2 or xz) and build the rest; the genomes left out are written to OUTPUT.failed.tsv, a genome table for <code class="docutils literal notranslate"><span class="pre">append</span></code>, and the exit status is 1</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--dry-run</span></code></dt><dd><p>Write nothing: check what a build checks before it writes (the output path, the tables, the genes table, pack sizes and every input file) and print the packing plan</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--verify</span></code></dt><dd><p>Decode each pack right after encoding it and check every genome against its input</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">-f,</span> <span class="pre">--force</span></code></dt><dd><p>Replace the output archive if it already exists</p>
+</dd>
+</dl>
+</section>
+<section id="extract">
+<h2>extract<a class="headerlink" href="#extract" title="Link to this heading"></a></h2>
+<p>Extract genomes (all, by taxon, or by accession)</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress extract [OPTIONS] &lt;ARCHIVE&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;ARCHIVE&gt;</span></code></dt><dd><p>The archive (.gcz)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--all</span></code></dt><dd><p>Select every genome (with –where: every genome for which it is true)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--taxon</span> <span class="pre">&lt;TAXON&gt;</span></code></dt><dd><p>Select genomes in a taxon, e.g. “g__Escherichia” or a ‘;’-separated prefix (repeatable)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--genome</span> <span class="pre">&lt;GENOME&gt;</span></code></dt><dd><p>Select genomes by accession (repeatable, or separated by commas)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--list</span> <span class="pre">&lt;LIST&gt;</span></code></dt><dd><p>File with one accession per line; <code class="docutils literal notranslate"><span class="pre">-</span></code> reads them from stdin</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--where</span> <span class="pre">&lt;EXPR&gt;</span></code></dt><dd><p>Keep the genomes for which this SQL expression is true; with –taxon, –genome, –list or –sql, only among those. Any column of <code class="docutils literal notranslate"><span class="pre">gcompress</span> <span class="pre">table</span> <span class="pre">schema</span> <span class="pre">ARCHIVE</span> <span class="pre">genomes</span></code>, e.g. “checkm2_completeness &gt;= 95 AND checkm2_contamination &lt; 5”, “ncbi_country LIKE ‘Denmark%’”, “genus = ‘Escherichia’ AND contigs = 1”</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--sql</span> <span class="pre">&lt;QUERY&gt;</span></code></dt><dd><p>Select the genomes whose accessions an SQL query returns (its first column), e.g. “SELECT accession FROM genomes ORDER BY bases DESC LIMIT 10”</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--representatives</span></code></dt><dd><p>Keep the representative genomes: of the whole archive, or among the genomes selected otherwise. For archives told which these are (<code class="docutils literal notranslate"><span class="pre">--representatives</span> <span class="pre">FILE</span></code> of build or append) [alias: –reps]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">-O,</span> <span class="pre">--outdir</span> <span class="pre">&lt;OUTDIR&gt;</span></code></dt><dd><p>Write one &lt;accession&gt;.fna[.gz] per genome into this directory</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--nested</span></code></dt><dd><p>With -O or –tar, file each genome under directories made from its accession, as on the NCBI FTP site: GCF_000005845.2 goes to GCF/000/005/845/, so no directory has more than 1,000 entries (the last holds the versions of one assembly)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--skip-existing</span></code></dt><dd><p>With -O, keep the files already there and extract only the genomes whose files are missing: an extract that was stopped is resumed. Files are written under a temporary name and renamed when complete, so one that exists is whole</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--region</span> <span class="pre">&lt;REGION&gt;</span></code></dt><dd><p>Write a contig, or part of one, to stdout as FASTA: ACCESSION:CONTIG or ACCESSION:CONTIG:FROM-TO, counted from 1 with both ends included. May be repeated</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--regions</span> <span class="pre">&lt;FILE&gt;</span></code></dt><dd><p>File of regions, one per line (see –region)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">-c,</span> <span class="pre">--stdout</span></code></dt><dd><p>Write all selected genomes, concatenated, to stdout (see –tar and –tag-headers for ways to keep the genomes apart)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--tar</span></code></dt><dd><p>Write a tar stream to stdout with one &lt;accession&gt;.fna[.gz] member per genome</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--tag-headers[=&lt;SEP&gt;]</span></code></dt><dd><p>Put the genome accession and SEP (default ‘|’) in front of every sequence name: “&gt;contig_1 …” becomes “&gt;GCF_000005845.2|contig_1 …”</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--gzip</span> <span class="pre">&lt;GZIP&gt;</span></code></dt><dd><p>gzip the output at this level (1-9); with –stdout, one gzip member per genome. Most genomes are written by an encoder for DNA, faster and smaller than any level, and the level then has no effect; gene files and genomes in very many contigs use it</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--verify</span></code></dt><dd><p>Check MD5 of every extracted genome</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--keep-going</span></code></dt><dd><p>Skip the genomes and genes that cannot be read because the archive is damaged, and extract the rest. Each damaged pack is reported, and the exit status is 1</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--damaged</span> <span class="pre">&lt;FILE&gt;</span></code></dt><dd><p>With –keep-going, write every genome skipped to this file (TSV: accession, pack, what is lost, problem)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--null</span></code></dt><dd><p>Decode but discard output (throughput test)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--files</span> <span class="pre">&lt;FILES&gt;</span></code></dt><dd><p>What to write for each genome, comma-separated: genome (its FASTA, &lt;accession&gt;.fna; the default), and from its genes gff, genes and proteins (the GFF, gene FASTA and protein FASTA: &lt;accession&gt;_protein.gff, .fna and .faa for Prodigal’s genes; &lt;accession&gt;_genomic.gff, _cds_from_genomic.fna and _translated_cds.faa for NCBI’s) [default: genome] [possible values: genome, gff, genes, proteins]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--set</span> <span class="pre">&lt;SET&gt;</span></code></dt><dd><p>The gene set to write genes from, when the archive has several</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--require-genes</span></code></dt><dd><p>A selected genome without genes is an error (by default it is skipped, and counted)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--caller-gc</span></code></dt><dd><p>Write each gene’s gc_cont as the gene caller computed it, so that the files are byte for byte the caller’s (with a set that keeps scores). By default it is the GC of the gene itself, which Prodigal and Pyrodigal miscount on the minus strand. Prodigal’s profile only</p>
+</dd>
+</dl>
+</section>
+<section id="list">
+<h2>list<a class="headerlink" href="#list" title="Link to this heading"></a></h2>
+<p>List genomes in an archive</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress list [OPTIONS] &lt;ARCHIVE&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;ARCHIVE&gt;</span></code></dt><dd><p>The archive (.gcz)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--all</span></code></dt><dd><p>Select every genome (with –where: every genome for which it is true)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--taxon</span> <span class="pre">&lt;TAXON&gt;</span></code></dt><dd><p>Select genomes in a taxon, e.g. “g__Escherichia” or a ‘;’-separated prefix (repeatable)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--genome</span> <span class="pre">&lt;GENOME&gt;</span></code></dt><dd><p>Select genomes by accession (repeatable, or separated by commas)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--list</span> <span class="pre">&lt;LIST&gt;</span></code></dt><dd><p>File with one accession per line; <code class="docutils literal notranslate"><span class="pre">-</span></code> reads them from stdin</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--where</span> <span class="pre">&lt;EXPR&gt;</span></code></dt><dd><p>Keep the genomes for which this SQL expression is true; with –taxon, –genome, –list or –sql, only among those. Any column of <code class="docutils literal notranslate"><span class="pre">gcompress</span> <span class="pre">table</span> <span class="pre">schema</span> <span class="pre">ARCHIVE</span> <span class="pre">genomes</span></code>, e.g. “checkm2_completeness &gt;= 95 AND checkm2_contamination &lt; 5”, “ncbi_country LIKE ‘Denmark%’”, “genus = ‘Escherichia’ AND contigs = 1”</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--sql</span> <span class="pre">&lt;QUERY&gt;</span></code></dt><dd><p>Select the genomes whose accessions an SQL query returns (its first column), e.g. “SELECT accession FROM genomes ORDER BY bases DESC LIMIT 10”</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--representatives</span></code></dt><dd><p>Keep the representative genomes: of the whole archive, or among the genomes selected otherwise. For archives told which these are (<code class="docutils literal notranslate"><span class="pre">--representatives</span> <span class="pre">FILE</span></code> of build or append) [alias: –reps]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">-l,</span> <span class="pre">--long</span></code></dt><dd><p>Print a table: accession, pack, fasta_bytes, contigs, bases and taxonomy</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--columns</span> <span class="pre">&lt;COLUMNS&gt;</span></code></dt><dd><p>Print a table with these columns, comma-separated: accession, pack, index, fasta_bytes, contigs, bases, md5, verbatim, representative, taxonomy, the ranks (domain, phylum, class, order, family, genus, species, or those the archive names: see <code class="docutils literal notranslate"><span class="pre">info</span></code>), genes (or genes_SET with several gene sets), and any column of the archive’s tables</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--contigs</span></code></dt><dd><p>Print one line per contig: accession, contig, length and description (the rest of its header line). Reads the start of each pack; no sequence is decoded</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--no-header</span></code></dt><dd><p>Leave out the header row of –long, –columns and –contigs</p>
+</dd>
+</dl>
+</section>
+<section id="taxa">
+<h2>taxa<a class="headerlink" href="#taxa" title="Link to this heading"></a></h2>
+<p>Count genomes per taxon at a rank</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress taxa [OPTIONS] &lt;ARCHIVE&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;ARCHIVE&gt;</span></code></dt><dd><p>The archive (.gcz)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--all</span></code></dt><dd><p>Select every genome (with –where: every genome for which it is true)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--taxon</span> <span class="pre">&lt;TAXON&gt;</span></code></dt><dd><p>Select genomes in a taxon, e.g. “g__Escherichia” or a ‘;’-separated prefix (repeatable)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--genome</span> <span class="pre">&lt;GENOME&gt;</span></code></dt><dd><p>Select genomes by accession (repeatable, or separated by commas)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--list</span> <span class="pre">&lt;LIST&gt;</span></code></dt><dd><p>File with one accession per line; <code class="docutils literal notranslate"><span class="pre">-</span></code> reads them from stdin</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--where</span> <span class="pre">&lt;EXPR&gt;</span></code></dt><dd><p>Keep the genomes for which this SQL expression is true; with –taxon, –genome, –list or –sql, only among those. Any column of <code class="docutils literal notranslate"><span class="pre">gcompress</span> <span class="pre">table</span> <span class="pre">schema</span> <span class="pre">ARCHIVE</span> <span class="pre">genomes</span></code>, e.g. “checkm2_completeness &gt;= 95 AND checkm2_contamination &lt; 5”, “ncbi_country LIKE ‘Denmark%’”, “genus = ‘Escherichia’ AND contigs = 1”</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--sql</span> <span class="pre">&lt;QUERY&gt;</span></code></dt><dd><p>Select the genomes whose accessions an SQL query returns (its first column), e.g. “SELECT accession FROM genomes ORDER BY bases DESC LIMIT 10”</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--representatives</span></code></dt><dd><p>Keep the representative genomes: of the whole archive, or among the genomes selected otherwise. For archives told which these are (<code class="docutils literal notranslate"><span class="pre">--representatives</span> <span class="pre">FILE</span></code> of build or append) [alias: –reps]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">-r,</span> <span class="pre">--rank</span> <span class="pre">&lt;RANK&gt;</span></code></dt><dd><p>The rank to list: one the archive names (see <code class="docutils literal notranslate"><span class="pre">build</span> <span class="pre">--ranks</span></code>), a prefix its lineages are written with (g for g__Escherichia; domain to species stand for d to s), or a place in the lineage counted from 1 [default: the last name of each lineage, which is the species where lineages end with one]</p>
+</dd>
+</dl>
+</section>
+<section id="info">
+<h2>info<a class="headerlink" href="#info" title="Link to this heading"></a></h2>
+<p>Summarise an archive: contents, taxa, sizes, packs and unused space</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress info [OPTIONS] &lt;ARCHIVE&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;ARCHIVE&gt;</span></code></dt><dd><p>The archive (.gcz)</p>
+</dd>
+</dl>
+</section>
+<section id="stats">
+<h2>stats<a class="headerlink" href="#stats" title="Link to this heading"></a></h2>
+<p>Show archive statistics as key/value lines, with per-stream sizes</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress stats [OPTIONS] &lt;ARCHIVE&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;ARCHIVE&gt;</span></code></dt><dd><p>The archive (.gcz)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--packs</span></code></dt><dd><p>Print the pack table instead: id, genomes, FASTA bytes, archive bytes, reference pack</p>
+</dd>
+</dl>
+</section>
+<section id="verify">
+<h2>verify<a class="headerlink" href="#verify" title="Link to this heading"></a></h2>
+<p>Decode every genome and check MD5s against the catalogue</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress verify [OPTIONS] &lt;ARCHIVE&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;ARCHIVE&gt;</span></code></dt><dd><p>The archive (.gcz)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--quick</span></code></dt><dd><p>Only check the checksums of the packs and the catalogue: reads the whole archive but decodes nothing, so it finds damaged bytes, not a genome that decodes wrongly</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--damaged</span> <span class="pre">&lt;FILE&gt;</span></code></dt><dd><p>If the archive is damaged, write every genome that cannot be read, or whose genes cannot, to this file (TSV: accession, pack, what is lost, problem)</p>
+</dd>
+</dl>
+</section>
+<section id="subset">
+<h2>subset<a class="headerlink" href="#subset" title="Link to this heading"></a></h2>
+<p>Write a new archive with a selection of genomes, copying their packs as they are</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress subset [OPTIONS] --output &lt;OUTPUT&gt; &lt;ARCHIVE&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;ARCHIVE&gt;</span></code></dt><dd><p>The archive (.gcz)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--all</span></code></dt><dd><p>Select every genome (with –where: every genome for which it is true)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--taxon</span> <span class="pre">&lt;TAXON&gt;</span></code></dt><dd><p>Select genomes in a taxon, e.g. “g__Escherichia” or a ‘;’-separated prefix (repeatable)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--genome</span> <span class="pre">&lt;GENOME&gt;</span></code></dt><dd><p>Select genomes by accession (repeatable, or separated by commas)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--list</span> <span class="pre">&lt;LIST&gt;</span></code></dt><dd><p>File with one accession per line; <code class="docutils literal notranslate"><span class="pre">-</span></code> reads them from stdin</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--where</span> <span class="pre">&lt;EXPR&gt;</span></code></dt><dd><p>Keep the genomes for which this SQL expression is true; with –taxon, –genome, –list or –sql, only among those. Any column of <code class="docutils literal notranslate"><span class="pre">gcompress</span> <span class="pre">table</span> <span class="pre">schema</span> <span class="pre">ARCHIVE</span> <span class="pre">genomes</span></code>, e.g. “checkm2_completeness &gt;= 95 AND checkm2_contamination &lt; 5”, “ncbi_country LIKE ‘Denmark%’”, “genus = ‘Escherichia’ AND contigs = 1”</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--sql</span> <span class="pre">&lt;QUERY&gt;</span></code></dt><dd><p>Select the genomes whose accessions an SQL query returns (its first column), e.g. “SELECT accession FROM genomes ORDER BY bases DESC LIMIT 10”</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--representatives</span></code></dt><dd><p>Keep the representative genomes: of the whole archive, or among the genomes selected otherwise. For archives told which these are (<code class="docutils literal notranslate"><span class="pre">--representatives</span> <span class="pre">FILE</span></code> of build or append) [alias: –reps]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">-o,</span> <span class="pre">--output</span> <span class="pre">&lt;OUTPUT&gt;</span></code></dt><dd><p>Output archive</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--force</span></code></dt><dd><p>Replace the output archive if it already exists</p>
+</dd>
+</dl>
+</section>
+<section id="compact">
+<h2>compact<a class="headerlink" href="#compact" title="Link to this heading"></a></h2>
+<p>Write a new archive without the space that appends left unused</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress compact [OPTIONS] --output &lt;OUTPUT&gt; &lt;ARCHIVE&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;ARCHIVE&gt;</span></code></dt><dd><p>The archive (.gcz)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">-o,</span> <span class="pre">--output</span> <span class="pre">&lt;OUTPUT&gt;</span></code></dt><dd><p>Output archive</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--force</span></code></dt><dd><p>Replace the output archive if it already exists</p>
+</dd>
+</dl>
+</section>
+<section id="completions">
+<h2>completions<a class="headerlink" href="#completions" title="Link to this heading"></a></h2>
+<p>Print a completion script for a shell</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress completions [OPTIONS] &lt;SHELL&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;SHELL&gt;</span></code></dt><dd><p>[possible values: bash, elvish, fish, powershell, zsh]</p>
+</dd>
+</dl>
+</section>
+<section id="append">
+<h2>append<a class="headerlink" href="#append" title="Link to this heading"></a></h2>
+<p>Add genomes to an archive in place, e.g. to bring it to a new release of a collection</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress append [OPTIONS] &lt;ARCHIVE&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;ARCHIVE&gt;</span></code></dt><dd><p>The archive (.gcz)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">-g,</span> <span class="pre">--genomes</span> <span class="pre">&lt;GENOMES&gt;</span></code></dt><dd><p>TSV: accession, FASTA path, taxonomy[, genome size bp]. Genomes not yet in the archive are added; genomes already in it take this taxonomy (an empty one keeps the taxonomy stored). May be left out when only –remove, –meta, –ranks, –representative-column, –table, –genes or –representatives is given</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--table</span> <span class="pre">&lt;NAME=FILE&gt;</span></code></dt><dd><p>Store a table of per-genome metadata, NAME=FILE[,FILE…] (repeatable); it replaces the table of that name. Rows are keyed by the column <code class="docutils literal notranslate"><span class="pre">accession</span></code>, else the first column</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--meta</span> <span class="pre">&lt;KEY=VALUE&gt;</span></code></dt><dd><p>Set a metadata value, KEY=VALUE (repeatable); <code class="docutils literal notranslate"><span class="pre">KEY=</span></code> removes the key</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--ranks</span> <span class="pre">&lt;NAME,NAME,...&gt;</span></code></dt><dd><p>Name, or name anew, the ranks of the taxonomy, first to last, e.g. kingdom,phylum,class,order,family,genus,species: each is then a column of the genomes (<code class="docutils literal notranslate"><span class="pre">list</span> <span class="pre">--columns</span></code>, –where, SQL) and a rank for <code class="docutils literal notranslate"><span class="pre">taxa</span> <span class="pre">-r</span></code>, with the name at that place of a genome’s lineage. Without it, lineages written d__…;p__…;…;s__… have the columns domain to species</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--representative-column</span> <span class="pre">&lt;NAME&gt;</span></code></dt><dd><p>Name the column that says which genomes are representatives (see –representatives); <code class="docutils literal notranslate"><span class="pre">representative</span></code> unless the archive was given another name</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--prune</span></code></dt><dd><p>Also drop archive genomes that are not in –genomes (catalogue only; space is kept)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--remove</span> <span class="pre">&lt;REMOVE&gt;</span></code></dt><dd><p>File with accessions to drop</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--order</span> <span class="pre">&lt;ORDER&gt;</span></code></dt><dd><p>Optional genome order for the new genomes (see <code class="docutils literal notranslate"><span class="pre">order</span></code>)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--representatives</span> <span class="pre">&lt;REPRESENTATIVES&gt;</span></code></dt><dd><p>Accessions of all representative genomes (for GTDB, the species representatives), new genomes and old: they replace those the archive has marked (see –representatives of extract and list), and among the new genomes they go to the front of their pack [alias: –reps]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--min-pack-bases</span> <span class="pre">&lt;MIN_PACK_BASES&gt;</span></code></dt><dd><p>[default: 200000000]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--max-pack-bases</span> <span class="pre">&lt;MAX_PACK_BASES&gt;</span></code></dt><dd><p>Split packs larger than this many bases (at most 4,000,000,000) [default: 2000000000; a pack that refers to one in the archive is split at the size of that one, but not below 250000000, so that the append does not wait for one large pack]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--anchors</span> <span class="pre">&lt;ANCHORS&gt;</span></code></dt><dd><p>[default: 0]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--no-reference</span></code></dt><dd><p>Do not let new packs reference existing packs (larger, but every pack stays independent)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--genes</span> <span class="pre">&lt;SET=FILE&gt;</span></code></dt><dd><p>Store genes too, SET=FILE: a genes table (see <code class="docutils literal notranslate"><span class="pre">gcompress</span> <span class="pre">genes</span> <span class="pre">add</span></code>). The table and the genes of its first genome are checked before anything is written, the rest once the genomes are stored; if genes are then refused, nothing is written to OUTPUT and the genomes are kept as OUTPUT.without-genes.gcz</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--gene-profile</span> <span class="pre">&lt;GENE_PROFILE&gt;</span></code></dt><dd><p>With –genes, what the GFF files are: prodigal, ncbi (NCBI’s, from PGAP, RefSeq or GenBank) or gff (any GFF3, e.g. Bakta or Prokka); see <code class="docutils literal notranslate"><span class="pre">gcompress</span> <span class="pre">genes</span> <span class="pre">add</span> <span class="pre">--profile</span></code> [default: prodigal] [possible values: prodigal, ncbi, gff]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--gene-scores</span></code></dt><dd><p>With –genes, keep Prodigal’s scores</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--verify</span></code></dt><dd><p>Decode each new pack right after encoding it and check every genome against its input</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--dry-run</span></code></dt><dd><p>Change nothing: list on stdout what would be added (with its new pack and reference pack), restored, removed and reclassified</p>
+</dd>
+</dl>
+</section>
+<section id="repair">
+<h2>repair<a class="headerlink" href="#repair" title="Link to this heading"></a></h2>
+<p>Remove the unfinished tail an interrupted <code class="docutils literal notranslate"><span class="pre">append</span></code> left behind</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress repair [OPTIONS] &lt;ARCHIVE&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;ARCHIVE&gt;</span></code></dt><dd><p>The archive (.gcz)</p>
+</dd>
+</dl>
+</section>
+<section id="order">
+<h2>order<a class="headerlink" href="#order" title="Link to this heading"></a></h2>
+<p>Order genomes with the same taxonomy by MinHash similarity (for <code class="docutils literal notranslate"><span class="pre">build</span> <span class="pre">--order</span></code>)</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress order [OPTIONS] --genomes &lt;GENOMES&gt; --output &lt;OUTPUT&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">-g,</span> <span class="pre">--genomes</span> <span class="pre">&lt;GENOMES&gt;</span></code></dt><dd><p>TSV: accession, FASTA path (.gz ok), taxonomy[, genome size bp]; a header row is skipped if its first column is <code class="docutils literal notranslate"><span class="pre">accession</span></code>. The taxonomy is a lineage, its names separated by <code class="docutils literal notranslate"><span class="pre">;</span></code> (e.g. d__Bacteria;…;s__Escherichia coli), and may be empty; genomes with the same one are packed together</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">-o,</span> <span class="pre">--output</span> <span class="pre">&lt;OUTPUT&gt;</span></code></dt><dd><p>Output: one accession per line</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--min-group</span> <span class="pre">&lt;MIN_GROUP&gt;</span></code></dt><dd><p>Genomes are ordered among those with the same taxonomy (a species, where lineages end with one; all of them, where none has a taxonomy). Groups with fewer genomes than this keep accession order (and are not read) [default: 3]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--min-group-bases</span> <span class="pre">&lt;MIN_GROUP_BASES&gt;</span></code></dt><dd><p>Only order groups with at least this many bases (e.g. the build’s –max-pack-bases: groups that fit in one pack gain little from ordering) [default: 0]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--tree</span> <span class="pre">&lt;TREE&gt;</span></code></dt><dd><p>Newick trees whose leaves are accessions (e.g. GTDB’s bac120 and ar53 with the RS_ and GB_ taken off their leaves; .gz ok): lineages are written in leaf order of their genomes, and those with no genome in a tree follow in taxonomy order</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">-k,</span> <span class="pre">--k</span> <span class="pre">&lt;K&gt;</span></code></dt><dd><p>k-mer length (1-31) [default: 21]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--sketch</span> <span class="pre">&lt;SKETCH&gt;</span></code></dt><dd><p>MinHash sketch size (at least 1) [default: 1000]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--leaf-max</span> <span class="pre">&lt;LEAF_MAX&gt;</span></code></dt><dd><p>Exact UPGMA up to this many genomes (at least 2); larger groups are bisected first [default: 1500]</p>
+</dd>
+</dl>
+</section>
+<section id="table">
+<h2>table<a class="headerlink" href="#table" title="Link to this heading"></a></h2>
+<p>Add, drop, export or describe tables of per-genome metadata</p>
+<section id="table-add">
+<h3>table add<a class="headerlink" href="#table-add" title="Link to this heading"></a></h3>
+<p>Add a table: one row per genome, keyed by accession (TSV, or CSV by name; plain, gzip or zstd). Several files are stacked by column name</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress table add [OPTIONS] &lt;ARCHIVE&gt; &lt;NAME&gt; &lt;FILES&gt;...
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;ARCHIVE&gt;</span></code></dt><dd><p>The archive (.gcz)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;NAME&gt;</span></code></dt><dd><p>Table name: lowercase letters, digits and ‘_’, e.g. metadata</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;FILES&gt;...</span></code></dt><dd><p>Files to read</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--key</span> <span class="pre">&lt;KEY&gt;</span></code></dt><dd><p>Column holding the accessions [default: <code class="docutils literal notranslate"><span class="pre">accession</span></code>, else the first column]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--types</span> <span class="pre">&lt;COLUMN=TYPE&gt;</span></code></dt><dd><p>Set column types instead of inferring them: COLUMN=TYPE, comma-separated, with TYPE one of integer, real, boolean, date, text</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--null</span> <span class="pre">&lt;VALUE&gt;</span></code></dt><dd><p>Also read this value as missing, in every column (repeatable), e.g. –null unknown. Empty cells, NA, N/A, na, n/a, and none and null in any case always are. With –merge it applies to FILES only: the values already stored stay as they are</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--replace</span></code></dt><dd><p>Replace the table of this name</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--merge</span></code></dt><dd><p>Merge into the table of this name: the values in FILES replace its values for the same accession and column; its other rows are kept, and so is a genome’s value in a column that the file with its row lacks. A column keeps its type: a value that does not fit is refused unless –types makes the column text</p>
+</dd>
+</dl>
+</section>
+<section id="table-drop">
+<h3>table drop<a class="headerlink" href="#table-drop" title="Link to this heading"></a></h3>
+<p>Drop a table</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress table drop [OPTIONS] &lt;ARCHIVE&gt; &lt;NAME&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;ARCHIVE&gt;</span></code></dt><dd><p>The archive (.gcz)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;NAME&gt;</span></code></dt><dd><p> </p>
+</dd>
+</dl>
+</section>
+<section id="table-export">
+<h3>table export<a class="headerlink" href="#table-export" title="Link to this heading"></a></h3>
+<p>Write a table as TSV</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress table export [OPTIONS] &lt;ARCHIVE&gt; &lt;NAME&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;ARCHIVE&gt;</span></code></dt><dd><p>The archive (.gcz)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;NAME&gt;</span></code></dt><dd><p> </p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">-o,</span> <span class="pre">--output</span> <span class="pre">&lt;OUTPUT&gt;</span></code></dt><dd><p>Write to this file instead of stdout</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--columns</span> <span class="pre">&lt;COLUMNS&gt;</span></code></dt><dd><p>Only these columns, comma-separated</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--no-header</span></code></dt><dd><p>Leave out the header row</p>
+</dd>
+</dl>
+</section>
+<section id="table-schema">
+<h3>table schema<a class="headerlink" href="#table-schema" title="Link to this heading"></a></h3>
+<p>List the tables, or the columns of one with their types (also <code class="docutils literal notranslate"><span class="pre">table</span> <span class="pre">list</span></code> and <code class="docutils literal notranslate"><span class="pre">table</span> <span class="pre">describe</span></code>)</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress table schema [OPTIONS] &lt;ARCHIVE&gt; [NAME]
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;ARCHIVE&gt;</span></code></dt><dd><p>The archive (.gcz)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">[NAME]</span></code></dt><dd><p>A table, or <code class="docutils literal notranslate"><span class="pre">genomes</span></code> for every column SQL and <code class="docutils literal notranslate"><span class="pre">list</span> <span class="pre">--columns</span></code> can use [default: list the tables]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--summary</span></code></dt><dd><p>Also show each column’s range or most common values (decodes the table)</p>
+</dd>
+</dl>
+</section>
+</section>
+<section id="sql">
+<h2>sql<a class="headerlink" href="#sql" title="Link to this heading"></a></h2>
+<p>Run an SQL query over the genomes and tables of an archive; prints TSV</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress sql [OPTIONS] &lt;ARCHIVE&gt; &lt;QUERY&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;ARCHIVE&gt;</span></code></dt><dd><p>The archive (.gcz)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;QUERY&gt;</span></code></dt><dd><p>One query. <code class="docutils literal notranslate"><span class="pre">genomes</span></code> has a row per genome with the catalogue’s columns and every table’s; each table is also there by its own name. E.g. “SELECT genus, count(*) FROM genomes GROUP BY genus”</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--csv</span></code></dt><dd><p>Write CSV instead of TSV</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--no-header</span></code></dt><dd><p>Leave out the header row</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--timeout</span> <span class="pre">&lt;SECONDS&gt;</span></code></dt><dd><p>Stop the query if it runs longer than this many seconds [default: no limit]</p>
+</dd>
+</dl>
+</section>
+<section id="genes">
+<h2>genes<a class="headerlink" href="#genes" title="Link to this heading"></a></h2>
+<p>Add or drop genes: gene calls kept as coordinates on the stored genomes (see <code class="docutils literal notranslate"><span class="pre">extract</span> <span class="pre">--files</span> <span class="pre">gff,genes,proteins</span></code>)</p>
+<section id="genes-add">
+<h3>genes add<a class="headerlink" href="#genes-add" title="Link to this heading"></a></h3>
+<p>Add genes from GFF files: Prodigal’s (and Pyrodigal’s and Prodigal-gv’s), NCBI’s with –profile ncbi, or any other caller’s with –profile gff. Each GFF must have been called on the genome as stored, and state its translation table (or the genes table gives it); if any genome’s genes are refused, every genome is still checked and nothing is written, unless –skip-refused</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress genes add [OPTIONS] &lt;ARCHIVE&gt; &lt;SET&gt; &lt;GENES&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;ARCHIVE&gt;</span></code></dt><dd><p>The archive (.gcz)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;SET&gt;</span></code></dt><dd><p>Gene set: lowercase letters, digits and ‘_’, e.g. prodigal. A new set is created</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;GENES&gt;</span></code></dt><dd><p>Genes table, tab-separated: accession, GFF path, and optionally the translation table and the gene and protein FASTA paths (checked against what gCompress writes, apart from gene GC). Plain, gzip or zstd files</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--gene-scores</span></code></dt><dd><p>Keep Prodigal’s scores (decided when the set is created)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--profile</span> <span class="pre">&lt;PROFILE&gt;</span></code></dt><dd><p>What the GFF files are: prodigal (Prodigal’s GFF, with its gene and protein FASTA; Pyrodigal’s and Prodigal-gv’s too), ncbi (NCBI’s GFF from PGAP, RefSeq or GenBank, with its cds_from_genomic and translated_cds FASTA) or gff (any GFF3, e.g. Bakta, Prokka, FragGeneScan, Balrog; the gene and protein FASTA take the form of the caller’s files when they are given, else of the caller the GFF shows). Decided when the set is created [default: prodigal] [possible values: prodigal, ncbi, gff]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--replace</span></code></dt><dd><p>Replace the genes of genomes that already have genes in the set</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--refused</span> <span class="pre">&lt;FILE&gt;</span></code></dt><dd><p>If genes are refused, write every refused genome and why to this file (TSV)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--skip-refused</span></code></dt><dd><p>Store the genes of the genomes that fit, and skip those refused (by default nothing is written if any is refused). With –replace, a refused genome keeps its old genes</p>
+</dd>
+</dl>
+</section>
+<section id="genes-drop">
+<h3>genes drop<a class="headerlink" href="#genes-drop" title="Link to this heading"></a></h3>
+<p>Drop a gene set, or the genes of some genomes; the space is unused until <code class="docutils literal notranslate"><span class="pre">compact</span></code></p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress genes drop [OPTIONS] &lt;ARCHIVE&gt; &lt;SET&gt;
+</pre></div>
+</div>
+<dl class="simple myst">
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;ARCHIVE&gt;</span></code></dt><dd><p>The archive (.gcz)</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;SET&gt;</span></code></dt><dd><p> </p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--list</span> <span class="pre">&lt;LIST&gt;</span></code></dt><dd><p>Drop only the genes of the genomes in this file (one accession per line)</p>
+</dd>
+</dl>
+</section>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="rust.html" class="btn btn-neutral float-left" title="Rust library" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="../how_it_works/file_format.html" class="btn btn-neutral float-right" title="File format" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2026, Donovan Parks.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>
