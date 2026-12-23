@@ -17,7 +17,8 @@
 //! made again in a child process after `fork` (whose threads do not survive it), and when
 //! `set_threads` changes its size.
 
-use gcompress_core::archive::{Archive as Core, GenomeStream, Region};
+use gcompress_core::archive::{Archive as Core, GenomeStream, Region, Stream};
+use gcompress_core::genes::{Files, Want};
 use gcompress_core::table::{format_date, Cell, GenomeView, LoadedTable};
 use pyo3::exceptions::{PyIOError, PyKeyError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -39,6 +40,43 @@ fn check_caller_gc(core: &gcompress_core::archive::Archive, set: Option<&str>, c
         return Err(PyValueError::new_err(format!("caller_gc applies to Prodigal's files; gene set {} holds {} genes, whose files have no gc_cont", set.name, gcompress_core::genes::profile_name(set.profile))));
     }
     Ok(())
+}
+
+/// Which of a genome's gene files a `kind` asks for.
+#[derive(Clone, Copy)]
+enum Kind {
+    Gff,
+    Genes,
+    Proteins,
+}
+
+impl Kind {
+    fn new(kind: &str) -> PyResult<Kind> {
+        match kind {
+            "gff" => Ok(Kind::Gff),
+            "genes" => Ok(Kind::Genes),
+            "proteins" => Ok(Kind::Proteins),
+            _ => Err(PyValueError::new_err(format!("kind must be gff, genes or proteins, not {kind:?}"))),
+        }
+    }
+
+    fn want(self, caller_gc: bool) -> Want {
+        let none = Want { caller_gc, ..Want::NONE };
+        match self {
+            Kind::Gff => Want { gff: true, ..none },
+            Kind::Genes => Want { fna: true, ..none },
+            Kind::Proteins => Want { faa: true, ..none },
+        }
+    }
+
+    fn text(self, f: Files) -> PyResult<String> {
+        let text = match self {
+            Kind::Gff => f.gff,
+            Kind::Genes => f.fna,
+            Kind::Proteins => f.faa,
+        };
+        String::from_utf8(text).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
 }
 
 /// The thread pool: the process it was made in, and the pool (`None` until first used).
@@ -230,6 +268,30 @@ impl Archive {
         let mut ids = ids.unwrap_or_else(|| (0..c.genomes.len() as u32).collect());
         ids.retain(|&id| c.genomes[id as usize].representative);
         Ok(ids)
+    }
+
+    /// The genomes of `taxon` and `accessions` (all when neither is given), then those of them
+    /// that `representatives` and `where_` keep.
+    fn selected(&self, py: Python<'_>, taxon: Option<&str>, accessions: Option<&Bound<'_, PyAny>>, where_: Option<&str>, representatives: bool) -> PyResult<Vec<u32>> {
+        let mut ids: Vec<u32> = Vec::new();
+        if taxon.is_none() && accessions.is_none() {
+            ids.extend(0..self.core()?.catalog.genomes.len() as u32);
+        }
+        if let Some(t) = taxon {
+            ids.extend(self.taxon_ids(t)?);
+        }
+        if let Some(list) = accessions {
+            ids.extend(self.accession_ids(&accession_list(list)?)?);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        if representatives {
+            ids = self.representatives_of(Some(ids))?;
+        }
+        match where_ {
+            Some(w) => self.ids_where(py, Some(ids), w),
+            None => Ok(ids),
+        }
     }
 
     /// The genomes of `ids` (all when `None`) for which the SQL expression `expr` is true.
@@ -577,23 +639,12 @@ impl Archive {
     /// Prodigal's own files, not the GC of the gene itself; a ValueError for other sets.
     #[pyo3(signature = (accession, kind="proteins", set=None, caller_gc=false))]
     fn gene_file(&self, py: Python<'_>, accession: &str, kind: &str, set: Option<&str>, caller_gc: bool) -> PyResult<String> {
-        use gcompress_core::genes::Want;
-        let want = match kind {
-            "gff" => Want { gff: true, caller_gc, ..Want::NONE },
-            "genes" => Want { fna: true, caller_gc, ..Want::NONE },
-            "proteins" => Want { faa: true, caller_gc, ..Want::NONE },
-            _ => return Err(PyValueError::new_err(format!("kind must be gff, genes or proteins, not {kind:?}"))),
-        };
+        let kind = Kind::new(kind)?;
         self.id(accession)?;
         let core = self.core()?;
         check_caller_gc(&core, set, caller_gc)?;
-        let f = work(py, || core.gene_files(accession, set, want))?.map_err(runtime)?;
-        let text = match kind {
-            "gff" => f.gff,
-            "genes" => f.fna,
-            _ => f.faa,
-        };
-        String::from_utf8(text).map_err(|e| PyValueError::new_err(e.to_string()))
+        let f = work(py, || core.gene_files(accession, set, kind.want(caller_gc)))?.map_err(runtime)?;
+        kind.text(f)
     }
 
     /// Gene files of many genomes at once, as a dict from accession to text: `kind`, `set` and
@@ -602,28 +653,40 @@ impl Archive {
     /// set are left out. Every file is held in memory until the call returns.
     #[pyo3(signature = (accessions, kind="proteins", set=None, caller_gc=false))]
     fn gene_files(&self, py: Python<'_>, accessions: &Bound<'_, PyAny>, kind: &str, set: Option<&str>, caller_gc: bool) -> PyResult<HashMap<String, String>> {
-        use gcompress_core::genes::Want;
-        let want = match kind {
-            "gff" => Want { gff: true, caller_gc, ..Want::NONE },
-            "genes" => Want { fna: true, caller_gc, ..Want::NONE },
-            "proteins" => Want { faa: true, caller_gc, ..Want::NONE },
-            _ => return Err(PyValueError::new_err(format!("kind must be gff, genes or proteins, not {kind:?}"))),
-        };
+        let kind = Kind::new(kind)?;
         let ids = self.accession_ids(&accession_list(accessions)?)?;
         let core = self.core()?;
         check_caller_gc(&core, set, caller_gc)?;
-        let files = work(py, || core.gene_files_of(&ids, set, want))?.map_err(runtime)?;
-        files
-            .into_iter()
-            .map(|(acc, f)| {
-                let text = match kind {
-                    "gff" => f.gff,
-                    "genes" => f.fna,
-                    _ => f.faa,
-                };
-                Ok((acc, String::from_utf8(text).map_err(|e| PyValueError::new_err(e.to_string()))?))
-            })
-            .collect()
+        let files = work(py, || core.gene_files_of(&ids, set, kind.want(caller_gc)))?.map_err(runtime)?;
+        files.into_iter().map(|(acc, f)| Ok((acc, kind.text(f)?))).collect()
+    }
+
+    /// Iterate over gene files as (accession, text), one genome at a time, so that a selection
+    /// of any size can be read: `gene_files` holds them all. `kind`, `set` and `caller_gc` are as for
+    /// `gene_file`; the genomes are selected as for `genomes`, every genome when nothing is
+    /// given. They arrive in no particular order, without those that have no genes in the
+    /// set. With `verify`, each genome is checked against its MD5, and its genes against their
+    /// checksum.
+    #[pyo3(signature = (accessions=None, kind="proteins", set=None, caller_gc=false, taxon=None, r#where=None, representatives=false, verify=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn iter_gene_files(
+        &self,
+        py: Python<'_>,
+        accessions: Option<&Bound<'_, PyAny>>,
+        kind: &str,
+        set: Option<&str>,
+        caller_gc: bool,
+        taxon: Option<&str>,
+        r#where: Option<&str>,
+        representatives: bool,
+        verify: bool,
+    ) -> PyResult<GeneFileIter> {
+        let kind = Kind::new(kind)?;
+        let core = self.core()?;
+        check_caller_gc(&core, set, caller_gc)?;
+        let ids = self.selected(py, taxon, accessions, r#where, representatives)?;
+        let stream = work(py, || core.stream_gene_files(ids, set, kind.want(caller_gc), verify))?.map_err(runtime)?;
+        Ok(GeneFileIter { stream: Mutex::new(stream), pid: std::process::id(), kind })
     }
 
     /// GTDB taxonomy string of a genome.
@@ -649,25 +712,7 @@ impl Archive {
     #[pyo3(signature = (taxon=None, accessions=None, r#where=None, verify=false, representatives=false))]
     fn genomes(&self, py: Python<'_>, taxon: Option<&str>, accessions: Option<&Bound<'_, PyAny>>, r#where: Option<&str>, verify: bool, representatives: bool) -> PyResult<GenomeIter> {
         let core = self.core()?;
-        let c = &core.catalog;
-        let mut ids: Vec<u32> = Vec::new();
-        if taxon.is_none() && accessions.is_none() {
-            ids.extend(0..c.genomes.len() as u32);
-        }
-        if let Some(t) = taxon {
-            ids.extend(self.taxon_ids(t)?);
-        }
-        if let Some(list) = accessions {
-            ids.extend(self.accession_ids(&accession_list(list)?)?);
-        }
-        ids.sort_unstable();
-        ids.dedup();
-        if representatives {
-            ids = self.representatives_of(Some(ids))?;
-        }
-        if let Some(w) = r#where {
-            ids = self.ids_where(py, Some(ids), w)?;
-        }
+        let ids = self.selected(py, taxon, accessions, r#where, representatives)?;
         let stream = work(py, move || core.stream(ids, verify))?;
         Ok(GenomeIter { stream: Mutex::new(stream), pid: std::process::id() })
     }
@@ -732,6 +777,17 @@ impl Archive {
     }
 }
 
+/// The next item of a stream that process `pid` made.
+fn next_of<T: Send>(py: Python<'_>, stream: &Mutex<Stream<T>>, pid: u32) -> PyResult<Option<T>> {
+    if pid != std::process::id() {
+        return Err(PyRuntimeError::new_err("this iterator was made before the process forked; make it in the child"));
+    }
+    // waiting for the next genome must not hold the interpreter lock, nor a thread of the
+    // pool, which other calls may need: the stream has threads of its own
+    let next = std::panic::AssertUnwindSafe(|| stream.lock().unwrap_or_else(|e| e.into_inner()).next());
+    py.detach(move || std::panic::catch_unwind(next)).map_err(internal)?.transpose().map_err(runtime)
+}
+
 /// Iterator returned by `Archive.genomes`.
 #[pyclass(module = "gcompress")]
 struct GenomeIter {
@@ -747,18 +803,27 @@ impl GenomeIter {
     }
 
     fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<(String, String, Bound<'py, PyBytes>)>> {
-        if self.pid != std::process::id() {
-            return Err(PyRuntimeError::new_err("this genome iterator was made before the process forked; call genomes() in the child"));
-        }
-        // waiting for the next genome must not hold the interpreter lock, nor a thread of the
-        // pool, which other calls may need: the stream has threads of its own
-        let next = std::panic::AssertUnwindSafe(|| self.stream.lock().unwrap_or_else(|e| e.into_inner()).next());
-        let item = py.detach(move || std::panic::catch_unwind(next)).map_err(internal)?;
-        match item {
-            None => Ok(None),
-            Some(Err(e)) => Err(runtime(e)),
-            Some(Ok(g)) => Ok(Some((g.accession, g.taxonomy, PyBytes::new(py, &g.fasta)))),
-        }
+        Ok(next_of(py, &self.stream, self.pid)?.map(|g| (g.accession, g.taxonomy, PyBytes::new(py, &g.fasta))))
+    }
+}
+
+/// Iterator returned by `Archive.iter_gene_files`.
+#[pyclass(module = "gcompress")]
+struct GeneFileIter {
+    stream: Mutex<Stream<(String, Files)>>,
+    /// The process whose threads decode it.
+    pid: u32,
+    kind: Kind,
+}
+
+#[pymethods]
+impl GeneFileIter {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<(String, String)>> {
+        next_of(py, &self.stream, self.pid)?.map(|(accession, files)| Ok((accession, self.kind.text(files)?))).transpose()
     }
 }
 
@@ -781,6 +846,7 @@ fn set_threads(n: usize) -> bool {
 fn gcompress(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Archive>()?;
     m.add_class::<GenomeIter>()?;
+    m.add_class::<GeneFileIter>()?;
     m.add_class::<Table>()?;
     m.add_function(wrap_pyfunction!(set_threads, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

@@ -257,24 +257,53 @@ def check_genes(ar, path, binary):
             assert batch[acc] == ar.gene_file(acc, "gff", set=gene_set)
             out = cli(binary, "extract", path, "--genome", acc, "--set", gene_set, "--files", "gff", "-c", "-q").decode()
             assert batch[acc] == out
+        # one at a time: each once, whatever the kind and the selection
+        for kind in ("gff", "genes", "proteins"):
+            one_by_one = list(ar.iter_gene_files(accs + accs[:1], kind, set=gene_set, verify=True))
+            assert len(one_by_one) == len(batch) and dict(one_by_one) == ar.gene_files(accs, kind, set=gene_set)
+        acc = next(iter(batch))
+        species = ar.taxonomy(acc).split(";")[-1]
+        for select in ({"taxon": species}, {"where": f"accession = '{acc}'"}, {"taxon": species, "where": "fasta_bytes < 0"}):
+            chosen = ar.accessions(**select)
+            if len(chosen) <= 1000:
+                assert dict(ar.iter_gene_files(set=gene_set, **select)) == ar.gene_files(chosen, set=gene_set), select
+        it = ar.iter_gene_files(set=gene_set)  # everything; stop early
+        assert next(it)[1].startswith(">")
+        del it
         few = list(batch)[:5]
         if ";gc_cont=" in batch[few[0]]:
             assert set(ar.gene_files(few, "gff", set=gene_set, caller_gc=True)) == set(few)
         else:
             # only Prodigal's files have the caller's GC
-            for call in (lambda: ar.gene_files(few, "gff", set=gene_set, caller_gc=True), lambda: ar.gene_file(few[0], "gff", set=gene_set, caller_gc=True)):
+            for call in (lambda: ar.gene_files(few, "gff", set=gene_set, caller_gc=True), lambda: ar.gene_file(few[0], "gff", set=gene_set, caller_gc=True), lambda: ar.iter_gene_files(few, "gff", set=gene_set, caller_gc=True)):
                 try:
                     call()
                 except ValueError:
                     pass
                 else:
                     raise AssertionError("caller_gc must raise ValueError for a set that is not Prodigal's")
-    try:
-        ar.gene_files(["no such accession"])
-    except KeyError:
-        pass
-    else:
-        raise AssertionError("a missing accession must raise KeyError")
+        for call in (lambda: ar.iter_gene_files(kind="protein", set=gene_set), lambda: ar.gene_files(accs, "protein", set=gene_set), lambda: ar.gene_file(accs[0], "protein", set=gene_set)):
+            try:
+                call()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("an unknown kind must raise ValueError")
+    if not ar.gene_sets:
+        try:
+            ar.iter_gene_files()
+        except RuntimeError as e:
+            assert "holds no genes" in str(e), e
+        else:
+            raise AssertionError("an archive without genes must raise RuntimeError")
+        return
+    for call in (lambda: ar.gene_files(["no such accession"], set=ar.gene_sets[0]), lambda: ar.iter_gene_files(["no such accession"], set=ar.gene_sets[0])):
+        try:
+            call()
+        except KeyError:
+            pass
+        else:
+            raise AssertionError("a missing accession must raise KeyError")
 
 
 def check_tables(ar, path, binary):

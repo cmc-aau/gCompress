@@ -2058,3 +2058,52 @@ No pack of the sample grew. By these shares R232 would become about 1.8 GB small
 A build whose longest pack is a large, varied species takes longer, as the Campylobacterales do: the packs of *H. pylori_C* and
 *H. pylori* (1.2 and 1.0 Gbp, each encoded on one thread) shrink by a quarter. The sample verifies with the new build and with the one before, and so does
 the append; an archive with anchors verifies with the new build.
+
+## 28. Holding a match back for one that reaches farther (2026-12-23)
+
+The encoder took the best match at the first position that had one. The index holds only every 8th position of what was
+coded before, so an alignment is found where one of its indexed k-mers turns up, and the first match found is often not the
+longest. A match is now held back while up to 8 more positions (`step` in `MatchParams`) are searched, and gives way to one that
+reaches farther. A match that goes on along the current alignment is taken at once. This is the second half of the outside
+review's item C2. **The format is unchanged**: the build before this one verifies the new archives.
+
+Variants, against §27. The rows down to the one marked "group of 8" were measured on 7 packs of R232 (4 of one species, 3
+pooled), that row and those below it on 8 (4 and 4; five packs are in both groups):
+
+| Variant | Size, mean | Encoding time |
+|---|---|---|
+| hold only matches under 64 bases, 1 or 8 positions | 0 to −0.3% per pack | about the same |
+| replace if the bits saved are more, at the price of the literals between, 8 positions | −2.05% | x1.27 |
+| the same, 4 positions | −1.67% | x1.10 |
+| replace if it reaches farther or saves more | −1.80% | x1.38 |
+| **replace if it reaches farther**, 8 positions | **−2.84%** | x1.22 |
+| the same, 6 positions | −2.66% | x1.12 |
+| *group of 8:* farther, 8 positions | −2.08% | x1.24 |
+| farther, 12, 16 or 24 positions | −2.06%, −1.47%, −1.06% | x1.34 to x1.66 |
+| farther by more than 8, 16 or 32 bases | −2.02%, −1.95%, −1.84% | x1.2 |
+| **farther, but take what goes on along the current alignment at once** (chosen) | −1.77% | **x1.01** |
+
+The chosen rule gives up a seventh of the gain for nearly all of the time.
+
+Whole archives, 64 threads, other programs running (sizes against §27):
+
+| | Before | Now |
+|---|---|---|
+| Every 45th pack of R232 (20,451 genomes) | 2,990.8 MB | 2,975.2 MB (−0.52%) |
+| – its 162 pooled packs | 2,737.0 MB | 2,730.6 MB (−0.24%) |
+| – its 42 species packs | 253.2 MB | 244.1 MB (−3.61%) |
+| – build (3 runs each) | 4,853–5,286 CPU-seconds | 5,397–5,643 CPU-seconds |
+| – extract, no output (3 runs each) | 8.2–9.9 s | 8.4–9.1 s |
+| Campylobacterales (14,392 genomes) | 682.2 MB | 671.5 MB (−1.57%) |
+| – build (2 runs each) | 74–75 s, 1,220 CPU-seconds | 88–94 s, 1,330 CPU-seconds |
+| Append of 1,500 genomes to 3,000 | 48.7 MB added | 47.3 MB added (−2.8%) |
+
+No pack of the sample grew. By these shares R232 would become about 0.7 GB smaller, on top of the 1.8 GB of §27; it has not
+been rebuilt.
+
+**A bug in reading archives with anchors** came up in these checks. The first genome after the anchors follows them directly,
+and a reverse-complement copy may run from one into the other. The scope check that §27's build added to the decoder (B4 in
+[REVIEW.md](REVIEW.md) §12.1) refused such copies, so that build could not read some packs of `--anchors` archives, its own
+or older ones, and reported them as damaged. The archives themselves are sound, and are read again
+(`Scope::rc_cap`; test `copies_across_the_end_of_the_anchors`). Archives without anchors, the default, were not affected. With
+anchors, holding matches back saves 0.01% to 0.15%.

@@ -181,10 +181,11 @@ impl Scope {
             usize::MAX
         }
     }
-    /// Longest reverse-complement copy allowed from reference `q` (read downwards).
+    /// Longest reverse-complement copy allowed from reference `q` (read downwards). The first
+    /// block after the anchors follows them directly, and a copy may run from one into the other.
     #[inline(always)]
     pub fn rc_cap(&self, q: u64) -> usize {
-        if q < self.anchor_end {
+        if q < self.anchor_end || self.block_start <= self.anchor_end {
             (q + 1) as usize
         } else {
             (q + 1 - self.block_start.min(q + 1)) as usize
@@ -393,6 +394,21 @@ pub struct ParseStats {
 
 const JUMP_W: usize = 64;
 
+/// A match the encoder may take: the bits it saves, where it starts, and how it is coded.
+#[derive(Clone, Copy)]
+struct Found {
+    score: i64,
+    start: usize,
+    m: Match,
+    kind: Kind,
+}
+
+impl Found {
+    fn end(&self) -> usize {
+        self.start + self.m.len as usize
+    }
+}
+
 /// What a literal costs, in 16ths of a bit, by how many of the last 16 bases the most recent
 /// diagonal predicted. The coder codes a base that was predicted in a small fraction of a bit, so
 /// where the diagonal does well, another match saves far less than the 2 bits a base of a genome
@@ -533,6 +549,8 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
         let mut ring = [(usize::MAX, false, (0usize, 0u64), (0usize, 0u64)); AHEAD];
         // the position where the last match ended
         let mut after_match = usize::MAX;
+        // a match found, and the position where it is taken if none that reaches farther turns up
+        let mut held: Option<(Found, usize)> = None;
 
         while i < be {
             // positions passed since the last visit (many after a match): their buckets are
@@ -566,11 +584,10 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
                 }
             }
             let room = be - i;
-            // best: (score, cur_start, match, kind)
-            let mut best: Option<(i64, usize, Match, Kind)> = None;
+            let mut best: Option<Found> = None;
             let mut best_rep_len = 0usize;
             let mut n_seeds = 0usize;
-            let consider = |best: &mut Option<(i64, usize, Match, Kind)>, cs: usize, m: Match, kind: Kind| {
+            let consider = |best: &mut Option<Found>, cs: usize, m: Match, kind: Kind| {
                 let min = match kind {
                     Kind::Rep(_) => p.min_rep,
                     Kind::Near(_) => p.min_near,
@@ -583,8 +600,8 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
                 // than a run of literals, however well they are predicted
                 let per_base = if kind == Kind::Rep(0) || cache.n == 0 { 32 } else { LITERAL_COST[(phits & 0xFFFF).count_ones() as usize] };
                 let score = per_base * m.len as i64 / 16 - kind_cost(kind, cs as u64, &m);
-                if score > 0 && best.is_none_or(|b| score > b.0) {
-                    *best = Some((score, cs, m, kind));
+                if score > 0 && best.is_none_or(|b| score > b.score) {
+                    *best = Some(Found { score, start: cs, m, kind });
                 }
             };
             for j in 0..cache.n {
@@ -687,8 +704,22 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
                     }
                 }
             }
-            match best {
-                None => {
+            // A match is held back while the next positions are searched, and gives way to one that
+            // reaches farther. An alignment is found only where the index holds its k-mer, once in
+            // `step` positions, so the first one found need not be the longest. What goes on along
+            // the current diagonal is taken at once: holding it back too gains little more and
+            // makes encoding slower (DESIGN.md §28).
+            let mut take = None;
+            if let Some(b) = best.filter(|b| held.is_none_or(|(h, _)| b.end() > h.end())) {
+                if b.kind == Kind::Rep(0) {
+                    take = Some(b);
+                    held = None;
+                } else {
+                    held = Some((b, (i + p.step as usize).min(b.end())));
+                }
+            }
+            if take.is_none() {
+                if held.is_none() {
                     let poor = cache.n == 0 || (phits & 0xFFFF).count_ones() < p.jump_poor;
                     // older cached diagonals are re-tested only every 16th position; seeds always
                     let n_rep_c = if i & 15 == 0 { cache.n } else { 1.min(cache.n) };
@@ -722,45 +753,49 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
                             continue;
                         }
                     }
-                    if cache.n > 0 {
-                        let dg = cache.diag[0];
-                        if let Some(r) = cache.ref_at(0, i as u64) {
-                            let bse = s[r as usize];
-                            let bse = if dg.rc { 3 - bse } else { bse };
-                            phits = (phits << 1) | (bse == s[i]) as u32;
-                        } else {
-                            phits <<= 1;
-                        }
-                    }
-                    i += 1;
                 }
-                Some((_, cs, m, kind)) => {
-                    debug_assert!(cs >= lit_start);
-                    debug_assert_eq!(cache.classify(&m, cs as u64), kind);
-                    st.literals += (cs - lit_start) as u64;
-                    st.matches += 1;
-                    st.rep_matches += matches!(kind, Kind::Rep(_)) as u64;
-                    st.near_matches += matches!(kind, Kind::Near(_)) as u64;
-                    st.rc_matches += m.rc as u64;
-                    st.matched_bases += m.len;
-                    tokens.push(Token::new((cs - lit_start) as u64, Some((m, kind))));
-                    cache.push(Diag::of(&m, cs as u64));
-                    i = cs + m.len as usize;
-                    lit_start = i;
-                    phits = 0xFFFF;
-                    // nothing was asked for ahead of the positions after a match: their buckets
-                    // are asked for here, and arrive while the k-mers of the match are indexed
-                    let mut kmer = 0u64;
-                    for q in i..(i + AHEAD).min((be + 1).saturating_sub(k)) {
-                        kmer = if q == i { kmer_at(s, q, k) } else { ((kmer << 2) | s[q + k - 1] as u64) & kmask };
-                        let (qf, qr) = (kmer & smask, rc_kmer(kmer, p.k) & smask);
-                        let (hf, hr) = (idx.hash(qf), idx.hash(qr));
-                        idx.prefetch_hashed(hf);
-                        idx.prefetch_hashed(hr);
-                        ring[q % AHEAD] = (q, qf == qr, hf, hr);
+                if cache.n > 0 {
+                    let dg = cache.diag[0];
+                    if let Some(r) = cache.ref_at(0, i as u64) {
+                        let bse = s[r as usize];
+                        let bse = if dg.rc { 3 - bse } else { bse };
+                        phits = (phits << 1) | (bse == s[i]) as u32;
+                    } else {
+                        phits <<= 1;
                     }
-                    after_match = i;
                 }
+                i += 1;
+                if let Some((h, _)) = held.filter(|&(_, until)| i >= until) {
+                    take = Some(h);
+                    held = None;
+                }
+            }
+            if let Some(Found { start: cs, m, kind, .. }) = take {
+                debug_assert!(cs >= lit_start);
+                debug_assert_eq!(cache.classify(&m, cs as u64), kind);
+                st.literals += (cs - lit_start) as u64;
+                st.matches += 1;
+                st.rep_matches += matches!(kind, Kind::Rep(_)) as u64;
+                st.near_matches += matches!(kind, Kind::Near(_)) as u64;
+                st.rc_matches += m.rc as u64;
+                st.matched_bases += m.len;
+                tokens.push(Token::new((cs - lit_start) as u64, Some((m, kind))));
+                cache.push(Diag::of(&m, cs as u64));
+                i = cs + m.len as usize;
+                lit_start = i;
+                phits = 0xFFFF;
+                // nothing was asked for ahead of the positions after a match: their buckets
+                // are asked for here, and arrive while the k-mers of the match are indexed
+                let mut kmer = 0u64;
+                for q in i..(i + AHEAD).min((be + 1).saturating_sub(k)) {
+                    kmer = if q == i { kmer_at(s, q, k) } else { ((kmer << 2) | s[q + k - 1] as u64) & kmask };
+                    let (qf, qr) = (kmer & smask, rc_kmer(kmer, p.k) & smask);
+                    let (hf, hr) = (idx.hash(qf), idx.hash(qr));
+                    idx.prefetch_hashed(hf);
+                    idx.prefetch_hashed(hr);
+                    ring[q % AHEAD] = (q, qf == qr, hf, hr);
+                }
+                after_match = i;
             }
         }
         st.literals += (be - lit_start) as u64;

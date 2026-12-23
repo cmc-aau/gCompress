@@ -1454,16 +1454,20 @@ pub struct Genome {
 }
 
 /// Iterator over genomes decoded in the background; see [`Archive::stream`].
-pub struct GenomeStream {
-    rx: std::sync::mpsc::Receiver<Result<Genome>>,
-    /// Set by the decoding thread once every genome was sent.
+pub type GenomeStream = Stream<Genome>;
+
+/// Iterator over what is decoded from genomes in the background: the genomes
+/// ([`Archive::stream`]) or their gene files ([`Archive::stream_gene_files`]).
+pub struct Stream<T> {
+    rx: std::sync::mpsc::Receiver<Result<T>>,
+    /// Set by the decoding thread once everything was sent.
     complete: std::sync::Arc<AtomicBool>,
     /// An error or the end was returned: nothing more comes.
     ended: bool,
 }
 
-impl Iterator for GenomeStream {
-    type Item = Result<Genome>;
+impl<T> Iterator for Stream<T> {
+    type Item = Result<T>;
     fn next(&mut self) -> Option<Self::Item> {
         if self.ended {
             return None;
@@ -2388,8 +2392,35 @@ impl Archive {
     /// the current pool: its threads wait while the caller is busy, and other parallel work
     /// the caller does meanwhile (another stream, a query) must not have to wait for them.
     pub fn stream(self: &std::sync::Arc<Self>, ids: Vec<u32>, verify: bool) -> GenomeStream {
+        self.stream_with(move |ar, send| {
+            ar.par_for_each(&ids, verify, |g, buf| send(Genome { accession: g.accession.clone(), taxonomy: ar.catalog.taxa[g.taxon as usize].clone(), fasta: std::mem::take(buf) }))
+        })
+    }
+
+    /// The gene files of the genomes `ids` in gene set `set` (the only one when `None`), one
+    /// genome at a time as (accession, files) and otherwise as [`Archive::stream`] does it.
+    /// Genomes without genes in the set are left out. With `verify`, each genome is checked
+    /// against its MD5 and its gene files against their checksum.
+    pub fn stream_gene_files(self: &std::sync::Arc<Self>, mut ids: Vec<u32>, set: Option<&str>, want: genes::Want, verify: bool) -> Result<Stream<(String, genes::Files)>> {
+        let si = self.gene_set(set)?;
+        Ok(self.stream_with(move |ar, send| {
+            let r = GeneReader::new(ar, si, &ids)?;
+            ids.retain(|&id| r.has(&ar.catalog.genomes[id as usize]));
+            ar.par_for_each_or(&ids, Each { verify, slow: true, prepare: Some(&|p| r.prepare(p)), ..Default::default() }, |_, _, e| Err(e), |g, fasta| match r.files(g, fasta, want, verify)? {
+                Some(f) => send((g.accession.clone(), f)),
+                None => Ok(()),
+            })
+        }))
+    }
+
+    /// A stream of what `work` sends, on threads of its own.
+    fn stream_with<T, W>(self: &std::sync::Arc<Self>, work: W) -> Stream<T>
+    where
+        T: Send + 'static,
+        W: FnOnce(&Archive, &(dyn Fn(T) -> Result<()> + Sync)) -> Result<()> + Send + 'static,
+    {
         let threads = rayon::current_num_threads().max(1);
-        let (tx, rx) = sync_channel::<Result<Genome>>(2 * threads);
+        let (tx, rx) = sync_channel::<Result<T>>(2 * threads);
         let complete = std::sync::Arc::new(AtomicBool::new(false));
         let done = std::sync::Arc::clone(&complete);
         let ar = std::sync::Arc::clone(self);
@@ -2402,15 +2433,13 @@ impl Archive {
                 }
             };
             let gone = AtomicBool::new(false);
-            let decode = || {
-                ar.par_for_each(&ids, verify, |g, buf| {
-                    let item = Genome { accession: g.accession.clone(), taxonomy: ar.catalog.taxa[g.taxon as usize].clone(), fasta: std::mem::take(buf) };
-                    tx.send(Ok(item)).map_err(|_| {
-                        gone.store(true, Ordering::Relaxed);
-                        anyhow!("the genome stream was dropped")
-                    })
+            let send = |item: T| {
+                tx.send(Ok(item)).map_err(|_| {
+                    gone.store(true, Ordering::Relaxed);
+                    anyhow!("the genome stream was dropped")
                 })
             };
+            let decode = || work(&ar, &send);
             let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.install(decode))) {
                 Ok(r) => r,
                 Err(p) => {
@@ -2429,9 +2458,9 @@ impl Archive {
         if let Err(e) = std::thread::Builder::new().name("gcompress-stream".into()).spawn(run) {
             let (tx, rx) = sync_channel(1);
             let _ = tx.send(Err(anyhow!("starting the decoding thread: {e}")));
-            return GenomeStream { rx, complete, ended: false };
+            return Stream { rx, complete, ended: false };
         }
-        GenomeStream { rx, complete, ended: false }
+        Stream { rx, complete, ended: false }
     }
 
     /// The genome ids of `accessions` (as [`Catalog::lookup`]; RS_/GB_ prefixes allowed). The first lookups scan the

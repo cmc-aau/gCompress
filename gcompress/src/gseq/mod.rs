@@ -1224,6 +1224,31 @@ mod tests {
         }
     }
 
+    /// The first block after the anchors follows them directly, so a reverse-complement copy may
+    /// run from one into the other. The encoder makes such copies, and they must be read.
+    #[test]
+    fn copies_across_the_end_of_the_anchors() {
+        let mut seed = 11u64;
+        for own in 1..40usize {
+            let anchor = random_dna(3_000, &mut seed);
+            let mut first = random_dna(1_000, &mut seed);
+            let across = [&anchor[2_600..], &first[..own]].concat();
+            first.extend(revcomp(&across));
+            first.extend(random_dna(500, &mut seed));
+            let second = [random_dna(200, &mut seed), revcomp(&across), random_dna(200, &mut seed)].concat();
+            let lens = [anchor.len() as u64, first.len() as u64, second.len() as u64];
+            let all = [anchor, first, second].concat();
+            let (enc, _) = encode_owned(all.clone(), &MatchParams::default(), &lens, 1).unwrap();
+            let gs = GseqStream::open(&enc, all.len()).unwrap();
+            assert!(gs.decode_all().unwrap_or_else(|e| panic!("{own} bases beyond the anchors: {e:#}")) == all, "{own}");
+            let mut off = 0;
+            for len in lens.map(|l| l as usize) {
+                assert!(gs.decode_ranges(&[(off, off + len)]).unwrap()[0] == all[off..off + len], "{own}");
+                off += len;
+            }
+        }
+    }
+
     #[test]
     fn reference_prefix_roundtrip() {
         let mut seed = 77u64;

@@ -8,7 +8,7 @@ from os import PathLike
 from types import TracebackType
 from typing import Any, Dict, Iterable, Iterator, List, Literal, Optional, Sequence, Tuple, Type, Union, final
 
-__all__ = ["Archive", "GenomeIter", "Table", "set_threads", "__version__"]
+__all__ = ["Archive", "GeneFileIter", "GenomeIter", "Table", "set_threads", "__version__"]
 
 __version__: str
 
@@ -53,6 +53,17 @@ class Archive:
     def fetch_regions(self, regions: Sequence[_Region]) -> List[str]: ...
     def gene_file(self, accession: str, kind: _Kind = "proteins", set: Optional[str] = None, caller_gc: bool = False) -> str: ...
     def gene_files(self, accessions: Iterable[str], kind: _Kind = "proteins", set: Optional[str] = None, caller_gc: bool = False) -> Dict[str, str]: ...
+    def iter_gene_files(
+        self,
+        accessions: Optional[Iterable[str]] = None,
+        kind: _Kind = "proteins",
+        set: Optional[str] = None,
+        caller_gc: bool = False,
+        taxon: Optional[str] = None,
+        where: Optional[str] = None,
+        representatives: bool = False,
+        verify: bool = False,
+    ) -> "GeneFileIter": ...
     def table(self, name: str) -> "Table": ...
     def sql(self, query: str, timeout: Optional[float] = None) -> "Table": ...
 
@@ -62,6 +73,13 @@ class GenomeIter(Iterator[Tuple[str, str, bytes]]):
 
     def __iter__(self) -> "GenomeIter": ...
     def __next__(self) -> Tuple[str, str, bytes]: ...
+
+@final
+class GeneFileIter(Iterator[Tuple[str, str]]):
+    """Gene files as (accession, text)."""
+
+    def __iter__(self) -> "GeneFileIter": ...
+    def __next__(self) -> Tuple[str, str]: ...
 
 @final
 class Table:

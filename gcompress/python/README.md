@@ -44,7 +44,8 @@ ar.fetch_regions([("GCF_000005845.2", "NC_000913.3", 1001, 2000), ("GCF_00000694
 
 `get`, `gene_file` and `fetch` decode the genome's pack on every call, which can take seconds
 for a genome late in a large pack. For several genomes, the batch calls decode each pack once:
-`genomes(accessions=[...])`, `gene_files` and `fetch_regions`.
+`genomes(accessions=[...])`, `gene_files` and `fetch_regions`. `gene_files` holds all its files in
+memory; `iter_gene_files` does not, and suits selections of any size.
 
 Genes (`gcompress genes add`), rebuilt from the stored genes and the genome:
 
@@ -53,6 +54,8 @@ ar.gene_sets                               # ["prodigal"]
 ar.gene_file("GCF_000005845.2", "proteins")        # str: "gff", "genes" or "proteins"; set="..." picks a set
 ar.gene_file("GCF_000005845.2", "gff", caller_gc=True)   # gc_cont as Prodigal wrote it (its files byte for byte)
 ar.gene_files(ar.accessions(taxon="g__Escherichia"), "proteins")   # {accession: str}; without genes, left out
+for accession, text in ar.iter_gene_files(kind="proteins", taxon="c__Bacilli"):   # one at a time, in no particular order
+    ...                                    # also accessions=, where=, representatives=, set=, caller_gc=, verify=
 ```
 
 Tables of per-genome metadata (`gcompress table add`, `build --table`) and SQL over them, as on

@@ -25,7 +25,7 @@ No version has been released yet. Until one is, the archive format may change wi
 - `build --genes` and `append --genes` take genes of any supported caller with `--gene-profile`.
 - `stats` prints the number and size of tables and gene sets, and the unused space.
 - A Python module for reading archives, with type hints. `representatives=True` selects the species
-  representatives.
+  representatives, and `iter_gene_files` reads the genes of any number of genomes, one at a time.
 - Binaries for Linux and macOS, and a Bioconda recipe (neither published yet).
 
 ### Changed
@@ -35,9 +35,9 @@ No version has been released yet. Until one is, the archive format may change wi
   0.2% in size.
 - Archives updated with `append` are extracted in about half the time and memory: R226 updated to R232 in 11 min
   and 42 GB instead of 22 min and 87 GB.
-- Archives are smaller: about 1.4% on a sample of R232, and more for species with many varied genomes (6% for
-  the Campylobacterales). The format is the same. Building takes about the same CPU time, but a pack of a large, varied
-  species takes up to half as long again.
+- Archives are smaller: about 1.9% on a sample of R232, and more for species with many varied genomes (8% for
+  the Campylobacterales). The format is the same. Building takes about 5 to 15% more CPU time, and a pack of a large, varied
+  species takes up to three quarters longer.
 - `table add --merge` keeps the type of a column stored as text or as real, so `--types` need not be repeated.
 - The default memory budget leaves out what other programs in the same Slurm job or control group use.
 - `build --genes` and `append --genes` check their gene files on all threads, which saves hours for all of GTDB on a

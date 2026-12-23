@@ -88,3 +88,23 @@ fn fixture_decodes_as_when_it_was_made() {
     let differ: Vec<String> = want.iter().zip(&got).filter(|(w, g)| *w != g).map(|(w, g)| format!("  want {w}\n  got  {g}")).collect();
     assert!(differ.is_empty() && want.len() == got.len(), "the fixture decodes differently ({} of {} lines; {} expected):\n{}", differ.len(), got.len(), want.len(), differ.join("\n"));
 }
+
+/// The gene files of a stream are those of the batch call: each genome once, those without genes
+/// left out. A stream that is dropped early stops.
+#[test]
+fn gene_files_as_a_stream() {
+    let ar = std::sync::Arc::new(Archive::open(&data("fixture.gcz")).unwrap());
+    let ids: Vec<u32> = (0..ar.catalog.genomes.len() as u32).collect();
+    assert!(ar.stream_gene_files(ids.clone(), Some("nothing"), Want::ALL, false).is_err());
+    for set in &ar.catalog.gene_sets {
+        let bytes = |f: gcompress::genes::Files| [f.gff, f.fna, f.faa];
+        let batch: BTreeMap<String, _> = ar.gene_files_of(&ids, Some(&set.name), Want::ALL).unwrap().into_iter().map(|(a, f)| (a, bytes(f))).collect();
+        for verify in [false, true] {
+            let streamed: Vec<_> = ar.stream_gene_files(ids.clone(), Some(&set.name), Want::ALL, verify).unwrap().map(|r| r.map(|(a, f)| (a, bytes(f))).unwrap()).collect();
+            assert!(!batch.is_empty() && streamed.len() == batch.len(), "{}", set.name);
+            assert_eq!(streamed.into_iter().collect::<BTreeMap<_, _>>(), batch, "{}", set.name);
+        }
+        let mut some = ar.stream_gene_files(ids.clone(), Some(&set.name), Want::ALL, false).unwrap();
+        assert!(some.next().unwrap().is_ok());
+    }
+}

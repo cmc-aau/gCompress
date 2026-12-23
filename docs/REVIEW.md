@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-22 20:53, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-22 21:55, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -37,7 +37,7 @@ reviewed.
 | 9. Second review (2026-12-21) | E1, E2: decoding about a quarter and encoding about a fifth faster on pooled packs, same format. E3 and C1 were measured and not adopted. All 29 bugs, B20–B48, are fixed. E4–E12 and U1–U14 are done (R232 plans 2.5–3.8x faster, build memory 12–32% lower, point lookups a quarter faster with 40% less memory) | none |
 | 10. Third review (2026-12-22) | all 24 bugs, B49–B72, and the smaller ones of §10.1; E13–E20 (pooled packs encode about 16% faster, gzip output at nearly the speed of plain, a genus's proteins in 20 GB, not 129); U15–U20 | none |
 | 11. Timing and size against earlier versions (2026-12-23) | no unexplained loss of speed or size | none: P1 (indexing reference packs), P2 (smaller packs in `append`) and P3 (extracting an updated archive in half the time) are done |
-| 12. Outside review (2026-12-23) | 21 of its 22 bugs are fixed or documented and one cannot happen; C2 makes R232 about 1.4% smaller without a format change | the larger and untested items of §12.3 |
+| 12. Outside review (2026-12-23) | 21 of its 22 bugs are fixed or documented and one cannot happen; C2 makes R232 about 1.9% smaller in all, without a format change | the larger and untested items of §12.3 |
 
 How far the addressed items were taken:
 
@@ -727,7 +727,7 @@ running them. The ids are that review's own, and are not those of the sections a
 | B1 | `list --genome` of a genome that is no representative left `species_representative` empty instead of `no`. | confirmed | **fixed** |
 | B2 | Python's `set_threads` after `fork` dropped a thread pool of the parent. | reading; 200 forks showed no hang | **fixed**, as in `pool()` |
 | B3 | SQLite's memory limit is one for the process, so archives with different budgets share it. | reading | documented for Python |
-| B4 | In anchor mode the decoder did not check that a far match and a copy's length stay within the anchors and the genome's own block. | reading | **fixed**, test `copies_stay_in_scope` |
+| B4 | In anchor mode the decoder did not check that a far match and a copy's length stay within the anchors and the genome's own block. | reading | **fixed**, test `copies_stay_in_scope`. The check was too strict at first and refused sound `--anchors` archives; corrected the same day ([DESIGN.md](DESIGN.md) §28) |
 | B5 | `table add --merge` forgot the types of the stored columns: a version `1.10` became `1.1`, with a warning. | confirmed | **fixed**: text stays text and real stays real where that loses nothing |
 | B6 | A catalogue of version 1 or 2 was decompressed without a size limit. | reading | **fixed** |
 | B7 | Opening an archive did not check where its gene blobs lie. | reading | **fixed** |
@@ -752,6 +752,7 @@ catalogues: both fixed. The command-line test `outside_review` covers most of th
 |---|---|---|---|
 | E3 | `build --genes` and `append --genes` opened the gene files one by one. | 45 ms a file on the network file system, 6 ms on 8 threads: about 11 hours against 1.5 for R232's 901,340 | **done**, on all threads; not timed on all of R232 |
 | C2 | Matches are chosen as if every literal cost 2 bits. | the R232 sample −1.37%, Campylobacterales −6.30% ([DESIGN.md](DESIGN.md) §27) | **done** |
+| C2, second half | A match is taken before the next positions are searched for a better one. | the R232 sample another −0.52% (species packs −3.61%), Campylobacterales −1.57%; 4–16% more CPU time to build, reading unchanged ([DESIGN.md](DESIGN.md) §28) | **done** |
 | C5 | Model transitions apart from transversions. | −0.44% on pooled and −0.79% on species packs, but pooled packs decode 6% slower and the format changes | **dropped**: too little for slower reading |
 | C1, C6 | Fewer index entries in long matches; literal contexts of 7 or 8 bases, or other rates. | C1 +0.04%; C6 +0.06% to +0.64% | **dropped** |
 | E1 | A string is allocated for each gene's GC. | `verify` of 26 million genes: no difference | **dropped** |
@@ -774,13 +775,14 @@ looked worth more than a small gain.
 - `stats` prints `tables`, `table_bytes`, `gene_sets`, `genes`, `gene_bytes`, `unused_bytes` and `trailing_bytes`.
 - Tables and gene files compressed with bzip2 or xz are refused by name, and those that pzstd wrote are read.
 - Python: type hints (`gcompress.pyi`), `representatives=True` and `has_representatives`.
+- Python: `iter_gene_files` gives gene files one genome at a time (library: `Archive::stream_gene_files`; test
+  `gene_files_as_a_stream`). The proteins of 3,000 Campylobacterales, 2.4 GB, on 16 threads: 2.4 s and 4.6 GB, against 4.0 s
+  and 5.4 GB with `gene_files`, whose memory grows with the selection.
 
 **Open**, none of it needed for a release:
 
-- Python: gene files one at a time rather than in one dict, and tables to pandas or polars without a Python object for
-  each value. Both matter for very large selections.
+- Python: tables to pandas or polars without a Python object for each value. It matters for very large tables.
 - `build --table` and `append --table` with the `--types`, `--null` and `--merge` of `table add`.
 - Splitting `main.rs`.
-- Compression, not tested: the second half of C2, a look at the next position before a short match is taken; C3 and C9
-  for tables (0.1 GB of R232) and gene coordinates (2.9 GB); C4, species that are not in the tree by GC content.
+- Compression, not tested: C3 and C9 for tables (0.1 GB of R232) and gene coordinates (2.9 GB); C4, species that are not in the tree by GC content.
   C7 and E6 need a new format version for very little.
