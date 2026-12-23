@@ -48,6 +48,11 @@ No version has been released yet. Until one is, the archive format may change wi
 - `taxa -r` also takes any prefix the lineages are written with and a place in the lineage (`-r 2`), and an unknown
   rank is answered with those the archive has. `info` counts the names of every rank, whatever it is called, and
   the genomes without a taxonomy.
+- `order --min-species` and `--min-species-bases` are now `--min-group` and `--min-group-bases`. The old names are
+  gone.
+- A table's column that shares its name with one of the archive (`genus`, `representative`) or of another table is
+  called `TABLE_COLUMN` in `--where`, `list --columns` and SQL's `genomes`. `table add`, `build`, `append` and
+  `genes add` now say so, and a query that finds nothing because of it gives the name to use.
 - `append` finds the pack for a genome of a new taxon by the lineage above it, whatever its names look like.
 - `build` says so when no genome has a taxonomy and no order is given: `order` then decides how small the archive is.
 

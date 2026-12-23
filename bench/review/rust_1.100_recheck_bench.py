@@ -55,7 +55,8 @@ if 'genes' in phases:
     both('genes_extract_t16', 'g__Helicobacter', 3, lambda tc, rep: ['extract', '-q', '--taxon', 'g__Helicobacter', '--files', 'gff,genes,proteins', '--null', '-t', '16', AG])
     both('verify_genes_t16', 'campy', 2, lambda tc, rep: ['verify', '-q', '-t', '16', AG])
 if 'table' in phases:
-    M = [f'{P}/data/gtdb_r232/bac120_metadata_r232.tsv.gz', f'{P}/data/gtdb_r232/ar53_metadata_r232.tsv.gz']
+    # without RS_ and GB_ before the accessions (scripts/gtdb_plain.sh data/gtdb_r232)
+    M = [f'{P}/data/gtdb_r232/bac120_metadata_r232.plain.tsv.gz', f'{P}/data/gtdb_r232/ar53_metadata_r232.plain.tsv.gz']
     def fresh(tc, rep): shutil.copyfile(AC, f'{S}/out/table_{tc}_{rep}.gcz')
     both('table_add', 'campy', 2, lambda tc, rep: ['table', 'add', '-q', f'{S}/out/table_{tc}_{rep}.gcz', 'gtdb'] + M, pre=fresh)
     AT = f'{S}/out/table_1.91.0_0.gcz'

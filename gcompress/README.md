@@ -21,7 +21,7 @@ This guide covers every command. For installing gCompress and a first archive, s
 # the examples are of GTDB; see "Names, taxonomy and ranks" below for other collections
 # recommended: order species by the GTDB trees and genomes of big species by MinHash similarity
 gcompress order -g genomes.tsv -o order.txt --tree bac120.tree --tree ar53.tree \
-    --min-species-bases 2000000000
+    --min-group-bases 2000000000
 gcompress -t 48 build -g genomes.tsv --order order.txt -o gtdb.gcz --verify   # --verify: decode each pack after encoding it
 gcompress build -g genomes.tsv --order order.txt --representatives reps.txt -o gtdb.gcz   # representatives at the front of their packs
 gcompress build -g genomes.tsv -o gtdb.gcz --meta release=R232 --meta source=GTDB   # free-form metadata, shown by info
@@ -315,9 +315,13 @@ it (`s__Helicobacter pylori`); a query that finds nothing because of a prefix sa
 
 `gcompress sql ARCHIVE QUERY [--csv] [--no-header]` prints any query's result. Queries see the
 table `genomes`, a row per genome with the catalogue's columns (those of `list --columns`, below;
-`order` and `index` must be written `"order"` and `"index"`) and every table's columns, a column that two tables share
-being named `TABLE_COLUMN`; and each table by its own name. `table schema ARCHIVE genomes`
-lists them all, and `list --columns` takes any of them. SQL is SQLite's, with joins, grouping and
+`order` and `index` must be written `"order"` and `"index"`) and every table's columns; and each table by its own name. `table schema ARCHIVE genomes`
+lists them all, and `list --columns` takes any of them. In `genomes` a name can stand for one column only.
+A table's column whose name the archive uses itself (`genus`, `taxonomy`, `representative`, ...), or that
+another table has too, is therefore called `TABLE_COLUMN` there: the column `genus` of table `own` is
+`own_genus`. Nothing stored is renamed: `SELECT genus FROM own` and `table export` have the table's own
+names. `table add`, `build` and `append` say which columns this concerns, and a query that finds nothing
+because it read the archive's column says what the table's is called. SQL is SQLite's, with joins, grouping and
 window functions. Double quotes are for names only: text goes in single quotes, and a name that is no
 column is an error, quoted or not.
 

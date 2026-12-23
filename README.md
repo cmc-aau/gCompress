@@ -57,7 +57,7 @@ awk -F'\t' -v OFS='\t' 'BEGIN {print "accession", "path", "taxonomy"}
 Build an archive, checking every genome as it is written, and read from it:
 
 ```bash
-gcompress build -g genomes.tsv -o helicobacter.gcz --verify      # 41 MB of FASTA becomes 1.7 MB
+gcompress build -g genomes.tsv -o helicobacter.gcz --verify      # 41 MB of FASTA becomes 1.6 MB
 gcompress info helicobacter.gcz                                  # what is in it
 gcompress extract helicobacter.gcz --all -O all/                 # every genome, one file each
 gcompress extract helicobacter.gcz --taxon "s__Helicobacter acinonychis" -O acinonychis/
@@ -91,7 +91,7 @@ for t in bac120 ar53; do     # the leaves of GTDB's trees are RS_GCF_... and GB_
   gunzip -c ${t}_r232.tree.gz | sed -E 's/(RS|GB)_(GC[AF]_)/\2/g' > $t.tree
 done
 gcompress order -g genomes.tsv -o order.txt --tree bac120.tree --tree ar53.tree \
-    --min-species-bases 2000000000
+    --min-group-bases 2000000000
 gcompress build -g genomes.tsv --order order.txt -o gtdb_r232.gcz --verify
 ```
 

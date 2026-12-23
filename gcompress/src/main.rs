@@ -404,12 +404,12 @@ struct OrderArgs {
     /// Genomes are ordered among those with the same taxonomy (a species, where lineages end
     /// with one; all of them, where none has a taxonomy). Groups with fewer genomes than this
     /// keep accession order (and are not read)
-    #[arg(long, visible_alias = "min-group", default_value_t = 3)]
-    min_species: usize,
+    #[arg(long, default_value_t = 3)]
+    min_group: usize,
     /// Only order groups with at least this many bases (e.g. the build's --max-pack-bases:
     /// groups that fit in one pack gain little from ordering)
-    #[arg(long, visible_alias = "min-group-bases", default_value_t = 0)]
-    min_species_bases: u64,
+    #[arg(long, default_value_t = 0)]
+    min_group_bases: u64,
     /// Newick trees whose leaves are accessions (e.g. GTDB's bac120 and ar53 with the RS_ and
     /// GB_ taken off their leaves; .gz ok): lineages are written in leaf order of their
     /// genomes, and those with no genome in a tree follow in taxonomy order
@@ -1126,6 +1126,9 @@ fn build_tables_and_genes(a: &BuildArgs, genomes: &[gcompress::plan::InputGenome
     // a table's rows are stored in catalogue order: the order of the packs planned
     let planned: HashMap<&str, u64> = packs.iter().flatten().enumerate().map(|(i, &g)| (gcompress::catalog::normalize_accession(&genomes[g].accession), i as u64)).collect();
     let tables = read_table_args(&a.table, &|acc| planned.get(acc).copied())?;
+    let entries: Vec<_> = tables.iter().map(|t| t.entry.clone()).collect();
+    let new: Vec<&str> = entries.iter().map(|t| t.name.as_str()).collect();
+    say_renamed(None, &entries, &with_gene_set(&[], a.genes.as_ref().map(|g| g.0.as_str())), &gcompress::table::ViewNames::from_meta(&a.meta)?, &new);
     let gene_rows = match &a.genes {
         Some((set, file)) => Some(read_genes_arg(set, file, &a.gene_profile, a.gene_scores, &|acc| known.contains(acc), None)?),
         None => None,
@@ -1274,10 +1277,12 @@ fn sql_where(ar: &Arc<Archive>, ids: Option<Vec<u32>>, expr: &str) -> Result<Vec
     Ok(found)
 }
 
-/// What to add to "nothing was found" for a query with a rank prefix where none belongs.
+/// What to add to "nothing was found" for a query with a rank prefix where none belongs, or with
+/// a name that a table's column has too.
 #[cfg(feature = "sql")]
 fn no_match_hint(sql: &str, ar: &Archive) -> String {
-    gcompress::sql::prefix_hint(sql, &gcompress::table::ViewNames::of(&ar.catalog)).map_or(String::new(), |h| format!("; {h}"))
+    let hints = [gcompress::sql::prefix_hint(sql, &gcompress::table::ViewNames::of(&ar.catalog)), gcompress::sql::shadow_hint(sql, &ar.catalog)];
+    hints.into_iter().flatten().map(|h| format!("; {h}")).collect()
 }
 
 #[cfg(feature = "sql")]
@@ -1294,6 +1299,46 @@ fn sql_where(_: &Arc<Archive>, _: Option<Vec<u32>>, _: &str) -> Result<Vec<u32>>
 #[cfg(not(feature = "sql"))]
 fn sql_accessions(_: &Arc<Archive>, _: &str) -> Result<Vec<String>> {
     bail!("--sql needs a gcompress built with SQL (the `sql` feature)")
+}
+
+/// Say which columns of the tables have another name than their own where `--where`, `list
+/// --columns` and SQL's `genomes` show all columns together: of the tables `new`, and of the
+/// others those whose name there was not the same `before`.
+fn say_renamed(before: Option<&gcompress::catalog::Catalog>, tables: &[gcompress::table::TableEntry], gene_sets: &[gcompress::genes::GeneSet], names: &gcompress::table::ViewNames, new: &[&str]) {
+    use gcompress::table::{renamed_columns, ViewNames};
+    let old = before.map(|c| renamed_columns(&c.tables, &c.gene_sets, &ViewNames::of(c))).unwrap_or_default();
+    let all = renamed_columns(tables, gene_sets, names);
+    for t in tables {
+        let is_new = new.contains(&t.name.as_str());
+        for by_catalog in [true, false] {
+            let cols: Vec<_> = all.iter().filter(|r| r.table == t.name && r.by_catalog == by_catalog && (is_new || !old.iter().any(|o| (&o.table, &o.column, &o.shown) == (&r.table, &r.column, &r.shown)))).collect();
+            if cols.is_empty() {
+                continue;
+            }
+            let mut shown: Vec<String> = cols.iter().take(12).map(|r| format!("{} is {}", r.column, r.shown)).collect();
+            if cols.len() > shown.len() {
+                shown.push(format!("and {} more", cols.len() - shown.len()));
+            }
+            warn!(
+                "Table {}: {} {}{} another name in --where, `list --columns` and SQL's genomes, where {} of the same name: {}.",
+                t.name,
+                plural(cols.len() as u64, "column", "columns"),
+                if is_new { "" } else { "now " },
+                if cols.len() == 1 { "has" } else { "have" },
+                if by_catalog { "the archive has its own column" } else { "another table has a column" },
+                shown.join(", ")
+            );
+        }
+    }
+}
+
+/// The gene sets `held` with a new one `added`, by name: what [`say_renamed`] needs of them.
+fn with_gene_set(held: &[gcompress::genes::GeneSet], added: Option<&str>) -> Vec<gcompress::genes::GeneSet> {
+    let mut sets = held.to_vec();
+    if let Some(name) = added.filter(|n| !held.iter().any(|s| s.name == *n)) {
+        sets.push(gcompress::genes::GeneSet { name: name.to_string(), ..Default::default() });
+    }
+    sets
 }
 
 /// Read the tables of `--table NAME=FILE,...`, keeping the rows whose accession `known`
@@ -2219,6 +2264,11 @@ fn cmd_genes_add(a: GenesAddArgs) -> Result<()> {
     }
     let rows = gcompress::genes::read_genes_table(&a.genes)?;
     info!("Read {} genomes from {}.", commas(rows.len() as u64), a.genes.display());
+    // the archive has a column `genes` from now on; what is wrong with the archive is told below
+    if let Ok(ar) = Archive::open_quiet(&a.archive) {
+        let cat = &ar.catalog;
+        say_renamed(Some(cat), &cat.tables, &with_gene_set(&cat.gene_sets, Some(&a.set)), &gcompress::table::ViewNames::of(cat), &[]);
+    }
     add_genes_from(&a.archive, &a.set, &a.genes, &rows, a.gene_scores.then_some(true), a.replace, a.refused.as_deref(), gcompress::genes::profile_by_name(&a.profile)?, a.skip_refused)
 }
 
@@ -2256,6 +2306,11 @@ fn cmd_table_add(a: TableAddArgs) -> Result<()> {
     let mut t = read_table(&a.name, &a.files, a.key.as_deref(), &a.types, &a.nulls, merge_into, &|x| known.get(x).copied())?;
     if let (Some(e), true) = (&existing, a.merge) {
         t.entry.source = format!("{}; merged {}", e.source, t.entry.source);
+    }
+    {
+        let cat = &ar.catalog;
+        let after: Vec<_> = cat.tables.iter().filter(|o| o.name != a.name).chain([&t.entry]).cloned().collect();
+        say_renamed(Some(cat), &after, &cat.gene_sets, &gcompress::table::ViewNames::of(cat), &[&a.name]);
     }
     let verb = match (&existing, a.merge) {
         (None, _) => "add",
@@ -2448,8 +2503,9 @@ fn cmd_sql(a: SqlArgs) -> Result<()> {
         },
     )?;
     out.borrow_mut().flush()?;
-    if let (0, Some(h)) = (rows, gcompress::sql::prefix_hint(&a.query, &gcompress::table::ViewNames::of(&ar.catalog))) {
-        warn!("The query returned no rows; {h}.");
+    let hint = if rows == 0 { no_match_hint(&a.query, &ar) } else { String::new() };
+    if !hint.is_empty() {
+        warn!("The query returned no rows{hint}.");
     }
     Ok(())
 }
@@ -2685,7 +2741,11 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
         })
         .collect();
     match ranks.is_empty() {
-        true => writeln!(o, "{:W$}{}", "Taxa", plural(largest.len() as u64, "lineage", "lineages"))?,
+        // lineages without a prefix or a named rank are counted whole; genomes without a taxonomy have none
+        true => match c.taxa.iter().zip(&per_lineage).filter(|(t, &n)| n > 0 && !t.is_empty()).count() as u64 {
+            0 if n_genomes > 0 => writeln!(o, "{:W$}none: no genome has a taxonomy", "Taxa")?,
+            n => writeln!(o, "{:W$}{}", "Taxa", plural(n, "lineage", "lineages"))?,
+        },
         false => writeln!(o, "{:W$}{}", "Taxa", ranks.join(", "))?,
     }
     if representatives > 0 {
@@ -3253,22 +3313,22 @@ fn cmd_order(a: OrderArgs) -> Result<()> {
     let genomes = gcompress::plan::read_genomes_tsv(&a.genomes)?;
     let p = OrderParams { k: a.k, sketch: a.sketch, leaf_max: a.leaf_max };
     p.check()?;
-    // species = taxonomy string (its last rank identifies it, but keep the full lineage)
-    let mut by_species: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    // a group = the genomes with one taxonomy string (a species, where lineages end with one)
+    let mut by_group: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (i, g) in genomes.iter().enumerate() {
-        by_species.entry(g.taxonomy.as_str()).or_default().push(i);
+        by_group.entry(g.taxonomy.as_str()).or_default().push(i);
     }
-    for v in by_species.values_mut() {
+    for v in by_group.values_mut() {
         v.sort_by(|&x, &y| genomes[x].accession.cmp(&genomes[y].accession));
     }
-    let big = |v: &Vec<usize>| v.len() >= a.min_species && v.iter().map(|&i| genomes[i].est_bases).sum::<u64>() >= a.min_species_bases;
-    let need: Vec<usize> = by_species.values().filter(|v| big(v)).flatten().copied().collect();
+    let big = |v: &Vec<usize>| v.len() >= a.min_group && v.iter().map(|&i| genomes[i].est_bases).sum::<u64>() >= a.min_group_bases;
+    let need: Vec<usize> = by_group.values().filter(|v| big(v)).flatten().copied().collect();
     info!(
         "{} genomes, {} groups with the same taxonomy; sketching the {} genomes in groups of >= {} genomes.",
         commas(genomes.len() as u64),
-        commas(by_species.len() as u64),
+        commas(by_group.len() as u64),
         commas(need.len() as u64),
-        a.min_species
+        a.min_group
     );
     let bytes = AtomicU64::new(0);
     let progress = gcompress::progress::Progress::new("Sketching genomes", need.len() as u64, gcompress::progress::Unit::Items);
@@ -3290,11 +3350,11 @@ fn cmd_order(a: OrderArgs) -> Result<()> {
         sk[i] = s;
     }
     let t1 = Instant::now();
-    // species not selected keep accession order (their sketches were not computed)
-    let selected: Vec<Vec<usize>> = by_species.values().filter(|v| big(v)).cloned().collect();
+    // groups not selected keep accession order (their sketches were not computed)
+    let selected: Vec<Vec<usize>> = by_group.values().filter(|v| big(v)).cloned().collect();
     let mut ordered_sel = order_groups(&selected, &sk, &p)?.into_iter();
-    let ordered: Vec<Vec<usize>> = by_species.values().map(|v| if big(v) { ordered_sel.next().unwrap() } else { v.clone() }).collect();
-    // species order: tree leaf order of their first genome in a tree, then taxonomy
+    let ordered: Vec<Vec<usize>> = by_group.values().map(|v| if big(v) { ordered_sel.next().unwrap() } else { v.clone() }).collect();
+    // order of the groups: tree leaf order of their first genome in a tree, then taxonomy
     let mut sp: Vec<(usize, usize)> = ordered
         .iter()
         .enumerate()
@@ -3491,6 +3551,15 @@ fn cmd_append(mut a: AppendArgs) -> Result<()> {
         let rank: HashMap<&str, u64> = kept.iter().map(|k| k.2).chain(added).zip(0..).collect();
         read_table_args(&a.table, &|x| rank.get(x).copied())?
     };
+    {
+        let cat = &ar.catalog;
+        let mut meta = cat.meta.clone();
+        gcompress::archive::merge_meta(&mut meta, &a.meta);
+        let new: Vec<&str> = tables.iter().map(|t| t.entry.name.as_str()).collect();
+        let after: Vec<_> = cat.tables.iter().filter(|t| !new.contains(&t.name.as_str())).cloned().chain(tables.iter().map(|t| t.entry.clone())).collect();
+        let sets = with_gene_set(&cat.gene_sets, a.genes.as_ref().filter(|_| gene_rows.is_some()).map(|g| g.0.as_str()));
+        say_renamed(Some(cat), &after, &sets, &gcompress::table::ViewNames::from_meta(&meta)?, &new);
+    }
     let first_new_pack = ar.catalog.packs.len();
     let base = ar.state;
     // the append opens the archive itself; this copy of the catalogue is no longer needed

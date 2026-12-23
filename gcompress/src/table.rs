@@ -2026,6 +2026,33 @@ pub fn view_columns(tables: &[TableEntry], gene_sets: &[crate::genes::GeneSet], 
     columns
 }
 
+/// A column of a table that the genome view shows under another name than its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Renamed {
+    pub table: String,
+    pub column: String,
+    /// Its name in the view.
+    pub shown: String,
+    /// Its own name is that of a column of the catalogue there, and else of another table's.
+    pub by_catalog: bool,
+}
+
+/// The columns of `tables` that [`view_columns`] gives another name than their own.
+pub fn renamed_columns(tables: &[TableEntry], gene_sets: &[crate::genes::GeneSet], names: &ViewNames) -> Vec<Renamed> {
+    let columns = view_columns(tables, gene_sets, names);
+    let of_catalog = |n: &str| columns.iter().any(|(c, v)| matches!(v, ViewColumn::Catalog(_)) && c.eq_ignore_ascii_case(n));
+    let mut out = Vec::new();
+    for (shown, col) in &columns {
+        if let ViewColumn::Table(t, i) = *col {
+            let column = &tables[t].columns[i].name;
+            if column != shown {
+                out.push(Renamed { table: tables[t].name.clone(), column: column.clone(), shown: shown.clone(), by_catalog: of_catalog(column) });
+            }
+        }
+    }
+    out
+}
+
 impl GenomeView {
     /// Load every table of `archive` (only their keys are decoded).
     pub fn new(archive: Arc<Archive>) -> Result<GenomeView> {
@@ -2072,6 +2099,11 @@ impl GenomeView {
         // the column of representatives under the name it had before it could be named
         if name.eq_ignore_ascii_case("species_representative") {
             return self.columns.iter().filter(|c| c.1 == ViewColumn::Catalog(CatColumn::Representative)).map(|c| c.0.clone()).collect();
+        }
+        // a table's column of that very name, which has another one here
+        let own: Vec<String> = self.columns.iter().filter(|(_, c)| matches!(*c, ViewColumn::Table(t, i) if self.tables[t].column_name(i).eq_ignore_ascii_case(name))).map(|c| c.0.clone()).collect();
+        if !own.is_empty() {
+            return own;
         }
         closest(name, self.columns.iter().map(|c| c.0.as_str()))
     }

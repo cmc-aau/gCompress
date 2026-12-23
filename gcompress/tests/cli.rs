@@ -2797,7 +2797,7 @@ fn collections_without_gtdb() {
     fails(&["append", &b, "--representatives", &p("reps2.txt")], "strainX is there");
     fails(&["build", "-g", &p("g.tsv"), "-o", &p("bad.gcz"), "--representatives", &p("reps2.txt")], "strainX is there");
     std::fs::write(p("t.nwk"), "((RS_RS_7:1,GB_iso_2:1):1,RS_bare1:1);").unwrap();
-    let o = gcompress(&["order", "-g", &p("g.tsv"), "--tree", &p("t.nwk"), "-o", &p("order.txt"), "--min-species", "2"]);
+    let o = gcompress(&["order", "-g", &p("g.tsv"), "--tree", &p("t.nwk"), "-o", &p("order.txt"), "--min-group", "2"]);
     let err = String::from_utf8_lossy(&o.stderr).to_string();
     assert!(o.status.success() && err.contains("None of the 3 tree leaves is an accession of the genome table") && err.contains("are not removed"), "{err}");
     assert_eq!(sorted(std::fs::read_to_string(p("order.txt")).unwrap()), want);
@@ -2808,12 +2808,79 @@ fn collections_without_gtdb() {
     let built = gcompress(&["build", "-g", &p("none.tsv"), "-o", &c]);
     assert!(built.status.success() && String::from_utf8_lossy(&built.stderr).contains("No genome has a taxonomy and no order is given"), "{}", String::from_utf8_lossy(&built.stderr));
     ok(&["order", "-g", &p("none.tsv"), "-o", &p("o2.txt"), "-q"]);
+    // the options that set which groups are ordered; the names they had are gone
+    ok(&["order", "-g", &p("none.tsv"), "-o", &p("o3.txt"), "-q", "--min-group", "3", "--min-group-bases", "0"]);
+    assert_eq!(std::fs::read(p("o2.txt")).unwrap(), std::fs::read(p("o3.txt")).unwrap());
+    let help = text_of(&["order", "--help"]);
+    assert!(help.contains("--min-group <") && help.contains("--min-group-bases <") && !help.contains("min-species"), "{help}");
+    for old in ["--min-species", "--min-species-bases"] {
+        fails(&["order", "-g", &p("none.tsv"), "-o", &p("o3.txt"), old, "3"], &format!("unexpected argument '{old}'"));
+    }
     let built = gcompress(&["build", "-g", &p("none.tsv"), "-o", &c, "--force", "--order", &p("o2.txt")]);
     assert!(built.status.success() && !String::from_utf8_lossy(&built.stderr).contains("No genome has a taxonomy"), "{}", String::from_utf8_lossy(&built.stderr));
     let info = text_of(&["info", &c]);
-    assert!(line(&info, "Genomes").contains('8') && line(&info, "Taxa").contains("1 lineage"), "{info}");
+    assert!(line(&info, "Genomes").contains('8') && line(&info, "Taxa").contains("none: no genome has a taxonomy"), "{info}");
     let none = gcompress(&["taxa", &c]);
     assert!(none.status.success() && none.stdout == b"taxon\tgenomes\tpacks\n" && String::from_utf8_lossy(&none.stderr).contains("None of the 8 genomes selected has a name at that rank"), "{}", String::from_utf8_lossy(&none.stderr));
     fails(&["taxa", &c, "-r", "1"], "the genomes of this archive have no taxonomy");
     ok(&["verify", &c, "-q"]);
+}
+
+/// A table's column that shares its name with a column of the archive, or of another table, has
+/// another name where all columns are shown together. Every command that brings this about says
+/// so, and so does a query that found nothing because it read the archive's column.
+#[test]
+fn renamed_table_columns_are_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    write_genomes(d, 0..4, &p("g.tsv"));
+    let table = |head: &str, row: &dyn Fn(usize) -> String| format!("accession\t{head}\n{}", (0..4).map(|i| format!("GCF_{i:09}.1\t{}\n", row(i))).collect::<String>());
+    std::fs::write(p("own.tsv"), table("representative\tgenus\tnote", &|i| format!("{}\tmine\tn{i}", if i == 1 { "t" } else { "f" }))).unwrap();
+    std::fs::write(p("b.tsv"), table("note", &|i| format!("b{i}"))).unwrap();
+    std::fs::write(p("plain.tsv"), table("site", &|i| format!("s{i}"))).unwrap();
+    std::fs::write(p("counts.tsv"), table("genes", &|_| "5".to_string())).unwrap();
+    // the messages about names, of a command that works
+    let told = |args: &[&str]| -> Vec<String> {
+        let out = gcompress(args);
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "{args:?}: {err}");
+        err.lines().filter(|l| l.contains("another name")).map(|l| l.split_once("WARN: ").unwrap().1.to_string()).collect()
+    };
+    let own = "Table own: 2 columns have another name in --where, `list --columns` and SQL's genomes, where the archive has its own column of the same name: representative is own_representative, genus is own_genus.";
+    let (a, own_arg) = (p("a.gcz"), format!("own={}", p("own.tsv")));
+    assert_eq!(told(&["build", "-g", &p("g.tsv"), "-o", &a, "--dry-run", "--table", &own_arg]), [own]);
+    assert_eq!(told(&["build", "-g", &p("g.tsv"), "-o", &p("t.gcz"), "--table", &own_arg]), [own]);
+    assert!(told(&["build", "-g", &p("g.tsv"), "-o", &a]).is_empty());
+    assert_eq!(told(&["append", &a, "--dry-run", "--table", &own_arg]), [own]);
+    assert!(told(&["table", "add", &a, "plain", &p("plain.tsv")]).is_empty());
+    assert_eq!(told(&["table", "add", &a, "own", &p("own.tsv")]), [own]);
+
+    // a query that reads the archive's column and finds nothing
+    let hint = "representative is the archive's own column here, and that of table own is own_representative";
+    fails(&["list", &a, "--where", "representative"], hint);
+    let says = |q: &str| String::from_utf8_lossy(&gcompress(&["sql", &a, q]).stderr).contains("is the archive's own column here");
+    assert!(says("SELECT accession FROM genomes WHERE Representative"));
+    // none for the table by its own name, its column by the name it has, or another cause
+    for q in ["SELECT accession FROM own WHERE representative AND note = 'x'", "SELECT accession FROM genomes WHERE own_genus = 'x'", "SELECT accession FROM genomes WHERE bases < 0 ORDER BY bases"] {
+        assert!(!says(q), "{q}");
+    }
+    assert_eq!(text_of(&["list", &a, "--where", "own_representative"]), "GCF_000000001.1\n");
+    // the table itself keeps its names
+    assert!(text_of(&["table", "export", &a, "own"]).starts_with("accession\trepresentative\tgenus\tnote\n"));
+
+    // a second table can change the name of a column stored earlier; once told, not again
+    let other = |t: &str, now: &str| format!("Table {t}: 1 column {now}has another name in --where, `list --columns` and SQL's genomes, where another table has a column of the same name: note is {t}_note.");
+    assert_eq!(told(&["table", "add", &a, "b", &p("b.tsv")]), [other("own", "now "), other("b", "")]);
+    assert!(told(&["append", &a, "--meta", "x=1"]).is_empty());
+    fails(&["list", &a, "--columns", "note"], "did you mean own_note, b_note?");
+    fails(&["list", &a, "--where", "note = 'n1'"], "did you mean own_note, b_note?");
+    // a name given to a rank, and the column `genes` that genes bring
+    let ranked = told(&["append", &a, "--ranks", "domain,site"]);
+    assert!(ranked.len() == 1 && ranked[0].starts_with("Table plain: 1 column now has") && ranked[0].ends_with("site is plain_site."), "{ranked:?}");
+    assert!(told(&["table", "add", &a, "counts", &p("counts.tsv")]).is_empty());
+    std::fs::write(p("g.gff"), "##gff-version 3\nctg1\tX\trRNA\t3\t60\t.\t+\t.\tID=r\n").unwrap();
+    std::fs::write(p("genes.tsv"), format!("GCF_000000000.1\t{}\n", p("g.gff"))).unwrap();
+    let with_genes = told(&["genes", "add", &a, "x", &p("genes.tsv"), "--profile", "gff"]);
+    assert!(with_genes.len() == 1 && with_genes[0].ends_with("genes is counts_genes."), "{with_genes:?}");
 }

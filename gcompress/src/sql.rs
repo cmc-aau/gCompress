@@ -696,6 +696,24 @@ pub fn prefix_hint(sql: &str, names: &crate::table::ViewNames) -> Option<String>
     Some(format!("the column {column} holds names without their rank prefix: '{bare}', not '{name}' (--taxon takes the prefix)"))
 }
 
+/// For a query that found nothing: a name it uses that is both a column of the catalogue, which
+/// the query read, and of a table, whose column has another name in `genomes`.
+pub fn shadow_hint(sql: &str, cat: &crate::catalog::Catalog) -> Option<String> {
+    let renamed = crate::table::renamed_columns(&cat.tables, &cat.gene_sets, &crate::table::ViewNames::of(cat));
+    if renamed.is_empty() {
+        return None;
+    }
+    let tokens = tokens(sql);
+    // ORDER, INDEX and GROUP without quotes are keywords, not columns
+    let keyword = |w: &str| ["order", "index", "group"].iter().any(|k| w.eq_ignore_ascii_case(k));
+    let column = |n: &str| tokens.iter().any(|t| matches!(t, Token::Name(x) if x.eq_ignore_ascii_case(n)) || matches!(t, Token::Word(x) if x.eq_ignore_ascii_case(n) && !keyword(x)));
+    // a query that names the table has its columns under their own names
+    let hits: Vec<_> = renamed.iter().filter(|r| r.by_catalog && column(&r.column) && !column(&r.table)).collect();
+    let first = hits.first()?;
+    let theirs: Vec<String> = hits.iter().filter(|r| r.column.eq_ignore_ascii_case(&first.column)).map(|r| format!("that of table {} is {}", r.table, r.shown)).collect();
+    Some(format!("{} is the archive's own column here, and {}", first.column, theirs.join(", ")))
+}
+
 #[cfg(test)]
 mod hint_tests {
     fn prefix_hint(q: &str) -> Option<String> {

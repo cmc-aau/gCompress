@@ -293,7 +293,8 @@ answers from its own arrays. Nothing is copied into SQLite.
     md5, verbatim, taxonomy, domain, phylum, class, order, family, genus, species` (`order` is a reserved word
     in SQL and has to be written `"order"`, and so is `index`; a name in double quotes that is no column is an
     error, not text as SQLite would have it);
-  - every column of every table, under its own name, or `TABLE_COLUMN` where two tables share a name. A genome
+  - every column of every table, under its own name, or `TABLE_COLUMN` where the catalogue or another table
+    has a column of that name (the commands that store a table say which). A genome
     with no row in a table reads NULL there.
 - **one virtual table per stored table**, by its name (`metadata`), with `accession` and its own columns, for
   queries that want only that table.

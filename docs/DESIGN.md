@@ -438,7 +438,7 @@ Logs are in `bench/m5/`. The input is the R232 genome table with GTDB genome siz
 * **Genomes within a species** are written in leaf order of an average-linkage tree on MinHash distances
   (k = 21, 1,000-hash bottom sketches, canonical k-mers). Species with more than 1,500 genomes are first split by recursive
   bisection around two distant pivots. At each merge the two subtrees are flipped so the closest leaves meet.
-  `--min-species-bases` limits sketching to species that will be split across packs, where ordering matters.
+  `--min-group-bases` (`--min-species-bases` until §31) limits sketching to species that will be split across packs, where ordering matters.
 
 | Test | accession order | MinHash order | PhyloPack order |
 |---|---|---|---|
@@ -2231,6 +2231,17 @@ column. A value that fails the check, written by hand with an older build, count
 `species_representative`. It is `representative` now, `--representative-column` names it otherwise, and a query that
 still uses the old name is told the new one.
 
+**Names that a table shares.** `genomes`, the view behind `--where`, `list --columns` and SQL, holds the catalogue's
+columns and every table's side by side, so a table's `genus` is `own_genus` there: the plain name has to mean the same
+in every archive. That rule is older than this section, but it was silent, and `representative` is a likelier name in
+a user's table than `species_representative` was. A table's column of that name used to answer `--where
+representative`; now the catalogue's does, and finds nothing where no genome is marked. Refusing such a table was
+considered and not chosen, since any table with a `genus` or `taxonomy` column would then need an option to load.
+Instead every command that gives a column another name says so: `table add`, `build --table`, `append --table`, and also
+`append --ranks` and `genes add` when a new column of the archive takes the name of one stored earlier. A query that
+finds nothing after reading the archive's column names the table's, and a plain name that two tables share, which is
+no column at all, is answered with the names of both.
+
 **Appended genomes.** `append` looked for the pack of a new genome's species, then its genus, then its family, by
 searching the lineage for `;s__` and `;g__`. It now takes the whole lineage, then the lineage without its last name,
 then without its last two, which is the same thing for GTDB and works for any lineage. The first name alone (a domain
@@ -2254,6 +2265,10 @@ does with a taxonomy: one group of mixed genomes is cut into six packs of 2 Gbp,
 its start, where the same genomes by taxonomy make many small packs. `build` therefore says so when no genome has a
 taxonomy and no order is given, and the README recommends `order` with `--max-pack-bases 250000000`. Choosing a
 smaller pack size by itself for such input was left out: it would change what an unchanged command line builds.
+
+**Options of `order`.** `--min-species` and `--min-species-bases` are `--min-group` and `--min-group-bases`: `order`
+works on the genomes that share a taxonomy, which is a species only where lineages end with one. The old names were
+removed, not kept as aliases: no version has been released, so nothing depends on them yet.
 
 **Left as it is.** Gene files keep the names GTDB gives them (`<acc>_protein.gff`, `.fna`, `.faa`); the profile decides
 the names, and other profiles have their own. The suggestions for a misspelt taxon still know GTDB's suffixes (`_A`),

@@ -11,14 +11,16 @@ G=$O/gcompress.bin
 step() { local n=$1; shift; /usr/bin/time -v -o "$O/$n.time" "$@" > "$O/$n.log" 2>&1
   awk -v n="$n" '/Elapsed/{e=$NF} /Maximum/{m=$NF} /User time/{u=$NF} /System time/{s=$NF} END{printf "%s\t%s\t%.0f CPU s\t%.1f GB\n",n,e,u+s,m/1048576}' "$O/$n.time" >> "$O/steps.tsv"; }
 : > "$O/steps.tsv"
+# GTDB's trees and metadata without RS_ and GB_ before their accessions
+scripts/gtdb_plain.sh $A; scripts/gtdb_plain.sh $B
 
-step order $G order -g "$OLD" -o "$O/r226_order.txt" --tree $A/bac120_r226.tree.gz --tree $A/ar53_r226.tree.gz --min-species-bases 2000000000 -t $T
+step order $G order -g "$OLD" -o "$O/r226_order.txt" --tree $A/bac120_r226.plain.tree.gz --tree $A/ar53_r226.plain.tree.gz --min-group-bases 2000000000 -t $T
 step build $G build -g "$OLD" --order "$O/r226_order.txt" --representatives "$O/r226_reps.txt" --meta release=R226 -o "$O/update.gcz" -t $T
-step table $G table add "$O/update.gcz" metadata $A/bac120_metadata_r226.tsv.gz $A/ar53_metadata_r226.tsv.gz -t $T
+step table $G table add "$O/update.gcz" metadata $A/bac120_metadata_r226.plain.tsv.gz $A/ar53_metadata_r226.plain.tsv.gz -t $T
 stat -c 'R226 archive: %s bytes' "$O/update.gcz" >> "$O/steps.tsv"
 step dry_run $G append "$O/update.gcz" -g "$NEW" --order bench/m5/r232_order.txt --representatives "$O/r232_reps.txt" --prune --dry-run -t $T
 step append $G append "$O/update.gcz" -g "$NEW" --order bench/m5/r232_order.txt --representatives "$O/r232_reps.txt" --prune --verify --meta release=R232 \
-  --table metadata=$B/bac120_metadata_r232.tsv.gz,$B/ar53_metadata_r232.tsv.gz -t $T
+  --table metadata=$B/bac120_metadata_r232.plain.tsv.gz,$B/ar53_metadata_r232.plain.tsv.gz -t $T
 stat -c 'after the update: %s bytes' "$O/update.gcz" >> "$O/steps.tsv"
 step verify $G verify "$O/update.gcz" -t $T
 step extract $G extract "$O/update.gcz" --all --null -t $T
