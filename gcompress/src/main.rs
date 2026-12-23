@@ -494,7 +494,7 @@ struct BuildArgs {
     /// Split packs larger than this many bases (at most 4,000,000,000)
     #[arg(long, default_value_t = 2_000_000_000, value_parser = clap::value_parser!(u64).range(1..=MAX_PACK_BASES))]
     max_pack_bases: u64,
-    /// Sequence codec: gseq (reference matching + context mixing) or zstd (fast, larger)
+    /// Sequence codec: gseq (reference matching + adaptive range coding) or zstd (fast, larger)
     #[arg(long, default_value = "gseq", value_parser = ["gseq", "zstd"])]
     seq_codec: String,
     /// gseq anchor mode: genomes after the first N of each pack reference only those N anchors

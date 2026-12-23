@@ -13,6 +13,9 @@
 # Downloaded papers
 /docs/refs/
 
+# The documentation site as built (the branch gh_pages holds it)
+/docs/build/
+
 # Benchmarks: results, logs and small genome lists are tracked;
 # inputs, archives, binaries and extracted output are not
 *.gcz

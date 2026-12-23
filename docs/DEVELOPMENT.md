@@ -5,6 +5,7 @@
 | Path | Contents |
 |---|---|
 | `gcompress/` | Rust crate: command line and library; `gcompress/python/` is the Python module |
+| `docs/src/` | The documentation site, https://cmc-aau.github.io/gCompress ([below](#the-documentation-site)) |
 | `docs/FORMAT.md` | Layout of the archive format |
 | `docs/DESIGN.md` | Requirements, codec, and benchmark results by milestone |
 | `docs/METADATA.md`, `docs/GENES.md` | Design and measurements of metadata tables and of genes |
@@ -50,6 +51,21 @@ gCompress's own code is safe Rust (`#![deny(unsafe_code)]`) except a few marked 
 prefetch, which stable Rust offers only as `unsafe`, the call into the AVX2 MD5 once the
 CPU is known to have AVX2, and SQLite's virtual-table interface and memory limit
 ([DESIGN.md](DESIGN.md) §19.8).
+
+## The documentation site
+
+https://cmc-aau.github.io/gCompress is written in Markdown in `docs/src/` and built with Sphinx (Python 3.11 or later):
+
+```bash
+cd docs
+pip install -r requirements.txt
+make html          # writes build/html; a warning, such as a broken link between pages, is an error
+make commands      # after a change of the command line: writes the command reference again from `gcompress --help`
+./publish.sh       # builds the site, commits it to the branch gh_pages and pushes that
+```
+
+GitHub Pages serves the branch `gh_pages`, which holds only the built site. Publish after merging a change to `docs/src/`,
+`CHANGELOG.md` (it is a page of the site) or the command line.
 
 ## Releases
 

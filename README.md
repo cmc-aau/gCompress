@@ -142,6 +142,7 @@ The [usage guide](gcompress/README.md#names-taxonomy-and-ranks) has the details.
 
 | | |
 |---|---|
+| [Documentation](https://cmc-aau.github.io/gCompress/) | the website: getting started, using gCompress, and how it works |
 | [Usage guide](gcompress/README.md) | every command: extracting, updating to a new release, metadata and SQL, genes, checking an archive; the Rust and Python libraries |
 | [Python module](gcompress/python/README.md) | reading archives from Python |
 | [Archive format](docs/FORMAT.md) | the layout of a `.gcz` file |

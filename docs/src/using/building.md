@@ -1,0 +1,85 @@
+# Building an archive
+
+```bash
+gcompress build -g genomes.tsv -o collection.gcz --verify
+```
+
+`build` reads the [genome table](../getting_started/your_genomes.md), decides which genomes to compress together, and
+writes the archive. The archive appears under its name only when it is complete. An existing archive is not replaced
+without `--force`.
+
+| Option | Does |
+|---|---|
+| `--verify` | decodes each pack right after encoding it, and compares every genome with its input |
+| `--dry-run` | checks everything and prints the packing plan, and writes nothing |
+| `--keep-going` | leaves out genomes whose files cannot be read, instead of stopping |
+| `--order FILE` | the order of the genomes, from `order` or your own; one name per line |
+| `--representatives FILE` | genomes to put at the front of their packs, and to mark |
+| `--ranks NAME,NAME,...` | names the ranks of the taxonomy |
+| `--meta KEY=VALUE` | records a value, such as `release=R232`, that `info` shows |
+| `--table NAME=FILE` | stores a [table of metadata](metadata.md) |
+| `--genes SET=FILE` | stores [genes](genes.md) |
+
+With `--keep-going`, the genomes left out are listed in `OUTPUT.failed.tsv`, in the format of the genome table, and the
+exit status is 1. Once their files are repaired, `gcompress append OUTPUT -g OUTPUT.failed.tsv` adds them.
+
+## Ordering genomes
+
+Similar genomes compress best when they share a pack, close to each other. Within one species of a few hundred genomes
+any order will do. An order helps with species too large for one pack, with many small species, and with genomes that
+have no taxonomy. `order` works one out:
+
+```bash
+gcompress order -g genomes.tsv -o order.txt
+gcompress build -g genomes.tsv --order order.txt -o collection.gcz
+```
+
+Genomes with the same taxonomy are ordered by their similarity, from MinHash sketches. That means reading them, so
+`--min-group-bases 2000000000` limits it to the groups that will be cut into several packs, where it matters most.
+With `--tree`, groups themselves are written in the order of a phylogenetic tree whose leaves are genome names, so that
+neighbours in the tree are pooled. `--tree` may be repeated.
+
+On 14,392 genomes of the Campylobacterales, the order of the trees and of the sketches together made the archive 3.7%
+smaller than taxonomy alone. On 2,000 *E. coli* genomes in packs of 400, sketches alone made it 26% smaller than the
+order of the accessions.
+
+## All of GTDB
+
+```bash
+for t in bac120 ar53; do     # the leaves of GTDB's trees are RS_GCF_... and GB_GCA_...: take the prefix off
+  gunzip -c ${t}_r232.tree.gz | sed -E 's/(RS|GB)_(GC[AF]_)/\2/g' > $t.tree
+done
+gcompress order -g genomes.tsv -o order.txt --tree bac120.tree --tree ar53.tree --min-group-bases 2000000000
+gcompress build -g genomes.tsv --order order.txt -o gtdb_r232.gcz --verify
+```
+
+With 64 threads, R226 (732,475 genomes) took 22 minutes to order and an hour to build, without `--verify`, and up to
+206 GB of memory. With less memory, `--max-memory 64G` for example, fewer packs are encoded at once and it takes longer.
+
+## Representatives
+
+A genome is read by decoding its pack from the start up to that genome, so the genomes at the front of a pack are the
+fastest to read. `--representatives FILE` puts the genomes named in a file there. Which genomes these are is up to you:
+GTDB's species representatives, type strains, or one genome of each cluster.
+
+```bash
+gcompress build -g genomes.tsv --representatives reps.txt -o collection.gcz
+gcompress extract collection.gcz --representatives -O reps/
+```
+
+The archive remembers them. `--representatives` without a file then selects them in `extract`, `list`, `subset` and
+`taxa`. On the test archive of 14,392 genomes, a representative of a species with packs of its own took 0.09–0.13 s
+instead of 0.13–5.5 s to read, and the archive grew by 0.07%.
+
+## Size against speed
+
+The defaults suit large collections with a taxonomy. These options trade size for speed:
+
+| Option | Default | Effect |
+|---|---|---|
+| `--max-pack-bases` | 2,000,000,000 | Smaller packs make single genomes faster to read, need less memory to build, and give a larger archive |
+| `--min-pack-bases` | 200,000,000 | Groups smaller than this are pooled with their neighbours. A smaller value reads single genomes faster and compresses less |
+| `--anchors N` | 0 (off) | Genomes refer only to the first N genomes of their pack, so one is read without the genomes in between. Packs of one species become much larger |
+| `--seq-codec zstd` | `gseq` | Compresses sequence with zstd: faster, and about 45% larger |
+
+What these do is explained in [](../how_it_works/compression.md).

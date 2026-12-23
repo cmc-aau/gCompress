@@ -1,0 +1,25 @@
+/* Text of a comfortable width, with room for the wide tables */
+.wy-nav-content { max-width: 1000px; }
+
+:root { --gc-main: #1f5f7a; --gc-dark: #17475b; }
+
+a, a:visited { color: var(--gc-main); }
+.wy-menu-vertical a, .wy-menu-vertical a:visited { color: #d9d9d9; }
+.wy-side-nav-search, .wy-nav-top { background: var(--gc-main); }
+.wy-side-nav-search > a, .wy-side-nav-search > a:visited, .wy-nav-top a, .wy-nav-top a:visited { color: #fff; }
+.wy-side-nav-search input[type=text] { border-color: var(--gc-dark); }
+.wy-menu-vertical header, .wy-menu-vertical p.caption { color: #7fc3de; }
+
+/* Table cells wrap instead of running off the page */
+.wy-table-responsive table td, .wy-table-responsive table th { white-space: normal; }
+.wy-table-responsive table td code { white-space: nowrap; }
+
+/* The command reference */
+dl.simple dt, dl.myst dt { margin-top: 0.6em; }
+
+/* Figures scale down on narrow screens */
+.rst-content img { max-width: 100%; height: auto; }
+
+/* Code */
+.rst-content div[class^=highlight] pre, .rst-content .highlight { background: #f4f7f8; }
+.rst-content code.literal { color: var(--gc-dark); }
