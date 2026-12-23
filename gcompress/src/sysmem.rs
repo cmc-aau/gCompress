@@ -1,11 +1,13 @@
 //! The memory a process may use: the kernel's MemAvailable, and the limits of the control
 //! group the process runs in (a Slurm job, a systemd unit, a container), which can be much
-//! lower than what the machine has free (review U9).
+//! lower than what the machine has free (review U9). macOS has neither: there, half of the
+//! installed memory counts as available.
 
 use std::path::{Path, PathBuf};
 
 /// Memory available to this process, in bytes: the smaller of MemAvailable and the lowest
 /// limit of its control group and the groups above it. `None` if neither can be read.
+#[cfg(not(target_os = "macos"))]
 pub fn available_memory() -> Option<u64> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
     let avail = meminfo.as_deref().and_then(|m| m.lines().find_map(|l| l.strip_prefix("MemAvailable:"))).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok()).map(|kb| kb * 1024);
@@ -14,6 +16,14 @@ pub fn available_memory() -> Option<u64> {
         (Some(a), Some(c)) => Some(a.min(c)),
         (a, c) => a.or(c),
     }
+}
+
+/// Memory available to this process, in bytes: half of the installed memory, since macOS has no
+/// simple figure for what is free. `None` if it cannot be read.
+#[cfg(target_os = "macos")]
+pub fn available_memory() -> Option<u64> {
+    let out = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output().ok()?;
+    std::str::from_utf8(&out.stdout).ok()?.trim().parse::<u64>().ok().map(|b| b / 2)
 }
 
 /// The default memory budget: 80% of [`available_memory`].

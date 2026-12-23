@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-22 09:12, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-22 16:35, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -36,7 +36,7 @@ reviewed.
 | 6. Features (24) | all 24 | none |
 | 9. Second review (2026-12-21) | E1, E2: decoding about a quarter and encoding about a fifth faster on pooled packs, same format. E3 and C1 were measured and not adopted. All 29 bugs, B20–B48, are fixed. E4–E12 and U1–U14 are done (R232 plans 2.5–3.8x faster, build memory 12–32% lower, point lookups a quarter faster with 40% less memory) | none |
 | 10. Third review (2026-12-22) | all 24 bugs, B49–B72, and the smaller ones of §10.1; E13–E20 (pooled packs encode about 16% faster, gzip output at nearly the speed of plain, a genus's proteins in 20 GB, not 129); U15–U20 | none |
-| 11. Timing and size against earlier versions (2026-12-23) | no unexplained loss of speed or size | none: P1 (indexing reference packs) and P2 (smaller packs in `append`) are done |
+| 11. Timing and size against earlier versions (2026-12-23) | no unexplained loss of speed or size | none: P1 (indexing reference packs), P2 (smaller packs in `append`) and P3 (extracting an updated archive in half the time) are done |
 
 How far the addressed items were taken:
 
@@ -689,6 +689,7 @@ the NCBI genes 6.56 MB in every version that has them; the metadata table shrank
 |---|---|---|---|
 | P1 | **Indexing a reference pack** (`gseq/matcher.rs:499-502`) misses the cache at every entry. The loop below it does the same in batches with prefetching (E2), but this one was left out. | confirmed, `index_reference_in_batches.patch`: append 204 to 168 CPU-seconds, 63.9 to 60.1 s, the same packs | 18% less CPU for an append with reference packs. **Done** |
 | P2 | **An append lasts as long as its largest pack**, which is encoded on one thread: threads were idle in 80% of samples. Smaller new packs help, and they still refer to the old ones. | confirmed with the option that exists, with P1: `--max-pack-bases` of 2000M, 400M, 250M and 120M takes 61.9, 50.7, 36.3 and 25.0 s, for +0, +0.16, +0.31 and +0.89% in size, 9, 15, 18 and 31 GB, and 177, 186, 193 and 368 CPU-seconds. Extracting all of it takes 7.7, 7.0, 5.7 and 4.8 s | **Done**, but not with 250M for all: see below |
+| P3 | **Extracting an updated archive copied each reference pack twice** (`gseq/mod.rs` `sym_buf`, `pack.rs` `symbols`), into new memory each time. | confirmed on R226 updated to R232 ([DESIGN.md](DESIGN.md) §26): all genomes in 22 min 11 s and 87 GB, half of the CPU time in the kernel | 10 min 38 s and 42 GB, against 8 min 26 s for a fresh archive under similar load. **Done**: the buffer is handed on, and symbols are converted 64 at a time |
 
 P2 was first proposed as a default of 250M. On a larger append (3,000 *E. coli* and 600 other genomes to 1,000) that took
 the same 59 s as 2000M, with 1,457 against 591 CPU-seconds and an archive 3.1% larger: every new pack indexes its whole
@@ -704,7 +705,7 @@ reference are split as before (test `check_append_split`). Two runs each, with P
 | 3,000 *E. coli* and 600 others to 1,000 genomes | 56–60 s, 507 CPU-seconds, 48 GB, 476.14 MB | 38–48 s, 680 CPU-seconds, 64 GB, 482.19 MB (+1.3%) |
 
 Large species of R232 have reference packs of about 2 Gbp, which are not split any further than before. An append of a whole
-release was not run.
+release, R226 to R232, was run later: 1 h 1 min, 0.21% larger than a fresh build ([DESIGN.md](DESIGN.md) §26).
 
 Measured and not worth it: reading and hashing the input on other threads (a build 3% faster, an append 3% on top of P1);
 counting GC and complementing genes many bases at a time (`verify` with genes 1–3% less CPU, no less time).

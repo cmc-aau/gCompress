@@ -31,7 +31,7 @@ memchr = "2"
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 log = "0.4"
 log4rs = { version = "1.3", default-features = false, features = ["console_appender", "pattern_encoder", "threshold_filter"], optional = true }
-indicatif = "0.17"
+indicatif = "0.18"
 # SQL over the tables of metadata (`--where`, `--sql`, `gcompress sql`); SQLite is compiled in
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "vtab", "hooks", "limits"], optional = true }
 

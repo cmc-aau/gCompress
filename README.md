@@ -9,7 +9,8 @@ A Rust command-line tool and storage format for compressing the genome assemblie
 [GTDB](https://gtdb.ecogenomic.org). An archive can be read back as a whole (in any order), by
 GTDB taxon, or one genome at a time, and every FASTA file is restored byte for byte.
 
-On GTDB R232 (901,341 genomes) it stores 3,284 GB of FASTA in 133.4 GB (24.6×).
+On GTDB R232 (901,341 genomes) it stores 3,284 GB of FASTA in 132.9 GB (24.7×), or 135.9 GB with the
+coordinates of all 3.04 billion genes that Prodigal predicts.
 Usage is in [gcompress/README.md](gcompress/README.md).
 
 | Path | Contents |

@@ -1,0 +1,48 @@
+# Recipe for Bioconda (recipes/gcompress/ in bioconda-recipes). It can be submitted once a version is
+# tagged in a public repository: set `version` and the checksum of the tag's archive
+# (`curl -L URL | sha256sum`). To try it on a working copy: conda/try_local.sh.
+{% set name = "gcompress" %}
+{% set version = "0.1.0" %}
+
+package:
+  name: {{ name }}
+  version: {{ version }}
+
+source:
+  url: https://github.com/cmc-aau/gCompress/archive/refs/tags/v{{ version }}.tar.gz
+  sha256: 0000000000000000000000000000000000000000000000000000000000000000
+
+build:
+  number: 0
+  run_exports:
+    - {{ pin_subpackage(name, max_pin="x.x") }}
+
+requirements:
+  build:
+    - {{ compiler('c') }}
+    - {{ compiler('rust') }}
+
+test:
+  files:
+    - test.sh
+  commands:
+    - bash test.sh
+
+about:
+  home: https://github.com/cmc-aau/gCompress
+  license: MIT
+  license_family: MIT
+  license_file:
+    - LICENSE
+    - gcompress/THIRD_PARTY_LICENSES.txt
+  summary: Compressed, taxonomy-aware archives of GTDB genome assemblies
+  description: |
+    gCompress stores genome assemblies in one compressed archive that can be read back as a whole,
+    by GTDB taxon or one genome at a time. Every FASTA file is restored byte for byte.
+  dev_url: https://github.com/cmc-aau/gCompress
+  doc_url: https://github.com/cmc-aau/gCompress/blob/v{{ version }}/gcompress/README.md
+
+extra:
+  additional-platforms:
+    - linux-aarch64
+    - osx-arm64

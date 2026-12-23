@@ -36,3 +36,4 @@
 !/bench/m5/r232_packs.tsv
 
 __pycache__/
+/bench/r226_update/out/

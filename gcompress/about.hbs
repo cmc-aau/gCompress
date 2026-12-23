@@ -1,0 +1,18 @@
+Licences of the software in the gCompress binaries
+==================================================
+
+gCompress itself is under the MIT licence (see LICENSE). Its binaries also contain the Rust
+packages below, each under the licence it is listed with, and the C libraries at the end.
+
+{{#each licenses}}
+--------------------------------------------------------------------------------
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{crate.repository}}){{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

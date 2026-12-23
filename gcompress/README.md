@@ -23,6 +23,11 @@ cargo build --release      # binary: target/release/gcompress (Rust 1.91 or late
 cargo test --release
 ```
 
+Linux and macOS are supported, on x86-64 and on 64-bit ARM. `scripts/release.sh` makes the binaries of a release
+for all four from Linux: the Linux ones need glibc 2.17 or later (any distribution since 2014), the macOS ones
+macOS 11 or later. `conda/` holds the Bioconda recipe. Neither has been published yet. What changed between versions is in `../CHANGELOG.md`, and the licences
+of the packages in the binaries are in `THIRD_PARTY_LICENSES.txt`.
+
 ## Usage
 
 ```bash
@@ -39,7 +44,7 @@ gcompress --max-memory 64G -t 48 build -g genomes.tsv -o gtdb.gcz   # plan for 6
 
 # update to a new release in place: add new genomes, take the new taxonomy, drop withdrawn genomes.
 # New packs reference the old pack of their nearest relatives (order.txt from `order` on the new
-# release); the result is within ~0.2% of a fresh build.
+# release); R226 updated to R232 is 0.2% larger than a fresh build of R232 (0.1% after `compact`).
 gcompress -t 48 append gtdb.gcz -g r233_genomes.tsv --order order.txt --prune --verify
 gcompress append gtdb.gcz -g r233_genomes.tsv --prune --dry-run > changes.tsv  # list what would change; writes nothing
 gcompress append gtdb.gcz --meta release=R233                  # set metadata only (`KEY=` removes a key)
@@ -400,7 +405,8 @@ takes about 2.3 bytes per base for a pack of one species and 3.5 for a pooled pa
 gCompress estimates this for each pack and starts a pack only while the estimates of the packs
 in progress fit in a budget: 80% of the memory available when it starts (the smaller of the
 kernel's `MemAvailable` and the lowest memory limit of the process's control group and the
-groups above it: a Slurm job's or a systemd unit's limit, cgroup v1 or v2), or `--max-memory SIZE`
+groups above it: a Slurm job's or a systemd unit's limit, cgroup v1 or v2; on macOS, half of the
+installed memory counts as available), or `--max-memory SIZE`
 (`64G`, `800M`; `0` for no limit). A pack that exceeds the budget on its own still runs, alone.
 The budget is a plan, not an enforced limit: the estimates are measured averages.
 
@@ -495,7 +501,7 @@ superblock 16 B  "GCZARCH1" | u32 version | u32 reserved
 packs            decodable on their own, or after one reference pack; offsets in the catalogue
 tables           optional: "GCZT" | u8 1 | rows | columns | column directory | one zstd frame per column
 gene blobs       optional: "GCZG" | u8 1, 3, 5 (Prodigal) or 2, 4 (other GFF) | flags | genome directory | column directory | one zstd frame per column
-catalogue        "GCZC" | u8 3, 4 or 5 | section table | sections, each a zstd frame
+catalogue        "GCZC" | u8 3, 4, 5 or 6 | section table | sections, each a zstd frame
 footer 40 B      "GCZFOOT1" | catalogue offset | length | xxh3 | u32 version | u32 reserved
 ```
 
@@ -505,11 +511,18 @@ chunks of 32,768. A genome chunk is laid out by column: accession lengths, acces
 pack, index in pack, FASTA bytes, bases, contigs, flags, MD5. Each section is compressed on its
 own, so the chunks are decompressed and parsed in parallel: the catalogue of GTDB R232
 (901,341 genomes, 27 MB) loads in 0.02 s on 96 threads and 0.03 s on 8, against 0.24 s for the
-layout before it, and is 13% smaller. Version 4 adds a last section, the directory of the
-archive's tables (name, place, checksum, rows, column names, types and missing counts); an
-archive without tables is still written as version 3, which older builds read. Version 5 adds
-the directory of gene sets (name, profile, scores, source; per set the gene blobs, each with its
-pack, place, checksum and the genomes it holds), written only when an archive has genes.
+layout before it, and is 13% smaller.
+
+An archive gets the lowest catalogue version that can hold what is in it, so that older builds
+can read as many archives as possible. Each version adds one section, and a later version may be
+without those of the versions before it:
+
+| version | written when the archive has | section added |
+|---|---|---|
+| 3 | nothing of the below | |
+| 4 | tables | the tables' directory: name, place, checksum, rows, column names, types and missing counts |
+| 5 | genes | the gene sets' directory: name, profile, scores, source; per set the gene blobs, each with its pack, place, checksum and the genomes it holds |
+| 6 | marked representatives | one bit per genome, set for species representatives |
 
 Container version 3 marks the sequence codec of the single-table literal model (DESIGN §19.4).
 Archives of containers 1 and 2 hold packs of the earlier codec, which this version does not

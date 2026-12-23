@@ -25,6 +25,7 @@ use crate::varint::{Reader, Writer};
 use anyhow::{bail, Context, Result};
 use coder::{Bm, Decoder, Encoder, NumCoder};
 use lit::LitModel;
+use std::borrow::Cow;
 pub use matcher::{MatchParams, ParseStats};
 use coder::BitIo;
 use matcher::{Blocks, Diag, Kind, Match, RepCache, Scope, Token, N_REP};
@@ -59,6 +60,23 @@ pub struct EncodeStats {
 
 pub const COST_NAMES: [&str; 8] = ["lit_run", "literal", "kind", "rep_len", "near", "far_dist", "len", "jump_flag"];
 
+/// How many residues [`plain_symbols`] takes at once.
+const PLAIN: usize = 64;
+
+/// The symbols of residues that are all uppercase ACGT, and whether they are (the symbols mean
+/// nothing if not). Arithmetic like [`to_ascii`], so that it vectorises.
+#[inline]
+fn plain_symbols(mut b: [u8; PLAIN]) -> ([u8; PLAIN], bool) {
+    let residues = b;
+    for x in &mut b {
+        let y = (*x >> 1) & 3; // A 0, C 1, T 2, G 3
+        *x = y ^ (y >> 1);
+    }
+    let mut back = b;
+    to_ascii(&mut back);
+    (b, back == residues)
+}
+
 /// Split residues into symbols, exception runs and lowercase runs, in place: on return `buf`
 /// holds the 2-bit symbols. Returns the serialised exception and case lists.
 fn split_in_place(buf: &mut Vec<u8>) -> Vec<u8> {
@@ -69,7 +87,21 @@ fn split_in_place(buf: &mut Vec<u8>) -> Vec<u8> {
     let (mut last_exc_end, mut last_case_end) = (0usize, 0usize);
     let mut w = 0usize; // write index (<= read index)
     let mut i = 0usize;
+    let mut plain_from = 0usize; // where to look for uppercase ACGT again
     while i < n {
+        while i >= plain_from && i + PLAIN <= n {
+            let (syms, plain) = plain_symbols(buf[i..i + PLAIN].try_into().unwrap());
+            if !plain {
+                plain_from = i + PLAIN;
+                break;
+            }
+            buf[w..w + PLAIN].copy_from_slice(&syms);
+            w += PLAIN;
+            i += PLAIN;
+        }
+        if i == n {
+            break;
+        }
         let b = buf[i];
         let s = SYM_OF[b as usize];
         if s == 255 {
@@ -727,28 +759,52 @@ impl<'a> GseqStream<'a> {
         self.prefix
     }
 
-    /// A symbol buffer holding the reference followed by room for this stream's symbols.
-    fn sym_buf(&self, reference: &[u8], extra: usize) -> Result<Vec<u8>> {
+    /// A symbol buffer holding the reference followed by room for this stream's symbols. A
+    /// reference that is handed over is extended where it is: as large as a pack, it takes
+    /// longer to copy into new memory than many a stream takes to decode.
+    fn sym_buf(&self, reference: Cow<[u8]>, extra: usize) -> Result<Vec<u8>> {
         if reference.len() != self.prefix {
             bail!("gseq: reference of {} symbols given, stream needs {}", reference.len(), self.prefix);
         }
-        if self.prefix > 0 && xxhash_rust::xxh3::xxh3_64(reference) != self.ref_hash {
+        if self.prefix > 0 && xxhash_rust::xxh3::xxh3_64(&reference) != self.ref_hash {
             bail!("gseq: wrong reference (hash mismatch)");
         }
-        // zeroed by the allocator, so pages a partial decode never reaches are never touched
-        let mut buf = vec![0u8; self.prefix + self.n_sym.max(extra)];
-        buf[..self.prefix].copy_from_slice(reference);
-        Ok(buf)
+        let len = self.prefix + self.n_sym.max(extra);
+        match reference {
+            Cow::Owned(mut buf) if self.prefix > 0 => {
+                buf.reserve_exact(len - self.prefix);
+                buf.resize(len, 0);
+                Ok(buf)
+            }
+            reference => {
+                // zeroed by the allocator, so pages a partial decode never reaches are never touched
+                let mut buf = vec![0u8; len];
+                buf[..self.prefix].copy_from_slice(&reference);
+                Ok(buf)
+            }
+        }
+    }
+
+    /// Drop the reference from the front of a symbol buffer and give its memory back, so that
+    /// it is not kept for as long as the genomes behind it are.
+    fn drop_prefix(&self, buf: &mut Vec<u8>, symbols: usize, len: usize) {
+        if self.prefix > 0 {
+            buf.copy_within(self.prefix..self.prefix + symbols, 0);
+        }
+        buf.truncate(len);
+        if self.prefix > 0 {
+            buf.shrink_to_fit();
+        }
     }
 
     /// Decode this stream's 2-bit symbols (non-ACGT runs removed), e.g. to serve as a reference.
-    pub fn decode_symbols(&self, reference: &[u8]) -> Result<Vec<u8>> {
-        let mut buf = self.sym_buf(reference, 0)?;
+    pub fn decode_symbols<'r>(&self, reference: impl Into<Cow<'r, [u8]>>) -> Result<Vec<u8>> {
+        let mut buf = self.sym_buf(reference.into(), 0)?;
         let total = self.prefix + self.n_sym;
         for b in 0..self.n_blocks() {
             self.decode_block(b, &mut buf[..total], usize::MAX)?;
         }
-        buf.drain(..self.prefix);
+        self.drop_prefix(&mut buf, self.n_sym, self.n_sym);
         Ok(buf)
     }
 
@@ -768,20 +824,18 @@ impl<'a> GseqStream<'a> {
 
     /// Decode all residues.
     pub fn decode_all(&self) -> Result<Vec<u8>> {
-        self.decode_all_ref(&[])
+        self.decode_all_ref(&[][..])
     }
 
-    /// Decode all residues of a stream built with a reference.
-    pub fn decode_all_ref(&self, reference: &[u8]) -> Result<Vec<u8>> {
-        let mut buf = self.sym_buf(reference, self.n_res)?;
+    /// Decode all residues of a stream built with a reference. A reference that is not needed
+    /// afterwards is best handed over as a `Vec`: a borrowed one is copied.
+    pub fn decode_all_ref<'r>(&self, reference: impl Into<Cow<'r, [u8]>>) -> Result<Vec<u8>> {
+        let mut buf = self.sym_buf(reference.into(), self.n_res)?;
         let total = self.prefix + self.n_sym;
         for b in 0..self.n_blocks() {
             self.decode_block(b, &mut buf[..total], usize::MAX)?;
         }
-        if self.prefix > 0 {
-            buf.copy_within(self.prefix..total, 0);
-        }
-        buf.truncate(self.n_res);
+        self.drop_prefix(&mut buf, self.n_sym, self.n_res);
         join_in_place(&mut buf, self.n_sym, &self.exc)?;
         Ok(buf)
     }
@@ -794,7 +848,7 @@ impl<'a> GseqStream<'a> {
 
     /// Decode residues `[0, end)` only: decoding stops at the symbol that `end` falls on, and
     /// the prefix is expanded in place, so the cost is that of a stream of `end` residues.
-    pub fn decode_prefix_ref(&self, reference: &[u8], end: usize) -> Result<Vec<u8>> {
+    pub fn decode_prefix_ref<'r>(&self, reference: impl Into<Cow<'r, [u8]>>, end: usize) -> Result<Vec<u8>> {
         if end >= self.n_res {
             if end > self.n_res {
                 bail!("residue range out of bounds");
@@ -808,14 +862,11 @@ impl<'a> GseqStream<'a> {
         let runs2: Vec<(usize, usize)> = runs.iter().map(|&(a, l, _)| (a, l)).collect();
         let n_sym = sym_of(&runs2, &cum, end);
         let stop = self.prefix + n_sym;
-        let mut buf = self.sym_buf(reference, end)?;
+        let mut buf = self.sym_buf(reference.into(), end)?;
         for b in (0..self.n_blocks()).take_while(|&b| self.blocks.starts[b] < stop) {
             self.decode_block(b, &mut buf, stop)?;
         }
-        if self.prefix > 0 {
-            buf.copy_within(self.prefix..stop, 0);
-        }
-        buf.truncate(end);
+        self.drop_prefix(&mut buf, n_sym, end);
         join_prefix(&mut buf, n_sym, &runs, &case);
         Ok(buf)
     }
@@ -823,11 +874,11 @@ impl<'a> GseqStream<'a> {
     /// Decode only the residue ranges `[a, b)`, decoding the blocks they need (plus the anchors
     /// in anchor mode, or every earlier block otherwise). Returns the residues of each range.
     pub fn decode_ranges(&self, ranges: &[(usize, usize)]) -> Result<Vec<Vec<u8>>> {
-        self.decode_ranges_ref(&[], ranges)
+        self.decode_ranges_ref(&[][..], ranges)
     }
 
     /// [`Self::decode_ranges`] for a stream built with a reference.
-    pub fn decode_ranges_ref(&self, reference: &[u8], ranges: &[(usize, usize)]) -> Result<Vec<Vec<u8>>> {
+    pub fn decode_ranges_ref<'r>(&self, reference: impl Into<Cow<'r, [u8]>>, ranges: &[(usize, usize)]) -> Result<Vec<Vec<u8>>> {
         let pf = self.prefix;
         let (runs, cum, case) = parse_exc(&self.exc, self.n_res)?;
         if self.n_sym + cum.last().copied().unwrap_or(0) != self.n_res {
@@ -864,7 +915,7 @@ impl<'a> GseqStream<'a> {
                 stop[bb] = self.block_end(bb);
             }
         }
-        let mut syms = self.sym_buf(reference, 0)?;
+        let mut syms = self.sym_buf(reference.into(), 0)?;
         for b in (0..nb).filter(|&b| need[b]) {
             self.decode_block(b, &mut syms, stop[b])?;
         }
@@ -909,12 +960,42 @@ pub fn decode(data: &[u8], n_residues_expected: usize) -> Result<Vec<u8>> {
     GseqStream::open(data, n_residues_expected)?.decode_all()
 }
 
-pub fn decode_ref(data: &[u8], n_residues_expected: usize, reference: &[u8]) -> Result<Vec<u8>> {
+pub fn decode_ref<'r>(data: &[u8], n_residues_expected: usize, reference: impl Into<Cow<'r, [u8]>>) -> Result<Vec<u8>> {
     GseqStream::open(data, n_residues_expected)?.decode_all_ref(reference)
 }
 
 #[cfg(test)]
 mod tests {
+    /// Blocks of plain residues are split as single residues are, wherever others lie.
+    #[test]
+    fn split_matches_reference() {
+        let mut seed = 5u64;
+        for n in [0, 1, 63, 64, 65, 127, 128, 129, 1000] {
+            for others in 0..12 {
+                let mut v = random_dna(n, &mut seed);
+                for _ in 0..others.min(n) {
+                    let i = (rng(&mut seed) % n as u64) as usize;
+                    let j = (i + 1 + (rng(&mut seed) % 70) as usize).min(n);
+                    let b = b"acgtNnRUu-\xff\0"[(rng(&mut seed) % 12) as usize];
+                    let j = if rng(&mut seed) & 1 == 0 { i + 1 } else { j };
+                    v[i..j].fill(b);
+                }
+                let want: Vec<u8> = v.iter().map(|&b| SYM_OF[b as usize]).filter(|&s| s != 255).collect();
+                let mut buf = v.clone();
+                let exc = split_in_place(&mut buf);
+                assert_eq!(buf, want);
+                buf.resize(n, 0);
+                join_in_place(&mut buf, want.len(), &exc).unwrap();
+                assert_eq!(buf, v);
+            }
+        }
+        for b in 0..=255u8 {
+            let mut v = [b'A'; PLAIN];
+            v[17] = b;
+            assert_eq!(plain_symbols(v).1, b"ACGT".contains(&b), "{b}");
+        }
+    }
+
     #[test]
     fn to_ascii_matches_table() {
         let mut v: Vec<u8> = (0..1000u32).map(|i| (i % 4) as u8).collect();
@@ -1106,6 +1187,8 @@ mod tests {
             ends.extend((0..40).map(|_| rng(&mut seed) as usize % (n + 1)));
             for end in ends {
                 assert!(gs.decode_prefix_ref(reference, end).unwrap() == all[..end], "stream {i}, prefix {end}");
+                let v = gs.decode_prefix_ref(reference.clone(), end).unwrap();
+                assert!(v == all[..end], "stream {i}, prefix {end}, reference handed over");
             }
             assert!(gs.decode_prefix_ref(reference, n + 1).is_err());
         }
@@ -1139,6 +1222,11 @@ mod tests {
         let gs = GseqStream::open(&with_ref, new.len()).unwrap();
         assert_eq!(gs.ref_len(), reference.len());
         assert_eq!(gs.decode_all_ref(&reference).unwrap(), new);
+        // handed over: decoded in the reference's memory, and only the residues are kept
+        let own = gs.decode_all_ref(reference.clone()).unwrap();
+        assert!(own == new && own.capacity() < new.len() + reference.len());
+        assert_eq!(gs.decode_symbols(reference.clone()).unwrap(), symbols_of(new.clone()));
+        assert!(gs.decode_all_ref(reference[1..].to_vec()).is_err(), "reference too short");
         assert_eq!(gs.decode_symbols(&reference).unwrap(), symbols_of(new.clone()));
         let ranges = [(0usize, 10usize), (199_990, 200_500), (204_990, 205_020), (new.len() - 7, new.len())];
         for (r, v) in ranges.iter().zip(gs.decode_ranges_ref(&reference, &ranges).unwrap()) {

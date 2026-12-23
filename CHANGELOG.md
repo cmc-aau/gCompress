@@ -1,0 +1,46 @@
+# Changelog
+
+The changes in each version of gCompress that matter to its users. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## Unreleased
+
+No version has been released yet. Until one is, the archive format may change without notice.
+
+### Added
+
+- `build`: compress genome assemblies into one archive (`.gcz`), by species and in an order made by
+  `order`. Every FASTA file is restored byte for byte, and its MD5 is stored.
+- `extract`: all genomes, a GTDB taxon, single genomes, lists, contigs or regions; to files, to standard
+  output or as a tar stream, optionally compressed with gzip.
+- `append`: bring an archive to a new GTDB release in place: add genomes, take over the new taxonomy and
+  drop withdrawn genomes. `--dry-run` lists the changes; `repair` undoes one that was interrupted.
+- `list`, `taxa`, `info` and `stats`: what an archive holds. `verify`: check every genome against its MD5.
+- `subset` and `compact`: a new archive from part of another, or without its unused space.
+- Tables of per-genome metadata in the archive, selection with `--where`, and SQL queries with `sql`.
+- Genes stored as coordinates, from Prodigal, NCBI, PGAP and other callers. The GFF, gene and protein
+  files are written from them on request; `--gene-scores` also keeps Prodigal's scores.
+- `--representatives`: put species representatives at the front of their packs, and select them.
+- A Python module for reading archives.
+- Binaries for Linux and macOS, and a Bioconda recipe (neither published yet).
+
+### Changed
+
+- New packs that `append` adds with a reference pack are split at that pack's size, but not below
+  250 Mbp, unless `--max-pack-bases` is given: appending 750 genomes takes 37 s instead of 61 s, for
+  0.2% in size.
+- Archives updated with `append` are extracted in about half the time and memory: R226 updated to R232 in 11 min
+  and 42 GB instead of 22 min and 87 GB.
+- On macOS, half of the installed memory is taken as available when `--max-memory` is not given. There
+  was no limit before.
+
+### Known limitations
+
+- `append` keeps the stored FASTA of a genome that is already in the archive, even if its file has changed
+  since. NCBI at times rewrites header lines, mostly when it renames an organism, or puts the contigs in
+  another order, without a new accession version: 6,318 of the 725,524 genomes in both R226 and R232.
+  Their sequences are the same.
+- An archive updated with `append` is somewhat slower to read than a fresh one: R226 updated to R232 takes about
+  a quarter longer to extract as a whole, and a single new genome 2 s instead of 1 s.
+- Archives of containers 1 and 2, from early development, must be rebuilt.

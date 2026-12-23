@@ -26,6 +26,7 @@ use crate::plan::InputGenome;
 use crate::table::{NewTable, TableEntry};
 use anyhow::{anyhow, bail, Context, Result};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
@@ -303,7 +304,7 @@ where
             if self.gate.stopped() {
                 return;
             }
-            match self.ar.decode_for(root, members, has_deps, &[]) {
+            match self.ar.decode_for(root, members, has_deps, Cow::Borrowed(&[])) {
                 Ok(d) => {
                     if has_deps {
                         // an error is met again, and reported for the packs it affects, below
@@ -317,19 +318,17 @@ where
         if !has_deps || self.gate.stopped() {
             return;
         }
-        let syms = Arc::new(root_syms.map_or_else(|| self.ar.pack_symbols(root), Ok));
-        for (pack, members) in items.iter().filter(|(p, _)| *p != root) {
-            let (pass, syms) = (Arc::clone(&pass), Arc::clone(&syms));
+        let deps: Vec<&'s PackMembers> = items.iter().filter(|(p, _)| *p != root).collect();
+        let syms = share(root_syms.map_or_else(|| self.ar.pack_symbols(root), Ok), deps.len());
+        for ((pack, members), syms) in deps.into_iter().zip(syms) {
+            let pass = Arc::clone(&pass);
             s.spawn(move |s| {
                 // dropped in reverse order: the memory first, then its share of the budget
                 let (pass, syms) = (pass, syms);
                 if self.gate.stopped() {
                     return;
                 }
-                let decoded = match &*syms {
-                    Ok(syms) => self.ar.decode_for(*pack, members, false, syms),
-                    Err(e) => Err(self.ar.damage_with_root(*pack, root, e)),
-                };
+                let decoded = self.ar.decode_dependant(*pack, members, root, syms);
                 match decoded {
                     Ok(d) => self.genomes(s, *pack, d, members, &pass),
                     Err(e) => self.gate.note((self.damaged)(*pack, members, e)),
@@ -377,6 +376,12 @@ where
             *s.lock().unwrap_or_else(|e| e.into_inner()) = bufs;
         }
     }
+}
+
+/// The symbols of a reference pack, or why there are none, for each of the `n` packs that need
+/// them. The last pack to start gets the memory itself (see [`Archive::decode_dependant`]).
+fn share(syms: Result<Vec<u8>>, n: usize) -> Vec<Arc<Result<Vec<u8>>>> {
+    std::iter::repeat_n(Arc::new(syms), n).collect()
 }
 
 /// What [`Archive::par_for_each_or`] is told of its work.
@@ -772,7 +777,7 @@ fn write_packs<W: Write>(
                             Some((p, ar)) => ar.pack_symbols(p)?,
                             None => Vec::new(),
                         };
-                        let d = pack::decode_pack_ref(&bytes, None, &reference).with_context(|| format!("verify: pack {pack_id} cannot be decoded"))?;
+                        let d = pack::decode_pack_ref(&bytes, None, reference).with_context(|| format!("verify: pack {pack_id} cannot be decoded"))?;
                         let mut buf = Vec::new();
                         for (k, (m, &gi)) in metas.iter().zip(&members).enumerate() {
                             buf.clear();
@@ -2161,7 +2166,7 @@ impl Archive {
             }
         }
         if !found.is_empty() {
-            let seqs = pack::decode_residue_ranges(&self.read_pack_bytes(p)?, &self.reference_of(p)?, &ranges).with_context(|| format!("decoding pack {p}"))?;
+            let seqs = pack::decode_residue_ranges(&self.read_pack_bytes(p)?, self.reference_of(p)?, &ranges).with_context(|| format!("decoding pack {p}"))?;
             for ((i, mut r), seq) in found.into_iter().zip(seqs) {
                 r.seq = seq;
                 out.push((i, Ok(r)));
@@ -2192,13 +2197,13 @@ impl Archive {
 
     /// A pack's sequence symbols, for use as another pack's reference.
     pub fn pack_symbols(&self, pack: u32) -> Result<Vec<u8>> {
-        pack::pack_symbols(&self.read_pack_bytes(pack)?, &self.reference_of(pack)?)
+        pack::pack_symbols(&self.read_pack_bytes(pack)?, self.reference_of(pack)?)
     }
 
     /// Decode a pack (only what genomes `want` need, if given), first decoding its reference.
     pub fn decode_pack_subset(&self, pack: u32, want: Option<&[usize]>) -> Result<DecodedPack> {
         let reference = self.reference_of(pack)?;
-        pack::decode_pack_ref(&self.read_pack_bytes(pack)?, want, &reference)
+        pack::decode_pack_ref(&self.read_pack_bytes(pack)?, want, reference)
     }
 
     /// Check every pack against its checksum in the catalogue, without decoding anything.
@@ -2562,12 +2567,12 @@ impl Archive {
             let deps: Vec<&PackMembers> = items.iter().filter(|(p, _)| p != root).collect();
             let mut root_syms: Option<Vec<u8>> = None;
             if let Some((_, members)) = items.iter().find(|(p, _)| p == root) {
-                match self.decode_for(*root, members, !deps.is_empty(), &[]) {
+                match self.decode_for(*root, members, !deps.is_empty(), Cow::Borrowed(&[])) {
                     Ok(d) => {
                         render(&d, members)?;
                         if !deps.is_empty() {
                             // an error is met again, and reported for the packs it affects, below
-                            root_syms = d.symbols().ok();
+                            root_syms = d.into_symbols().ok();
                         }
                     }
                     Err(e) => damaged(*root, members, e)?,
@@ -2576,11 +2581,8 @@ impl Archive {
             if deps.is_empty() {
                 return Ok(());
             }
-            let syms = match root_syms.map_or_else(|| self.pack_symbols(*root), Ok) {
-                Ok(s) => s,
-                Err(e) => return deps.par_iter().try_for_each(|(pack, members)| damaged(*pack, members, self.damage_with_root(*pack, *root, &e))),
-            };
-            deps.par_iter().try_for_each(|(pack, members)| match self.decode_for(*pack, members, false, &syms) {
+            let syms = share(root_syms.map_or_else(|| self.pack_symbols(*root), Ok), deps.len());
+            deps.into_par_iter().zip(syms).try_for_each(|((pack, members), syms)| match self.decode_dependant(*pack, members, *root, syms) {
                 Ok(d) => render(&d, members),
                 Err(e) => damaged(*pack, members, e),
             })
@@ -2602,9 +2604,22 @@ impl Archive {
         self.read_pack_bytes(pack).err().unwrap_or_else(|| anyhow!("its reference pack {root} cannot be read: {e:#}"))
     }
 
+    /// Decode a pack for `members` with the symbols of its reference pack `root` (see [`share`]).
+    /// The last pack that needs them decodes in their memory, the others in a copy.
+    fn decode_dependant(&self, pack: u32, members: &[u32], root: u32, syms: Arc<Result<Vec<u8>>>) -> Result<DecodedPack> {
+        match Arc::try_unwrap(syms) {
+            Ok(Ok(syms)) => self.decode_for(pack, members, false, Cow::Owned(syms)),
+            Ok(Err(e)) => Err(self.damage_with_root(pack, root, &e)),
+            Err(syms) => match &*syms {
+                Ok(syms) => self.decode_for(pack, members, false, Cow::Borrowed(syms)),
+                Err(e) => Err(self.damage_with_root(pack, root, e)),
+            },
+        }
+    }
+
     /// Decode a pack for `members`: only up to the last of them, unless they are the whole
     /// pack or `full` is requested. `reference` must be the pack's reference symbols, if any.
-    fn decode_for(&self, pack: u32, members: &[u32], full: bool, reference: &[u8]) -> Result<DecodedPack> {
+    fn decode_for(&self, pack: u32, members: &[u32], full: bool, reference: Cow<[u8]>) -> Result<DecodedPack> {
         let n_in_pack = self.catalog.packs[pack as usize].n_genomes as usize;
         let want: Vec<usize>;
         let w = if !full && members.len() < n_in_pack {

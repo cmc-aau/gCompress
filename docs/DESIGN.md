@@ -162,12 +162,12 @@ downstream Rust tools can consume all genomes in memory without writing 3 TB of 
 | M2 ✔ | Rust skeleton (`gcompress/`): container, catalogue, packing by taxonomy, exact FASTA round-trip, **zstd-long sequence codec** as a placeholder | R2–R4 working end-to-end; byte-exact verify on the subset |
 | M3 ✔ | `gseq` codec: matcher (fwd/RC/rep/near), arithmetic-coded tokens, CM literal coder with diagonal predictor | within 10% of MBGC on species packs → **1–8% smaller than MBGC** on every test set (§11) |
 | M4 ✔ | Divergent-homologue matching (spaced seeds, jumps, transition-aware predictor); blocks + anchor mode + partial decode for R4; build memory halved | **10–12% smaller than MBGC** on the pooled rep packs; 9.6% smaller than MiniPhy and 5.4% smaller than MBGC on reps300 (§12); R2 met (§12.4) |
-| M5 ✔ | Full R232 build; tuning of pack size and ordering; `append` for R233 | **R232: 901,341 genomes, 3.28 TB → 133.4 GB (24.6×), verified** (§13) |
+| M5 ✔ | Full R232 build; tuning of pack size and ordering; `append` for R233 | **R232: 901,341 genomes, 3.28 TB → 133.4 GB (24.6×), verified** (§13); 132.9 GB (24.7×) since §22; R226 updated to R232 by `append` (§26) |
 
 ## 8. Open questions for the user
 1. **Losslessness**: byte-identical to the NCBI `.fna` (recommended; cheap given §2), or is canonical FASTA plus headers enough?
 2. **R2 definition**: is the target "write every genome as an individual `.fna(.gz)` file", or "stream/iterate all genomes into a program"? Writing 3.2 TB of files will be I/O-bound whatever the codec.
-3. **Incremental releases**: should R233 be appendable to an R232 archive, or is a full rebuild per release fine?
+3. **Incremental releases**: should R233 be appendable to an R232 archive, or is a full rebuild per release fine? Appendable: §26.
 4. **Scope**: genomic FASTA only, or also proteins/genes (`prodigal/` outputs) later?
 5. **Pack size versus single-genome latency** (R4): is ~1–5 s per genome acceptable?
 
@@ -1951,3 +1951,60 @@ written only when a genome is marked, so other archives stay readable by older b
 **File names, not paths (U20).** An archive keeps the names of its order file and genes table without their
 directories. `info` and `stats` cut the paths that older archives hold, but the bytes stay in those files, also after
 `subset` and `compact`.
+
+## 26. A release update at full size: R226 to R232 (2026-12-23)
+
+An archive of R226 was built and brought to R232 with `append`, as a user would at a new GTDB release. Script
+`bench/r226_update/run.sh` (its output, in `out/`, is not in the repository); 64 threads, commit 59895dd, one run of
+each step, on a shared machine. Of R226's 732,475 genomes 725,524 are in R232, 95,477 of them with another taxonomy;
+6,951 were withdrawn and 175,817 are new.
+
+| Step | Time | CPU time | Peak memory | Archive |
+|---|---|---|---|---|
+| `order` of R226 | 22 min 27 s | 2.9 h | 3.1 GB | |
+| `build` of R226, representatives first | 1 h 1 min 10 s | 43.4 h | 206 GB | 97.40 GB |
+| `table add`, R226 metadata | 22 s | 86 s | 3.3 GB | 97.51 GB |
+| `append --dry-run` | 9 min 14 s | 57 s | 0.9 GB | |
+| **`append --prune --verify`**, with the R232 metadata | **1 h 1 min 15 s** | 39.0 h | 206 GB | **133.34 GB** |
+| `verify` | 23 min 52 s | 11.3 h | 100 GB | |
+| `extract --all --null` | 22 min 11 s | 10.8 h | 87 GB | |
+| `compact` | 4 min 6 s | 288 s | 2.8 GB | 133.20 GB |
+
+**Contents.** Every genome passes `verify`. Accessions, taxonomy and representatives are the same as in the archive of
+R232 built afresh (§22), and `compact` changes none of them. The MD5s of 6,318 kept genomes (0.87%) differ from the fresh
+archive's, because NCBI changed those files without a new accession version and `append` keeps the FASTA it has. All
+6,318 were extracted from both archives and compared: the header lines differ in all, nine also have their contigs in
+another order, and the sequence of every contig is the same.
+
+**Size.** The fresh archive is 132.95 GB, and the metadata table takes 0.11 GB. Leaving the table out, the updated archive
+is 0.21% larger, and 0.11% after `compact`. About 1.16 GB of it belongs to withdrawn genomes in packs that hold others,
+which only a rebuild reclaims.
+
+**Reading after an update** was much slower than from a fresh archive, and most of that is fixed (REVIEW P3). 64 threads
+unless noted; `--null` throughout:
+
+| | Updated, commit 59895dd | Updated, with P3 | Fresh R232, with P3 |
+|---|---|---|---|
+| `extract --all` | 22 min 11 s, 87 GB | 10 min 38 s, 42 GB | 8 min 26 s, 41 GB |
+| its CPU time: user, system | 19,600 s, 19,300 s | 20,300 s, 3,800 s | 19,100 s, 2,400 s |
+| `extract --taxon c__Bacilli` (2 runs) | 135–137 s, 133–148 GB | 59 s, 56–57 GB | 51–54 s, 47–52 GB (before the last change) |
+| its page faults | 204–207 million | 70–71 million (before the last change) | 68–71 million |
+| one genome new in R232, 4 threads (median of 15) | 2.03–2.19 s | 2.05 s (before the last change) | 1.10 s |
+
+The two full runs with P3 followed each other while other programs used 27 and 35 cores; without them the fresh archive takes
+7 min 51 s to 8 min 6 s. Other full runs of the updated archive with P3 took 10 min 45 s to 12 min 43 s, the slower ones
+with other jobs on the machine. `verify` of it passes (901,341 genomes, 11 min 39 s and 12 min 49 s, against 23 min 52 s).
+
+The update added 6,796 packs with a reference pack. Each copied its reference's symbols into a new buffer, 387 MB on average
+and 2.6 TB together, after another copy when the reference pack itself was turned into symbols; the packs hold only 674 GB.
+Half of the CPU time went to the kernel, for the new memory. Now:
+
+- A reference that is not needed afterwards is handed over (`Cow` in `GseqStream::sym_buf`): the pack is decoded in its
+  buffer, which grows in place, and the reference's part is given back at once. The last pack that needs a reference
+  takes it, the others still copy. Of the 6,506 references here, 6,283 are needed by one pack only.
+- `DecodedPack::into_symbols` turns a decoded pack into symbols in its own memory.
+- `split_in_place` converts 64 uppercase ACGT at a time instead of one residue. That takes 23% off the CPU time of decoding
+  Bacilli, and 15% off that of every eighth group of packs.
+
+Archives are written as before: the packs of a build and of an append are identical byte for byte. What remains is decoding: a
+new genome needs its reference pack decoded first, and a rebuild avoids that.

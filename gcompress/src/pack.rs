@@ -13,6 +13,7 @@ use crate::fasta::{self, Layout, StructuredLayout};
 use crate::varint::{Reader, Writer};
 use anyhow::{bail, Context, Result};
 use md5::{Digest, Md5};
+use std::borrow::Cow;
 
 pub const PACK_MAGIC: &[u8; 4] = b"GCZP";
 pub const PACK_VERSION: u8 = 1;
@@ -115,7 +116,7 @@ fn compress_stream(data: &[u8], level: i32, long: bool, max_wlog: u32) -> Result
     }
 }
 
-fn decompress_stream(info: &StreamInfo, data: &[u8], reference: &[u8]) -> Result<Vec<u8>> {
+fn decompress_stream(info: &StreamInfo, data: &[u8], reference: Cow<[u8]>) -> Result<Vec<u8>> {
     match info.codec {
         CODEC_STORE => Ok(data.to_vec()),
         CODEC_GSEQ => crate::gseq::decode_ref(data, info.raw_len as usize, reference),
@@ -365,7 +366,8 @@ pub fn decode_pack_subset(bytes: &[u8], want: Option<&[usize]>) -> Result<Decode
 
 /// The 2-bit sequence symbols of a pack (all residues, non-ACGT runs removed), for use as
 /// the reference of another pack. `reference` is this pack's own reference, if it has one.
-pub fn pack_symbols(bytes: &[u8], reference: &[u8]) -> Result<Vec<u8>> {
+pub fn pack_symbols<'r>(bytes: &[u8], reference: impl Into<Cow<'r, [u8]>>) -> Result<Vec<u8>> {
+    let reference = reference.into();
     let h = read_pack_header(bytes)?;
     let (s, data) = (&h.streams[S_SEQ], stream_payloads(bytes, &h)?[S_SEQ]);
     if s.codec == CODEC_GSEQ {
@@ -501,7 +503,7 @@ pub fn read_pack_index(bytes: &[u8]) -> Result<PackIndex> {
             bail!("truncated pack");
         }
         let (payload, tail) = rest.split_at(s.comp_len as usize);
-        data.push(decompress_stream(s, payload, &[]).context("decompressing pack stream")?);
+        data.push(decompress_stream(s, payload, Cow::Borrowed(&[])).context("decompressing pack stream")?);
         rest = tail;
     }
     let len_buf = data.pop().unwrap();
@@ -546,19 +548,23 @@ impl PackIndex {
 
 /// Residues `[a, b)` of a pack's sequence stream for each of `ranges`, decoding as little of
 /// the stream as its codec allows. `reference` as for [`decode_pack_ref`].
-pub fn decode_residue_ranges(bytes: &[u8], reference: &[u8], ranges: &[(usize, usize)]) -> Result<Vec<Vec<u8>>> {
+pub fn decode_residue_ranges<'r>(bytes: &[u8], reference: impl Into<Cow<'r, [u8]>>, ranges: &[(usize, usize)]) -> Result<Vec<Vec<u8>>> {
     let h = read_pack_header(bytes)?;
     let (s, data) = (&h.streams[S_SEQ], stream_payloads(bytes, &h)?[S_SEQ]);
     if s.codec == CODEC_GSEQ {
         let n_res = usize::try_from(s.raw_len).context("bad stream length in pack header")?;
         return crate::gseq::GseqStream::open(data, n_res).context("decoding gseq stream")?.decode_ranges_ref(reference, ranges);
     }
-    let seq = decompress_stream(s, data, &[])?;
+    let seq = decompress_stream(s, data, Cow::Borrowed(&[]))?;
     ranges.iter().map(|&(a, b)| seq.get(a..b).map(|r| r.to_vec()).context("residue range out of bounds")).collect()
 }
 
-/// [`decode_pack_subset`] for a pack encoded with a reference.
-pub fn decode_pack_ref(bytes: &[u8], want: Option<&[usize]>, reference: &[u8]) -> Result<DecodedPack> {
+/// [`decode_pack_subset`] for a pack encoded with a reference. A reference that is not needed
+/// afterwards is best handed over as a `Vec`: its memory is used for the pack, where a borrowed
+/// one is copied.
+pub fn decode_pack_ref<'r>(bytes: &[u8], want: Option<&[usize]>, reference: impl Into<Cow<'r, [u8]>>) -> Result<DecodedPack> {
+    // for the sequence stream, the only one that needs it
+    let mut reference = Some(reference.into());
     let h = read_pack_header(bytes)?;
     let mut data = Vec::with_capacity(N_STREAMS);
     let mut seq_src: Option<(&StreamInfo, &[u8])> = None;
@@ -567,7 +573,7 @@ pub fn decode_pack_ref(bytes: &[u8], want: Option<&[usize]>, reference: &[u8]) -
             seq_src = Some((s, payload));
             data.push(Vec::new());
         } else {
-            let r = if si == S_SEQ { reference } else { &[] };
+            let r = if si == S_SEQ { reference.take() } else { None }.unwrap_or_default();
             data.push(decompress_stream(s, payload, r).context("decompressing pack stream")?);
         }
     }
@@ -582,6 +588,7 @@ pub fn decode_pack_ref(bytes: &[u8], want: Option<&[usize]>, reference: &[u8]) -
     let mut valid = None;
     if let Some((info, payload)) = seq_src {
         let want = want.unwrap();
+        let reference = reference.take().unwrap_or_default();
         let n_res = info.raw_len as usize;
         let gs = crate::gseq::GseqStream::open(payload, n_res).context("decoding gseq stream")?;
         let mut ok = vec![false; dir.len()];
@@ -618,10 +625,21 @@ pub fn decode_pack_ref(bytes: &[u8], want: Option<&[usize]>, reference: &[u8]) -
 impl DecodedPack {
     /// The pack's sequence symbols (as [`pack_symbols`]); only for a fully decoded pack.
     pub fn symbols(&self) -> Result<Vec<u8>> {
+        self.check_whole()?;
+        Ok(crate::gseq::symbols_of(self.seq.clone()))
+    }
+
+    /// [`Self::symbols`] of a pack that is not needed any more, in the memory of its sequence.
+    pub fn into_symbols(self) -> Result<Vec<u8>> {
+        self.check_whole()?;
+        Ok(crate::gseq::symbols_of(self.seq))
+    }
+
+    fn check_whole(&self) -> Result<()> {
         if self.valid.is_some() {
             bail!("pack was only partially decoded");
         }
-        Ok(crate::gseq::symbols_of(self.seq.clone()))
+        Ok(())
     }
 
     pub fn n_genomes(&self) -> usize {
