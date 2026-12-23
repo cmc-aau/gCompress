@@ -41,7 +41,8 @@ gcompress append mine.gcz --ranks kingdom,phylum,genus,species,strain
 ```
 
 Each becomes a column that holds the name at that place in the lineage. Names of ranks consist of letters, digits and
-`_`.
+`_`. A prefix such as `g__` is left out of the column, and the column is empty where a lineage is shorter. `info` shows the names
+of the ranks under `Metadata`.
 
 ## Representatives
 

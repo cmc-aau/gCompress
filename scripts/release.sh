@@ -1,6 +1,6 @@
 #!/bin/bash
-# The files of a release: one .tar.gz per platform with the binary, its licences, the README, the usage
-# guide and shell completions, and SHA256SUMS over them. Made on Linux for all platforms.
+# The files of a release: one .tar.gz per platform with the binary, its licences, the README and shell
+# completions, and SHA256SUMS over them. Made on Linux for all platforms.
 #   scripts/release.sh OUT_DIR
 # Needs rustup, cargo-about, zig and cargo-zigbuild (conda-forge has the last two), and once:
 #   rustup target add x86_64-apple-darwin aarch64-apple-darwin aarch64-unknown-linux-gnu
@@ -56,8 +56,7 @@ for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin 
   mkdir -p "$work/$name/completions"
   # links to files that are not in the package go to the repository
   web=https://github.com/cmc-aau/gCompress/blob/v$version
-  sed -E -e 's#\]\(gcompress/README\.md#](USAGE.md#; s#\]\(gcompress/THIRD_PARTY#](THIRD_PARTY#' -e "s#\]\((docs|gcompress)/#]($web/\1/#g" ../README.md > "$work/$name/README.md"
-  sed -E -e 's#\]\(\.\./README\.md#](README.md#' -e "s#\]\(\.\./docs/#]($web/docs/#g; s#\]\(python/#]($web/gcompress/python/#g" README.md > "$work/$name/USAGE.md"
+  sed -E -e 's#\]\(gcompress/THIRD_PARTY#](THIRD_PARTY#' -e "s#\]\((docs|gcompress)/#]($web/\1/#g" ../README.md > "$work/$name/README.md"
   cp "$target/$t/release/gcompress" THIRD_PARTY_LICENSES.txt ../LICENSE ../CHANGELOG.md "$work/$name/"
   # the completions are the same for every platform; the first binary built runs here
   [ $t = x86_64-unknown-linux-gnu ] && native="$work/$name/gcompress"

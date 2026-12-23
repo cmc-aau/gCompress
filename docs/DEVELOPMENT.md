@@ -44,7 +44,10 @@ cargo clippy --release --all-targets
 * `tests/format.rs` pins the format: `tests/data/fixture.gcz`, made by an earlier build, must still
   decode to the MD5s in `tests/data/fixture.tsv`. After a deliberate format change, make it again
   with `tests/data/make_fixture.sh` and record the new digests as that script says.
-* The Python module's tests are described in [its README](../gcompress/python/README.md).
+* `gcompress/python/tests/test_gcompress.py ARCHIVE GCOMPRESS_BINARY` checks the Python module against the command
+  line on any archive; without arguments it uses the crate's format fixture. From the crate,
+  `GCOMPRESS_PYTHON=$VIRTUAL_ENV/bin/python cargo test --release --test python` runs it. Without `GCOMPRESS_PYTHON` that
+  test only says that it is skipped.
 * `gcompress codec-bench LIST` codes a list of FASTA files as one pack and prints size, speed and a bit budget.
 
 gCompress's own code is safe Rust (`#![deny(unsafe_code)]`) except a few marked places: a cache
@@ -67,10 +70,12 @@ make commands      # after a change of the command line: writes the command refe
 GitHub Pages serves the branch `gh_pages`, which holds only the built site. Publish after merging a change to `docs/src/`,
 `CHANGELOG.md` (it is a page of the site) or the command line.
 
+Users' documentation belongs there. The `README.md` files only introduce gCompress and point to it.
+
 ## Releases
 
 `scripts/release.sh OUT_DIR` makes the packages of a release for Linux and macOS, on x86-64 and 64-bit ARM, from
 Linux. The Linux binaries need glibc 2.17 or later (any distribution since 2014), the macOS ones macOS 11 or
-later. The install section of the front `README.md`, which now says to build from
+later. The documentation's page on installing (`docs/src/getting_started/installing.md`), which now says to build from
 source, then needs the download and conda commands. `conda/meta.yaml` says what to fill in before the Bioconda recipe is submitted. Neither has been published
 yet.

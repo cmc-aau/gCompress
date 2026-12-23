@@ -33,6 +33,20 @@ Genes must have been called on the genome as it is stored. Every contig, start a
 content of each gene. If the genes of any genome do not fit, nothing is written, and `--refused FILE` lists them all
 with the reason. `--skip-refused` stores the others.
 
+If genes are given to `build` and refused, the new archive is kept without them as `NAME.without-genes.gcz`, and an archive that was
+at the output path is left as it was. Correct the genes, and add them with `genes add`. With `append --genes`, the genomes are
+added and the genes are not.
+
+### Translation tables
+
+Proteins are translated with [NCBI's genetic codes](https://www.ncbi.nlm.nih.gov/Taxonomy/Utils/wprintgc.cgi), tables 1–6, 9–16
+and 21–33. The table must be stated, by the GFF file as Prodigal does, or by the third column.
+
+Prodigal 2.6.3 has three tables wrong: TGA is W in its table 10 (NCBI: C), TAG is a stop in its table 16 (NCBI: L), and its table 24
+reads AGA and AGG as R (NCBI: S and K) and TGA as a stop (NCBI: W). For tables 10 and 16, a GFF file is stored with a warning, and
+Prodigal's protein file is refused. Its genes of table 24 are refused. GFF files of
+versions before 2.6.3 are stored with a warning, as a few proteins of genes cut off at their start may differ.
+
 ## Extracting genes
 
 ```bash
@@ -50,7 +64,11 @@ They are Prodigal's files byte for byte, with two differences:
 * The scores are left out, unless the set was created with `--gene-scores`. Keeping them takes four times the space.
 
 `list --columns accession,genes` shows the number of genes of each genome, and `genes` is a column for `--where` and
-SQL.
+SQL. Genomes without genes are skipped and counted; `--require-genes` makes that an error. `--set NAME` picks a gene set if the
+archive has several.
+
+With `-c`, several genomes follow each other in one stream. Names of genes are unique only within a genome (`contig_1_1` may be in
+many), so use `--tar` or `--tag-headers` to keep them apart.
 
 ## Removing genes
 

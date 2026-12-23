@@ -27,11 +27,22 @@ costs the genomes of one pack, not the archive. `verify` lists all of them, and 
 gcompress extract collection.gcz --all -O out/ --keep-going --damaged lost.tsv
 ```
 
-## What gCompress does to keep files safe
+The file of `--damaged` has the columns accession, pack, what is lost (`genome`, or `genes` and the set) and the problem.
 
-* `build`, `subset` and `compact` write under a temporary name, and rename the archive when it is complete.
-* `append` and the other changes only add to the end of an archive, and sync the data to disk before the new catalogue
-  counts.
-* Every genome is taken apart and put together again before it is stored in parts. If that does not give the same bytes,
-  the file is stored as it is.
-* Lengths and positions in an archive are never trusted, so a damaged or hand-made archive gives an error, not a crash.
+## How files are kept safe
+
+**New archives.** `build`, `subset` and `compact` write to `OUTPUT.tmp`, and rename it when it is complete. A failed build leaves no
+partial archive, and never damages an earlier one. The temporary file is locked, so a second build to the same output stops at once.
+One left behind by a build that was killed is replaced only with `--force`.
+
+**Changes.** `append` and the other commands that change an archive lock it, and only add to its end. The data is on disk before the
+new catalogue counts, so not even a power loss leaves a catalogue without its data. While a change runs, a small file
+`ARCHIVE.appending` beside the archive says where its previous state ends, so that others can go on reading it.
+
+**Stopping.** Ctrl-C and SIGTERM remove temporary files. Only SIGKILL leaves them.
+
+**Contents.** Every genome is taken apart and put together again before it is stored in parts. If that does not give the same bytes,
+the file is stored as it is.
+
+**Reading.** Lengths and positions in an archive are never trusted, so a damaged or hand-made archive gives an error, not a crash.
+Names of genomes become names of files, so those with `/`, `\`, spaces or control characters are refused.

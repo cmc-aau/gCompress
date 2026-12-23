@@ -605,7 +605,7 @@ Two quality-of-life items from the review. Neither changes the format or the dec
 ### 15.1 `gcompress info`
 
 One screen about an archive, computed from the catalogue alone; no pack is read. On R232 it takes 0.44 s and 231 MB,
-which is the cost of opening the catalogue. The README shows the output.
+which is the cost of opening the catalogue. The documentation shows the output.
 
 | Line | Source |
 |---|---|
@@ -2263,7 +2263,7 @@ the time is that of reading the files. So an order made
 from the genomes themselves stands in for a taxonomy at a cost of 3 to 6% in size. The pack size matters more than it
 does with a taxonomy: one group of mixed genomes is cut into six packs of 2 Gbp, each built on one thread and read from
 its start, where the same genomes by taxonomy make many small packs. `build` therefore says so when no genome has a
-taxonomy and no order is given, and the README recommends `order` with `--max-pack-bases 250000000`. Choosing a
+taxonomy and no order is given, and the documentation recommends `order` with `--max-pack-bases 250000000`. Choosing a
 smaller pack size by itself for such input was left out: it would change what an unchanged command line builds.
 
 **Options of `order`.** `--min-species` and `--min-species-bases` are `--min-group` and `--min-group-bases`: `order`

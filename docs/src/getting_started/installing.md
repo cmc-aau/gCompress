@@ -36,6 +36,8 @@ Check the installation:
 gcompress --version
 ```
 
+`--no-default-features --features cli` leaves out SQLite, and with it `--where`, `--sql` and `sql`.
+
 ## Tab completion
 
 `gcompress completions` prints a completion script for `bash`, `zsh`, `fish`, `elvish` or `powershell`:
@@ -44,12 +46,13 @@ gcompress --version
 gcompress completions bash > ~/.local/share/bash-completion/completions/gcompress
 ```
 
-## Python module
+## Libraries
 
-The [Python module](../using/python.md) is built from the same repository, and needs the same Rust toolchain:
+Programs can read archives through a [Python module or a Rust crate](../library/overview.md). The Python module is
+installed on its own, and needs the same Rust toolchain:
 
 ```bash
-pip install ./gcompress/python      # from the top of the repository
+pip install "gcompress @ git+https://github.com/cmc-aau/gCompress.git#subdirectory=gcompress/python"
 ```
 
 ## Hardware

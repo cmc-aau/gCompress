@@ -1163,7 +1163,7 @@ fn table_types_and_rows_of_removed_genomes() {
 }
 
 /// `gc_cont=` values blanked: gCompress writes each gene's own GC where Prodigal writes that of
-/// a window two bases off on the minus strand (README, genes).
+/// a window two bases off on the minus strand (see "Extracting genes" in the documentation).
 fn mask_gc(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;

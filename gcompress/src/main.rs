@@ -1239,9 +1239,6 @@ fn select(ar: &Arc<Archive>, sel: &Selection, default_all: bool) -> Result<(Vec<
     let mut missing = Vec::new();
     if let Some(q) = &sel.sql {
         let rows = sql_accessions(ar, q)?;
-        if rows.is_empty() {
-            warn!("The query returned no genomes{}.", no_match_hint(q, ar));
-        }
         // a first column of something else than accessions is a mistake, not a list of misses
         let (found, not_found) = ar.resolve_accessions(rows.iter().map(|s| s.as_str()).filter(|s| !s.trim().is_empty()));
         if found.is_empty() && !not_found.is_empty() {
@@ -1288,7 +1285,11 @@ fn no_match_hint(sql: &str, ar: &Archive) -> String {
 #[cfg(feature = "sql")]
 fn sql_accessions(ar: &Arc<Archive>, query: &str) -> Result<Vec<String>> {
     let view = Arc::new(GenomeView::new(Arc::clone(ar))?);
-    gcompress::sql::Sql::open(view, None)?.first_column(query).context("--sql")
+    let rows = gcompress::sql::Sql::open(view, None)?.first_column(query).context("--sql")?;
+    if rows.is_empty() {
+        warn!("The query returned no genomes{}.", no_match_hint(query, ar));
+    }
+    Ok(rows)
 }
 
 #[cfg(not(feature = "sql"))]

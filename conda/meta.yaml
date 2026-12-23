@@ -41,7 +41,7 @@ about:
     by taxon or one genome at a time. Every FASTA file is restored byte for byte. It was developed on
     the genomes of the GTDB and works on any collection of assemblies, with any taxonomy or none.
   dev_url: https://github.com/cmc-aau/gCompress
-  doc_url: https://github.com/cmc-aau/gCompress/blob/v{{ version }}/gcompress/README.md
+  doc_url: https://cmc-aau.github.io/gCompress/
 
 extra:
   additional-platforms:

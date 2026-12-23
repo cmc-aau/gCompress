@@ -1,7 +1,8 @@
 """Read-only access to gCompress archives of genome assemblies.
 
 Type hints of the compiled module, for editors and type checkers. What each call does is in the
-module's own help (`help(gcompress.Archive)`) and in the README.
+module's own help (`help(gcompress.Archive)`) and in the documentation:
+https://cmc-aau.github.io/gCompress/library/python.html
 """
 
 from os import PathLike

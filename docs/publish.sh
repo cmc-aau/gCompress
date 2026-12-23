@@ -4,6 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+rm -rf build/html                          # pages that were moved or removed must not stay on the site
 make html
 touch build/html/.nojekyll                  # GitHub must not leave out _static
 rm -rf build/html/.doctrees build/html/.buildinfo build/html/.buildinfo.bak
