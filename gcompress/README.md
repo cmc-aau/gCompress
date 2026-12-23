@@ -4,7 +4,7 @@ This guide covers every command. For installing gCompress and a first archive, s
 [quick start](../README.md#quick-start). `gcompress COMMAND --help` lists all options of a command.
 
 - [Commands by example](#commands-by-example)
-- [Selecting genomes](#selecting-genomes), [removing and restoring](#removing-and-restoring-genomes),
+- [Selecting genomes](#selecting-genomes), [names, taxonomy and ranks](#names-taxonomy-and-ranks), [removing and restoring](#removing-and-restoring-genomes),
   [output files](#output-files), [updating the taxonomy](#updating-the-taxonomy)
 - [Logging and progress](#logging-and-progress), [tables](#tables), [metadata](#metadata)
 - [Metadata tables and SQL](#metadata-tables-and-sql), [genes](#genes)
@@ -17,9 +17,10 @@ This guide covers every command. For installing gCompress and a first archive, s
 ## Commands by example
 
 ```bash
-# genomes.tsv: accession <TAB> path/to/genome.fna[.gz] <TAB> GTDB taxonomy [<TAB> genome size bp]; a header row is skipped
-# recommended: order species by the GTDB tree and genomes of big species by MinHash similarity
-gcompress order -g genomes.tsv -o order.txt --tree bac120_r232.tree.gz --tree ar53_r232.tree.gz \
+# genomes.tsv: accession <TAB> path/to/genome.fna[.gz] <TAB> taxonomy [<TAB> genome size bp]; a header row is skipped
+# the examples are of GTDB; see "Names, taxonomy and ranks" below for other collections
+# recommended: order species by the GTDB trees and genomes of big species by MinHash similarity
+gcompress order -g genomes.tsv -o order.txt --tree bac120.tree --tree ar53.tree \
     --min-species-bases 2000000000
 gcompress -t 48 build -g genomes.tsv --order order.txt -o gtdb.gcz --verify   # --verify: decode each pack after encoding it
 gcompress build -g genomes.tsv --order order.txt --representatives reps.txt -o gtdb.gcz   # representatives at the front of their packs
@@ -51,7 +52,8 @@ gcompress extract gtdb.gcz --list accessions.txt -O out/ --verify
 gcompress extract gtdb.gcz --all --null                        # decode throughput test
 
 # tables of per-genome metadata (see "Metadata tables and SQL" below); the user names each table
-gcompress build -g genomes.tsv -o gtdb.gcz --table metadata=bac120_metadata_r232.tsv.gz,ar53_metadata_r232.tsv.gz
+# (GTDB's metadata files name genomes RS_GCF_... and GB_GCA_...: take the prefix off first, see "Names, taxonomy and ranks")
+gcompress build -g genomes.tsv -o gtdb.gcz --table metadata=bac120_metadata.tsv,ar53_metadata.tsv
 gcompress table add gtdb.gcz checkm checkm.csv --key genome_id  # add another table, keyed by its genome_id column
 gcompress table schema gtdb.gcz metadata --summary             # columns, types, missing values, ranges
 gcompress extract gtdb.gcz --taxon g__Escherichia -O out/ \
@@ -74,8 +76,9 @@ gcompress list  gtdb.gcz --genome GCF_000005845.2 --contigs    # accession, sequ
 gcompress extract gtdb.gcz --region GCF_000005845.2:NC_000913.3:1000001-1001000   # part of a contig, as FASTA
 gcompress extract gtdb.gcz --region GCF_000005845.2:NC_000913.3 --regions more.txt --tag-headers
 gcompress taxa  gtdb.gcz -r g                                  # genomes and packs per genus
-gcompress taxa  gtdb.gcz -r species --taxon f__Enterobacteriaceae   # of one family; ranks go by letter or name
-gcompress extract gtdb.gcz --representatives --taxon g__Escherichia -O out/   # only the species representatives
+gcompress taxa  gtdb.gcz -r species --taxon f__Enterobacteriaceae   # of one family; a rank by its letter, its name or its place
+gcompress build -g genomes.tsv -o mine.gcz --ranks kingdom,phylum,genus,species   # name the ranks of lineages without d__ ... s__
+gcompress extract gtdb.gcz --representatives --taxon g__Escherichia -O out/   # only the representative genomes
 gcompress append gtdb.gcz --representatives reps.txt           # tell an archive which genomes these are
 gcompress stats gtdb.gcz                                       # key/value lines: sizes per stream, tables, genes, unused space, full parameters
 gcompress verify gtdb.gcz                                      # decode everything, check MD5s
@@ -88,12 +91,13 @@ gcompress completions bash > ~/.local/share/bash-completion/completions/gcompres
 ### Selecting genomes
 
 Taxon queries match one rank exactly (`g__Escherichia`, `s__Escherichia coli`) or a `;`-separated
-prefix of the full taxonomy string. Accessions may carry GTDB's `RS_`/`GB_` prefixes.
+prefix of the full taxonomy string. An accession is asked for as the archive has it: only spaces
+around it are ignored.
 A requested accession that is missing, or a taxon with no genomes, gives a warning and exit code 1;
 whatever else was selected is still extracted. The warning says what may have been meant: the
 taxon in another case, with its rank prefix or a GTDB suffix (`s__Helicobacter pylori_C` for
-`s__Helicobacter pylori`), or a few letters away; the accession with another version or as its
-GenBank/RefSeq twin. Ten missing accessions are named, and a count stands for the rest. A `--sql`
+`s__Helicobacter pylori`), or a few letters away; the accession with another version, as its
+GenBank/RefSeq twin, or without a leading `RS_` or `GB_`. Ten missing accessions are named, and a count stands for the rest. A `--sql`
 query none of whose first-column values is an accession is an error. List files (`--list`, `--remove`, `--order`) hold
 one accession per line in the first tab-separated column; blank lines, lines starting with `#`
 and a header row whose first column is `accession` are skipped. `--list` and `--regions` also read a
@@ -127,12 +131,63 @@ has files gets a warning, as files of the same names are replaced. `--skip-exist
 them instead and extracts only the genomes whose files (all those `--files` asks for) are not
 all there, which resumes a stopped extract; a pack with nothing to write is not decoded.
 
+### Names, taxonomy and ranks
+
+gCompress was developed on the GTDB, and its examples are of the GTDB, but nothing in it is specific to
+the GTDB.
+
+**Names.** A genome is known by the name in the first column of the genome table (`GCF_000005845.2`,
+`sample7`, `mouse-gut.bin.12`), and that name is stored as it is given. Every other file must use
+the same name: `--order`, `--representatives`, `--list` and `--remove` files, tables, genes tables and
+the leaves of trees. GTDB writes accessions as `RS_GCF_...` and `GB_GCA_...` in its taxonomy, metadata
+and tree files. gCompress does not take the prefix off, so do that first, or keep it everywhere:
+
+```bash
+gunzip -c bac120_metadata_r232.tsv.gz | sed -E 's/^(RS|GB)_//' > bac120_metadata.tsv   # taxonomy files alike
+gunzip -c bac120_r232.tree.gz | sed -E 's/(RS|GB)_(GC[AF]_)/\2/g' > bac120.tree
+```
+
+Where an accession is not found and would be without its prefix, the warning or error says so.
+
+**Taxonomy.** The third column is a lineage, its names separated by `;`, from the widest group to the
+narrowest: `d__Bacteria;p__Pseudomonadota;...;s__Escherichia coli` as GTDB writes it, or
+`Bacteria;Bacillota;Bacillus;Bacillus subtilis`, or anything else. It may be empty. `--taxon` matches
+any one name exactly, or a lineage from its start. Genomes with the same lineage are packed together
+and small groups are pooled with their neighbours in lineage order, so a good lineage is what makes an
+archive small. For genomes without a taxonomy, [`order`](#query-speed-and-pack-order) does that work
+(see [the quick start](../README.md#other-collections) for what it gains).
+
+**Ranks.** For lineages written with GTDB's prefixes, `list --columns`, `--where` and `sql` have the
+columns `domain`, `phylum`, `class`, `order`, `family`, `genus` and `species`, each holding the name
+written with `d__` to `s__`, without the prefix. For other lineages, name the ranks:
+
+```bash
+gcompress build -g genomes.tsv -o mine.gcz --ranks kingdom,phylum,genus,species
+gcompress list mine.gcz --where "genus = 'Bacillus'" --columns accession,species
+gcompress append mine.gcz --ranks kingdom,phylum,genus,species,strain    # name them anew, later
+```
+
+Each name becomes a column that holds the name at that place of a genome's lineage (the first name is
+the kingdom here), without a prefix if it has one, and empty where the lineage is shorter. The names are
+letters, digits and `_`, and `info` shows them as the metadata value `ranks`.
+
+`taxa` lists the last name of every lineage with its genomes and packs. `taxa -r` takes a rank the
+archive names, a prefix its lineages are written with (`-r g`; `domain` to `species` stand for `d` to
+`s`), or a place in the lineage counted from 1 (`-r 2`). An unknown rank is answered with those the
+archive has.
+
+**Representatives.** `--representatives FILE` marks any genomes you choose: GTDB's species
+representatives, type strains, one genome of each cluster. They are stored at the front of their packs
+and selected with `--representatives`
+([query speed and pack order](#query-speed-and-pack-order)). The column that says so is `representative`;
+`--representative-column type_strain` of `build` or `append` gives it another name.
+
 ### Updating the taxonomy
 
 `append -g` gives the genomes already in the archive the taxonomy of the table. An empty taxonomy
 field changes nothing: the genome keeps the taxonomy stored, as does a removed genome that comes
 back. A table that would change more than half of the genomes it shares with the archive gets a
-warning with an example, as when it holds species names instead of full GTDB strings.
+warning with an example, as when it holds species names instead of full lineages.
 
 `append --dry-run` plans the update and stops. It prints one tab-separated line per genome:
 `add` with its taxonomy, the pack it would go to and that pack's reference pack; `restore` with
@@ -171,15 +226,15 @@ print a tab-separated table with a header row (`--no-header` leaves it out):
 
 | Column | Contents |
 |---|---|
-| `accession` | as in the genome table, without `RS_`/`GB_` |
+| `accession` | as in the genome table |
 | `pack`, `index` | the pack that holds the genome and its position in it |
 | `fasta_bytes` | size of the FASTA file, decompressed |
 | `contigs`, `bases` | number of records and of residues |
 | `md5` | MD5 of the FASTA file as it was added (decompressed), as `md5sum` prints it |
 | `verbatim` | `yes` for a file that is not regular FASTA, or has CRLF line ends, and is stored as it is |
-| `species_representative` | `yes` for a species representative; empty if the archive was not told which these are |
-| `taxonomy` | the full GTDB string |
-| `domain` ... `species` | one rank, without its `d__` ... `s__` prefix |
+| `representative` | `yes` for a representative genome; empty if the archive was not told which these are. `--representative-column` gives it another name |
+| `taxonomy` | the lineage, as given |
+| `domain` ... `species` | one rank, without its `d__` ... `s__` prefix; in an archive that names its ranks (`build --ranks`), those instead |
 
 `--long` is `--columns accession,pack,fasta_bytes,contigs,bases,taxonomy`. `list --contigs` and
 `stats --packs` print header rows too.
@@ -208,7 +263,8 @@ gcompress table schema gtdb.gcz [NAME | genomes] [--summary]   # also `table lis
 - A table is read from TSV, or CSV when the file name says so (`.csv`, `.csv.gz`), plain, gzip
   or zstd. Several files are stacked by column name, so GTDB's bacterial and archaeal files
   become one table. One row per genome, keyed by the column `--key` names (default `accession`,
-  else the first column); `RS_`/`GB_` prefixes are dropped. Rows for genomes not in the archive
+  else the first column), which must hold the accessions as the archive has them
+  ([names](#names-taxonomy-and-ranks)). Rows for genomes not in the archive
   are left out with a warning; duplicate keys are an error. Rows are stored in the catalogue's
   order of genomes, whatever the file's, which makes R232's metadata 22% smaller than in GTDB's
   order; `table export` writes them in that order.
@@ -376,15 +432,16 @@ sequence before it in the pack has to be decoded either way, and only the output
 
 A genome is decoded by decoding its pack from the start up to the genome's end, so genomes at the
 front of a pack are the fastest to fetch, and a query for several genomes of a pack stops at the
-last of them. `build --representatives FILE` (and `append`) takes the accessions of the species
-representatives and puts them at the front of their packs: the representative leads a pack of
-its own species, and all the representatives of a pooled pack come before its other genomes.
-GTDB lists the representatives in its metadata files (`gtdb_representative`).
+last of them. `build --representatives FILE` (and `append`) takes the accessions of the
+representative genomes and puts them at the front of their packs: a representative leads the pack of
+its own taxon, and all the representatives of a pooled pack come before its other genomes.
+Which genomes these are is up to you. GTDB lists its species representatives in its metadata files
+(`gtdb_representative`).
 
 The archive also remembers which genomes these are: `--representatives` (or `--reps`), without a
 file, selects them in `extract`, `list`, `subset` and `taxa`, alone or among the genomes selected
-otherwise, and the column `species_representative` holds them for `--where`, `sql` and `list
---columns`. `append --representatives FILE` replaces the list, so FILE names the representatives
+otherwise, and the column `representative` holds them for `--where`, `sql` and `list
+--columns` (`--representative-column NAME` of `build` or `append` names it otherwise). `append --representatives FILE` replaces the list, so FILE names the representatives
 of the whole archive, not only the new ones; without new genomes it only marks them, which is
 how an older archive learns them. An archive with this list has catalogue version 6, which
 earlier builds of gCompress refuse.

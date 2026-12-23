@@ -35,10 +35,11 @@ about:
   license_file:
     - LICENSE
     - gcompress/THIRD_PARTY_LICENSES.txt
-  summary: Compressed, taxonomy-aware archives of GTDB genome assemblies
+  summary: Compressed, taxonomy-aware archives of genome assemblies
   description: |
     gCompress stores genome assemblies in one compressed archive that can be read back as a whole,
-    by GTDB taxon or one genome at a time. Every FASTA file is restored byte for byte.
+    by taxon or one genome at a time. Every FASTA file is restored byte for byte. It was developed on
+    the genomes of the GTDB and works on any collection of assemblies, with any taxonomy or none.
   dev_url: https://github.com/cmc-aau/gCompress
   doc_url: https://github.com/cmc-aau/gCompress/blob/v{{ version }}/gcompress/README.md
 

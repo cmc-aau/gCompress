@@ -196,7 +196,7 @@ fn empty_matches_list_comments_and_noop_append() {
 
     // B9
     let list = d.join("list.txt");
-    std::fs::write(&list, "# accession\tnote\n\nRS_GCF_000000001.1\tfirst\n  # indented comment\nGCF_000000004.1\n").unwrap();
+    std::fs::write(&list, "# accession\tnote\n\n GCF_000000001.1\tfirst\n  # indented comment\nGCF_000000004.1\n").unwrap();
     assert_eq!(ok(&["list", archive, "--list", list.to_str().unwrap()]), b"GCF_000000001.1\nGCF_000000004.1\n");
 
     // B11: nothing new, an unknown removal and a comment: the file must not change
@@ -527,7 +527,7 @@ fn contigs_and_regions() {
         let regions = [
             format!("{last}:ctg2"),
             "GCF_000000003.1:ctg1:1-1".to_string(),
-            "RS_GCF_000000003.1:ctg1:24990-25000".to_string(),
+            "GCF_000000003.1:ctg1:24990-25000".to_string(),
             "GCF_000000003.1:ctg1:101-350".to_string(),
             "GCF_000000100.1:c:1".to_string(),
             "GCF_000000100.1:c:1:25-125".to_string(),
@@ -607,7 +607,7 @@ fn representatives_lead_their_packs() {
     let p = |name: &str| d.join(name).to_str().unwrap().to_string();
     let expected = write_genomes(d, 0..9, "genomes.tsv");
     // one representative per species (genome i has species i % 3), none of them the first by accession
-    std::fs::write(p("reps.txt"), "# accession\tspecies\nGCF_000000006.1\talpha\nRS_GCF_000000004.1\tbeta\nGCF_000000005.1\tdelta\nGCF_000000099.1\tnot in the table\n").unwrap();
+    std::fs::write(p("reps.txt"), "# accession\tspecies\nGCF_000000006.1\talpha\nGCF_000000004.1\tbeta\nGCF_000000005.1\tdelta\nGCF_000000099.1\tnot in the table\n").unwrap();
     let order = |archive: &str| -> Vec<(String, String)> {
         String::from_utf8(ok(&["list", archive, "--long", "--no-header"])).unwrap().lines().map(|l| l.split('\t').collect::<Vec<_>>()).map(|f| (f[1].to_string(), f[0][10..13].to_string())).collect()
     };
@@ -836,13 +836,13 @@ fn tables_where_sql_and_their_lifecycle() {
     let d = dir.path();
     write_genomes(d, 0..12, "genomes.tsv");
     let p = |n: &str| d.join(n).to_str().unwrap().to_string();
-    // a table with GTDB's prefixes, every type, missing values, and a row for a genome not in the archive
+    // a table with every type, missing values, and a row for a genome not in the archive
     let mut meta = String::from("accession\tcompleteness\tcontamination\tcountry\trep\tdate\tgenus\n");
     for i in 0..12 {
         let country = ["Denmark", "Spain", "none", "Denmark: Aarhus"][i % 4];
-        meta.push_str(&format!("RS_GCF_{i:09}.1\t{}\t{}\t{country}\t{}\t2020-01-{:02}\tX{}\n", 90 + i, i % 3, if i % 4 == 0 { "t" } else { "f" }, i + 1, i % 2));
+        meta.push_str(&format!("GCF_{i:09}.1\t{}\t{}\t{country}\t{}\t2020-01-{:02}\tX{}\n", 90 + i, i % 3, if i % 4 == 0 { "t" } else { "f" }, i + 1, i % 2));
     }
-    meta.push_str("GB_GCA_999999999.1\t50\t9\tFrance\tf\t2020-02-01\tX0\n");
+    meta.push_str("GCA_999999999.1\t50\t9\tFrance\tf\t2020-02-01\tX0\n");
     std::fs::write(d.join("meta.tsv"), &meta).unwrap();
     let (a, plain) = (p("a.gcz"), p("plain.gcz"));
     ok(&["build", "-g", &p("genomes.tsv"), "-o", &plain, "-q"]);
@@ -880,7 +880,7 @@ fn tables_where_sql_and_their_lifecycle() {
     assert_eq!(sorted(text_of(&["list", &a, "--sql", "SELECT accession FROM metadata ORDER BY completeness DESC LIMIT 2"])), ["GCF_000000010.1", "GCF_000000011.1"]);
     let mut child =
         Command::new(env!("CARGO_BIN_EXE_gcompress")).args(["list", &a, "--list", "-", "--where", "rep"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
-    std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"GCF_000000004.1\nRS_GCF_000000005.1\n").unwrap();
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"GCF_000000004.1\nGCF_000000005.1\n").unwrap();
     assert_eq!(String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap(), "GCF_000000004.1\n");
     let none = gcompress(&["list", &a, "--where", "completeness > 1000"]);
     assert!(none.status.code() == Some(1) && none.stdout.is_empty() && String::from_utf8_lossy(&none.stderr).contains("No genomes match"));
@@ -2063,7 +2063,7 @@ fn representatives_are_marked_and_selected() {
     let p = |n: &str| d.join(n).to_str().unwrap().to_string();
     let genomes = write_genomes(d, 0..6, "g.tsv");
     let acc = |i: usize| format!("GCF_{i:09}.1");
-    let list = |f: &str, ids: &[usize]| std::fs::write(p(f), ids.iter().map(|&i| format!("RS_{}\n", acc(i))).collect::<String>()).unwrap();
+    let list = |f: &str, ids: &[usize]| std::fs::write(p(f), ids.iter().map(|&i| format!("{}\n", acc(i))).collect::<String>()).unwrap();
     let listed = |file: &str, more: &[&str]| -> Vec<usize> {
         let mut v: Vec<usize> = text_of(&[&["list", file, "-q"], more].concat()).lines().map(|l| l[4..13].parse().unwrap()).collect();
         v.sort();
@@ -2074,7 +2074,7 @@ fn representatives_are_marked_and_selected() {
     // not said: an error that tells how, and a column with nothing in it
     fails(&["list", &a, "--representatives"], "does not say which genomes are representatives");
     fails(&["extract", &a, "--reps", "--null"], "append ARCHIVE --representatives FILE");
-    assert_eq!(text_of(&["sql", &a, "--no-header", "SELECT count(species_representative) FROM genomes"]), "0\n");
+    assert_eq!(text_of(&["sql", &a, "--no-header", "SELECT count(representative) FROM genomes"]), "0\n");
     std::fs::write(p("m.tsv"), format!("accession\tgtdb_representative\n{}\tt\n{}\tf\n", acc(0), acc(1))).unwrap();
     ok(&["table", "add", &a, "metadata", &p("m.tsv"), "-q"]);
     fails(&["list", &a, "--representatives"], "--where gtdb_representative");
@@ -2093,10 +2093,10 @@ fn representatives_are_marked_and_selected() {
     assert_eq!(listed(&a, &["--reps", "--taxon", "s__G1 beta"]), [1]);
     assert_eq!(listed(&a, &["--reps", "--genome", &format!("{},{}", acc(2), acc(5))]), [2]);
     assert_eq!(listed(&a, &["--reps", "--where", "accession > 'GCF_000000000.1'"]), [1, 2]);
-    assert_eq!(listed(&a, &["--where", "species_representative AND domain = 'Archaea'"]), [2]);
-    assert_eq!(text_of(&["list", &a, "--columns", "accession,species_representative", "--no-header", "--genome", &acc(0), "--genome", &acc(3)]), format!("{}\tyes\n{}\tno\n", acc(0), acc(3)));
-    assert!(text_of(&["info", &a]).contains("3 species representatives"));
-    assert!(text_of(&["table", "schema", &a, "genomes"]).contains("species_representative\tboolean\tcatalogue"));
+    assert_eq!(listed(&a, &["--where", "representative AND domain = 'Archaea'"]), [2]);
+    assert_eq!(text_of(&["list", &a, "--columns", "accession,representative", "--no-header", "--genome", &acc(0), "--genome", &acc(3)]), format!("{}\tyes\n{}\tno\n", acc(0), acc(3)));
+    assert!(text_of(&["info", &a]).contains("3 representative genomes"));
+    assert!(text_of(&["table", "schema", &a, "genomes"]).contains("representative\tboolean\tcatalogue"));
     let got = untar(&ok(&["extract", &a, "--reps", "--tar", "-q"]));
     assert!(got.len() == 3 && got.values().all(|f| genomes.values().any(|g| g == f)));
 
@@ -2146,7 +2146,7 @@ fn outside_review() {
     let acc = |i: usize| format!("GCF_{i:09}.1");
     std::fs::write(p("r.txt"), format!("{}\n", acc(0))).unwrap();
     ok(&["build", "-g", &p("g.tsv"), "-o", &a, "--representatives", &p("r.txt"), "-q"]);
-    let column = |i: usize| text_of(&["list", &a, "--genome", &acc(i), "--columns", "species_representative", "--no-header", "-q"]);
+    let column = |i: usize| text_of(&["list", &a, "--genome", &acc(i), "--columns", "representative", "--no-header", "-q"]);
     assert_eq!((column(0), column(3)), ("yes\n".into(), "no\n".into()));
 
     // new genomes in packs with a reference: the representatives lead
@@ -2155,7 +2155,7 @@ fn outside_review() {
     std::fs::write(p("r2.txt"), reps.join("\n")).unwrap();
     ok(&["append", &a, "-g", &p("g2.tsv"), "--representatives", &p("r2.txt"), "--verify", "-q"]);
     let mut packs: BTreeMap<String, Vec<(usize, bool)>> = BTreeMap::new();
-    for l in text_of(&["list", &a, "--all", "--columns", "pack,index,species_representative", "--no-header", "-q"]).lines() {
+    for l in text_of(&["list", &a, "--all", "--columns", "pack,index,representative", "--no-header", "-q"]).lines() {
         let f: Vec<&str> = l.split('\t').collect();
         packs.entry(f[0].into()).or_default().push((f[1].parse().unwrap(), f[2] == "yes"));
     }
@@ -2239,8 +2239,9 @@ fn outside_review() {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         std::fs::read_to_string(p("order.txt")).unwrap()
     };
-    let plain = format!("((RS_{}:1,RS_{}:1):1,RS_{}:1);", acc(2), acc(1), acc(0));
-    let quoted = plain.replace("RS_", "'RS_").replace(".1:", ".1':");
+    let plain = format!("(({}:1,{}:1):1,{}:1);", acc(2), acc(1), acc(0));
+    let quoted = plain.replace("GCF_", "'GCF_").replace(".1:", ".1':");
+    assert!(quoted.contains('\''));
     assert_eq!(order(&plain), order(&quoted));
     assert_ne!(order(&plain), order("(x:1,y:1);"));
 }
@@ -2483,7 +2484,7 @@ fn outside_review_two() {
     // a subset without representatives still says that it has none, once appended to as well
     let s = p("s.gcz");
     ok(&["subset", &a, "--genome", &format!("{},{}", acc(1), acc(2)), "-o", &s, "-q"]);
-    let marked = |s: &str| text_of(&["list", s, "--all", "--columns", "species_representative", "--no-header", "-q"]);
+    let marked = |s: &str| text_of(&["list", s, "--all", "--columns", "representative", "--no-header", "-q"]);
     assert_eq!(marked(&s), "no\nno\n");
     fails(&["list", &s, "--representatives"], "no genomes selected");
     ok(&["append", &s, "--meta", "a=b", "-q"]);
@@ -2596,7 +2597,7 @@ fn fourth_review() {
     std::fs::write(p("genes.tsv"), lines[..3].join("\n")).unwrap();
     std::fs::write(p("genes2.tsv"), lines[3..5].join("\n")).unwrap();
     std::fs::write(p("genes3.tsv"), lines[5]).unwrap();
-    std::fs::write(p("twice.tsv"), format!("{}\nRS_{}\n", lines[..3].join("\n"), lines[0])).unwrap();
+    std::fs::write(p("twice.tsv"), format!("{}\n {}\n", lines[..3].join("\n"), lines[0])).unwrap();
     let b = p("b.gcz");
     for dry in [&["--dry-run"][..], &[]] {
         let build = |genes: &str, profile: &str| [&["build", "-g", &p("g.tsv"), "-o", &b, "--genes", &format!("x={}", p(genes)), "--gene-profile", profile], dry].concat().iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -2629,8 +2630,8 @@ fn fourth_review() {
     std::fs::write(p("reps.txt"), acc(0)).unwrap();
     ok(&["build", "-g", &p("g.tsv"), "-o", &p("r.gcz"), "--representatives", &p("reps.txt"), "-q"]);
     ok(&["subset", &p("r.gcz"), "--genome", &acc(1), "-o", &p("r1.gcz"), "-q"]);
-    assert!(text_of(&["info", &p("r1.gcz")]).contains("no species representatives: the archive marks them"));
-    assert!(!text_of(&["info", &a]).contains("species representatives"));
+    assert!(text_of(&["info", &p("r1.gcz")]).contains("no representative genomes: the archive marks them"));
+    assert!(!text_of(&["info", &a]).contains("representative genomes"));
 
     // B81: a ##FASTA section whose last line has no newline; B80: lines longer than can be kept
     let fasta = String::from_utf8(genomes[&acc(0)].clone()).unwrap();
@@ -2669,4 +2670,150 @@ fn fourth_review() {
         assert!(all == sorted(budget, threads), "--max-memory {budget}, {threads} threads");
         ok(&["-t", threads, "--max-memory", budget, "verify", &c, "-q"]);
     }
+}
+
+/// gCompress is not tied to GTDB: accessions are kept as they are given (a leading `RS_` or
+/// `GB_` is part of the name), a taxonomy is any lineage or none, an archive may name its
+/// ranks and its column of representatives, and where an accession would be found without a
+/// prefix the message says so.
+#[test]
+fn collections_without_gtdb() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let files = write_genomes(d, 0..9, &p("gtdb.tsv"));
+    let data: Vec<&Vec<u8>> = files.values().collect();
+    let paths: Vec<String> = files.keys().map(|a| p(&format!("{a}.fna"))).collect();
+    let names = ["RS_7", "GB_sample-1", "mouse.gut.bin.12", "strainX", "iso_2", "iso_3", "bare1", "bare2", "later"];
+    let taxa = [
+        "Bacteria;Firmicutes;Bacillus;Bacillus subtilis",
+        "Bacteria;Firmicutes;Bacillus;Bacillus subtilis",
+        "Bacteria; Firmicutes ;Bacillus;Bacillus cereus",
+        "Bacteria;Proteobacteria;Vibrio",
+        "k__Fungi;p__Asco;g__Candida;sp__Candida x",
+        "k__Fungi;p__Asco;g__Candida;sp__Candida x",
+        "",
+        "",
+        "Bacteria;Firmicutes;Bacillus;Bacillus novel",
+    ];
+    let sorted = |text: String| -> Vec<String> {
+        let mut v: Vec<String> = text.lines().map(str::to_string).collect();
+        v.sort();
+        v
+    };
+    let row = |i: usize, taxonomy: &str| format!("{}\t{}\t{taxonomy}\n", names[i], paths[i]);
+    std::fs::write(p("g.tsv"), (0..8).map(|i| row(i, taxa[i])).collect::<String>()).unwrap();
+    let a = p("a.gcz");
+    let built = gcompress(&["build", "-g", &p("g.tsv"), "-o", &a]);
+    assert!(built.status.success() && !String::from_utf8_lossy(&built.stderr).contains("gcompress order"), "{}", String::from_utf8_lossy(&built.stderr));
+    ok(&["verify", &a, "-q"]);
+
+    // accessions: the names given, whole
+    let mut listed: Vec<String> = text_of(&["list", &a]).lines().map(str::to_string).collect();
+    listed.sort();
+    let mut want: Vec<&str> = names[..8].to_vec();
+    want.sort();
+    assert_eq!(listed, want);
+    assert_eq!(&ok(&["extract", &a, "--genome", "RS_7", "-c"]), data[0]);
+    assert_eq!(&ok(&["extract", &a, "--genome", " GB_sample-1 ", "-c"]), data[1]);
+    for (asked, meant) in [("7", None), ("RS_RS_7", Some("RS_7")), ("GB_strainX", Some("strainX"))] {
+        let out = gcompress(&["list", &a, "--genome", asked]);
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(!out.status.success() && err.contains(&format!("Accession not in the archive: {asked}")), "{err}");
+        assert_eq!(err.contains("did you mean"), meant.is_some(), "{err}");
+        assert!(meant.is_none_or(|m| err.contains(&format!("did you mean '{m}'"))), "{err}");
+    }
+    std::fs::write(p("list.txt"), "RS_strainX\nGB_iso_2\n").unwrap();
+    fails(&["list", &a, "--list", &p("list.txt")], "did you mean 'strainX'");
+
+    // taxa: the last name of each lineage, a place in it, or a prefix it is written with
+    let taxa_of = |args: &[&str]| -> Vec<(String, String)> {
+        text_of(&[&["taxa", &a][..], args].concat()).lines().skip(1).map(|l| { let f: Vec<&str> = l.split('\t').collect(); (f[0].to_string(), f[1].to_string()) }).collect()
+    };
+    let pairs = |v: &[(&str, &str)]| v.iter().map(|(x, y)| (x.to_string(), y.to_string())).collect::<Vec<_>>();
+    assert_eq!(taxa_of(&[]), pairs(&[("Bacillus cereus", "1"), ("Bacillus subtilis", "2"), ("Vibrio", "1"), ("sp__Candida x", "2")]));
+    assert_eq!(taxa_of(&["-r", "1"]), pairs(&[("Bacteria", "4"), ("k__Fungi", "2")]));
+    assert_eq!(taxa_of(&["-r", "4"]), pairs(&[("Bacillus cereus", "1"), ("Bacillus subtilis", "2"), ("sp__Candida x", "2")]));
+    assert_eq!(taxa_of(&["-r", "sp"]), pairs(&[("sp__Candida x", "2")]));
+    assert_eq!(taxa_of(&["-r", "genus", "--taxon", "k__Fungi"]), pairs(&[("g__Candida", "2")]));
+    fails(&["taxa", &a, "-r", "family"], "\"family\" is not a rank of this archive: it has the prefixes g, k, p, sp; a place in the lineage from 1 to 4");
+    fails(&["taxa", &a, "-r", "5"], "is not a rank of this archive");
+    assert_eq!(sorted(text_of(&["list", &a, "--taxon", "Bacillus"])), ["GB_sample-1", "RS_7", "mouse.gut.bin.12"]);
+    let info = text_of(&["info", &a]);
+    assert!(line(&info, "Genomes").contains("8 (Bacteria 4, Fungi 2, no taxonomy 2)"), "{info}");
+    assert!(line(&info, "Taxa").contains("1 with k__, 1 phylum, 1 genus, 1 with sp__"), "{info}");
+
+    // without names for the ranks, the columns domain to species hold what is written with d__ to s__
+    assert_eq!(text_of(&["sql", &a, "--no-header", "SELECT count(*), count(nullif(domain, '')), count(nullif(genus, '')), count(representative) FROM genomes"]), "8\t0\t2\t0\n");
+
+    // an archive that names its ranks and its column of representatives
+    std::fs::write(p("reps.txt"), "RS_7\niso_2\n").unwrap();
+    let b = p("b.gcz");
+    ok(&["build", "-g", &p("g.tsv"), "-o", &b, "-q", "--ranks", "kingdom, phylum,genus,species", "--representative-column", "type_strain", "--representatives", &p("reps.txt")]);
+    assert_eq!(
+        sorted(text_of(&["list", &b, "--columns", "accession,kingdom,phylum,genus,species,type_strain", "--no-header", "--genome", "RS_7", "--genome", "mouse.gut.bin.12", "--genome", "iso_3", "--genome", "strainX", "--genome", "bare1"])),
+        ["RS_7\tBacteria\tFirmicutes\tBacillus\tBacillus subtilis\tyes", "bare1\t\t\t\t\tno", "iso_3\tFungi\tAsco\tCandida\tCandida x\tno", "mouse.gut.bin.12\tBacteria\tFirmicutes\tBacillus\tBacillus cereus\tno", "strainX\tBacteria\tProteobacteria\tVibrio\t\tno"]
+    );
+    assert_eq!(sorted(text_of(&["list", &b, "--where", "genus = 'Bacillus' AND NOT type_strain"])), ["GB_sample-1", "mouse.gut.bin.12"]);
+    assert_eq!(sorted(text_of(&["list", &b, "--representatives"])), ["RS_7", "iso_2"]);
+    assert_eq!(text_of(&["sql", &b, "--no-header", "SELECT kingdom, count(*), sum(type_strain) FROM genomes GROUP BY 1 ORDER BY 1"]), "\t2\t0\nBacteria\t4\t1\nFungi\t2\t1\n");
+    let schema = text_of(&["table", "schema", &b, "genomes"]);
+    assert!(schema.contains("kingdom\ttext\tcatalogue") && schema.contains("type_strain\tboolean\tcatalogue") && !schema.contains("domain\t") && !schema.contains("\nrepresentative\t"), "{schema}");
+    let info = text_of(&["info", &b]);
+    assert!(info.contains("ranks = kingdom,phylum,genus,species") && line(&info, "Taxa").contains("kingdom 2, phylum 3, genus 3, species 3"), "{info}");
+    assert_eq!(text_of(&["taxa", &b, "-r", "Genus"]).lines().skip(1).map(|l| l.split('\t').next().unwrap().to_string()).collect::<Vec<_>>(), ["Bacillus", "Vibrio", "g__Candida"]);
+    let none = gcompress(&["list", &b, "--where", "species = 'sp__Candida x'"]);
+    assert!(String::from_utf8_lossy(&none.stderr).contains("the column species holds names without their rank prefix: 'Candida x', not 'sp__Candida x'"), "{}", String::from_utf8_lossy(&none.stderr));
+    for (ranks, message) in [("kingdom,pack", "is the name of another column"), ("a b", "cannot name a rank"), ("x,X", "is the name of another column"), ("type_strain", "is the name of another column")] {
+        fails(&["build", "-g", &p("g.tsv"), "-o", &p("bad.gcz"), "--ranks", ranks, "--representative-column", "type_strain"], message);
+        let before = std::fs::read(&b).unwrap();
+        fails(&["append", &b, "--ranks", ranks], message);
+        assert!(std::fs::read(&b).unwrap() == before && !d.join("bad.gcz").exists());
+    }
+    fails(&["append", &b, "--representative-column", "md5"], "is the name of another column");
+    // the name the column had before it could be named
+    fails(&["list", &b, "--where", "species_representative"], "no such column: species_representative; did you mean type_strain?");
+    fails(&["list", &a, "--columns", "species_representative"], "did you mean representative?");
+
+    // append: a new species goes beside its genus, whatever the names look like; the ranks can
+    // be named anew, and the usual name of the column of representatives given back
+    std::fs::write(p("more.tsv"), row(8, taxa[8])).unwrap();
+    let dry = gcompress(&["append", &b, "-g", &p("more.tsv"), "--dry-run"]);
+    assert!(dry.status.success() && String::from_utf8_lossy(&dry.stderr).contains("would add 1 genomes in 1 packs (1 with a reference pack)"), "{}", String::from_utf8_lossy(&dry.stderr));
+    ok(&["append", &b, "-g", &p("more.tsv"), "-q", "--ranks", "domain,phylum,genus,species", "--representative-column", "representative"]);
+    assert_eq!(text_of(&["list", &b, "--columns", "accession,domain,species,representative", "--no-header", "--genome", "later", "--genome", "RS_7"]), "RS_7\tBacteria\tBacillus subtilis\tyes\nlater\tBacteria\tBacillus novel\tno\n");
+    assert!(!text_of(&["info", &b]).contains("representative_column"));
+    assert_eq!(&ok(&["extract", &b, "--genome", "later", "-c"]), data[8]);
+    ok(&["verify", &b, "-q"]);
+
+    // files that name genomes with a prefix the archive does not have
+    std::fs::write(p("m.tsv"), "accession\tsite\nRS_strainX\tsea\nGB_RS_7\tsoil\niso_2\tlab\nnobody\tx\n").unwrap();
+    let added = gcompress(&["table", "add", &b, "m", &p("m.tsv")]);
+    let err = String::from_utf8_lossy(&added.stderr).to_string();
+    assert!(added.status.success() && err.contains("3 rows for genomes not in the archive were left out") && err.contains("2 of them are in the archive without the prefix of RS_strainX"), "{err}");
+    std::fs::write(p("m2.tsv"), "accession\tsite\nGB_strainX\tsea\n").unwrap();
+    fails(&["table", "add", &b, "m2", &p("m2.tsv")], "strainX is there: prefixes such as that of GB_strainX are not removed");
+    std::fs::write(p("reps2.txt"), "RS_strainX\n").unwrap();
+    fails(&["append", &b, "--representatives", &p("reps2.txt")], "strainX is there");
+    fails(&["build", "-g", &p("g.tsv"), "-o", &p("bad.gcz"), "--representatives", &p("reps2.txt")], "strainX is there");
+    std::fs::write(p("t.nwk"), "((RS_RS_7:1,GB_iso_2:1):1,RS_bare1:1);").unwrap();
+    let o = gcompress(&["order", "-g", &p("g.tsv"), "--tree", &p("t.nwk"), "-o", &p("order.txt"), "--min-species", "2"]);
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(o.status.success() && err.contains("None of the 3 tree leaves is an accession of the genome table") && err.contains("are not removed"), "{err}");
+    assert_eq!(sorted(std::fs::read_to_string(p("order.txt")).unwrap()), want);
+
+    // no taxonomy at all: `build` says what `order` is for, and is quiet when given an order
+    std::fs::write(p("none.tsv"), (0..8).map(|i| row(i, "")).collect::<String>()).unwrap();
+    let c = p("c.gcz");
+    let built = gcompress(&["build", "-g", &p("none.tsv"), "-o", &c]);
+    assert!(built.status.success() && String::from_utf8_lossy(&built.stderr).contains("No genome has a taxonomy and no order is given"), "{}", String::from_utf8_lossy(&built.stderr));
+    ok(&["order", "-g", &p("none.tsv"), "-o", &p("o2.txt"), "-q"]);
+    let built = gcompress(&["build", "-g", &p("none.tsv"), "-o", &c, "--force", "--order", &p("o2.txt")]);
+    assert!(built.status.success() && !String::from_utf8_lossy(&built.stderr).contains("No genome has a taxonomy"), "{}", String::from_utf8_lossy(&built.stderr));
+    let info = text_of(&["info", &c]);
+    assert!(line(&info, "Genomes").contains('8') && line(&info, "Taxa").contains("1 lineage"), "{info}");
+    let none = gcompress(&["taxa", &c]);
+    assert!(none.status.success() && none.stdout == b"taxon\tgenomes\tpacks\n" && String::from_utf8_lossy(&none.stderr).contains("None of the 8 genomes selected has a name at that rank"), "{}", String::from_utf8_lossy(&none.stderr));
+    fails(&["taxa", &c, "-r", "1"], "the genomes of this archive have no taxonomy");
+    ok(&["verify", &c, "-q"]);
 }

@@ -3,10 +3,9 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use log::{error, info, warn};
 use gcompress::archive::{build_archive, Archive, BuildOptions};
-use gcompress::catalog::taxon_matches;
 use gcompress::pack::{CodecOptions, SeqCodec, STREAM_NAMES};
 use gcompress::plan::{check_inputs, check_pack_sizes, plan_packs, read_accessions, read_genomes_tsv, read_order, PlanOptions};
-use gcompress::table::{CatColumn, ColType, GenomeView, NewTable, RawTable, ViewColumn, CATALOG_COLUMNS};
+use gcompress::table::{CatColumn, ColType, GenomeView, NewTable, RawTable, ViewColumn, FIXED_COLUMNS};
 use gcompress::{tar, timestamp};
 use gcompress::progress::commas;
 use std::collections::{BTreeMap, HashMap};
@@ -58,11 +57,11 @@ enum Cmd {
     Compact(CompactArgs),
     /// Print a completion script for a shell
     Completions(CompletionsArgs),
-    /// Add genomes to an archive in place, e.g. to update it to a new GTDB release
+    /// Add genomes to an archive in place, e.g. to bring it to a new release of a collection
     Append(AppendArgs),
     /// Remove the unfinished tail an interrupted `append` left behind
     Repair(RepairArgs),
-    /// Order genomes within each species by MinHash similarity (for `build --order`)
+    /// Order genomes with the same taxonomy by MinHash similarity (for `build --order`)
     Order(OrderArgs),
     /// Add, drop, export or describe tables of per-genome metadata
     Table(TableArgs),
@@ -317,11 +316,12 @@ struct CompletionsArgs {
 struct AppendArgs {
     /// The archive (.gcz)
     archive: PathBuf,
-    /// TSV: accession, FASTA path, GTDB taxonomy[, genome size bp]. Genomes not yet in the
+    /// TSV: accession, FASTA path, taxonomy[, genome size bp]. Genomes not yet in the
     /// archive are added; genomes already in it take this taxonomy (an empty one
     /// keeps the taxonomy stored). May be left out when only
-    /// --remove, --meta, --table, --genes or --representatives is given.
-    #[arg(short, long, required_unless_present_any = ["remove", "meta", "table", "genes", "representatives"])]
+    /// --remove, --meta, --ranks, --representative-column, --table, --genes or --representatives
+    /// is given.
+    #[arg(short, long, required_unless_present_any = ["remove", "meta", "table", "genes", "representatives", "ranks", "representative_column"])]
     genomes: Option<PathBuf>,
     /// Store a table of per-genome metadata, NAME=FILE[,FILE...] (repeatable); it replaces the
     /// table of that name. Rows are keyed by the column `accession`, else the first column
@@ -330,6 +330,17 @@ struct AppendArgs {
     /// Set a metadata value, KEY=VALUE (repeatable); `KEY=` removes the key
     #[arg(long, value_name = "KEY=VALUE", value_parser = parse_meta)]
     meta: Vec<(String, String)>,
+    /// Name, or name anew, the ranks of the taxonomy, first to last, e.g.
+    /// kingdom,phylum,class,order,family,genus,species: each is then a column of the genomes
+    /// (`list --columns`, --where, SQL) and a rank for `taxa -r`, with the name at that place of
+    /// a genome's lineage. Without it, lineages written d__...;p__...;...;s__... have the
+    /// columns domain to species
+    #[arg(long, value_name = "NAME,NAME,...")]
+    ranks: Option<String>,
+    /// Name the column that says which genomes are representatives (see --representatives);
+    /// `representative` unless the archive was given another name
+    #[arg(long, value_name = "NAME")]
+    representative_column: Option<String>,
     /// Also drop archive genomes that are not in --genomes (catalogue only; space is kept)
     #[arg(long)]
     prune: bool,
@@ -339,7 +350,8 @@ struct AppendArgs {
     /// Optional genome order for the new genomes (see `order`)
     #[arg(long)]
     order: Option<PathBuf>,
-    /// Accessions of all species representatives, new genomes and old: they replace those the
+    /// Accessions of all representative genomes (for GTDB, the species representatives), new
+    /// genomes and old: they replace those the
     /// archive has marked (see --representatives of extract and list), and among the new genomes
     /// they go to the front of their pack
     #[arg(long, visible_alias = "reps")]
@@ -380,22 +392,27 @@ struct AppendArgs {
 
 #[derive(Args)]
 struct OrderArgs {
-    /// TSV: accession, FASTA path (.gz ok), GTDB taxonomy[, genome size bp]; a header row is
-    /// skipped if its first column is `accession`
+    /// TSV: accession, FASTA path (.gz ok), taxonomy[, genome size bp]; a header row is
+    /// skipped if its first column is `accession`. The taxonomy is a lineage, its names
+    /// separated by `;` (e.g. d__Bacteria;...;s__Escherichia coli), and may be empty; genomes
+    /// with the same one are packed together
     #[arg(short, long)]
     genomes: PathBuf,
     /// Output: one accession per line
     #[arg(short, long)]
     output: PathBuf,
-    /// Species with fewer genomes keep accession order (and are not read)
-    #[arg(long, default_value_t = 3)]
+    /// Genomes are ordered among those with the same taxonomy (a species, where lineages end
+    /// with one; all of them, where none has a taxonomy). Groups with fewer genomes than this
+    /// keep accession order (and are not read)
+    #[arg(long, visible_alias = "min-group", default_value_t = 3)]
     min_species: usize,
-    /// Only order species with at least this many bases (e.g. the build's --max-pack-bases:
-    /// species that fit in one pack gain little from ordering)
-    #[arg(long, default_value_t = 0)]
+    /// Only order groups with at least this many bases (e.g. the build's --max-pack-bases:
+    /// groups that fit in one pack gain little from ordering)
+    #[arg(long, visible_alias = "min-group-bases", default_value_t = 0)]
     min_species_bases: u64,
-    /// Newick trees (GTDB bac120/ar53, .gz ok): species are written in leaf order of their
-    /// genomes; species with no genome in a tree follow in taxonomy order
+    /// Newick trees whose leaves are accessions (e.g. GTDB's bac120 and ar53 with the RS_ and
+    /// GB_ taken off their leaves; .gz ok): lineages are written in leaf order of their
+    /// genomes, and those with no genome in a tree follow in taxonomy order
     #[arg(long)]
     tree: Vec<PathBuf>,
     /// k-mer length (1-31)
@@ -404,7 +421,7 @@ struct OrderArgs {
     /// MinHash sketch size (at least 1)
     #[arg(long, default_value_t = 1000, value_parser = at_least::<1>)]
     sketch: usize,
-    /// Exact UPGMA up to this many genomes (at least 2); larger species are bisected first
+    /// Exact UPGMA up to this many genomes (at least 2); larger groups are bisected first
     #[arg(long, default_value_t = 1500, value_parser = at_least::<2>)]
     leaf_max: usize,
 }
@@ -451,22 +468,27 @@ struct CodecBenchArgs {
 
 #[derive(Args)]
 struct BuildArgs {
-    /// TSV: accession, FASTA path (.gz ok), GTDB taxonomy[, genome size bp]; a header row is
-    /// skipped if its first column is `accession`
+    /// TSV: accession, FASTA path (.gz ok), taxonomy[, genome size bp]; a header row is
+    /// skipped if its first column is `accession`. The taxonomy is a lineage, its names
+    /// separated by `;` (e.g. d__Bacteria;...;s__Escherichia coli), and may be empty; genomes
+    /// with the same one are packed together
     #[arg(short, long)]
     genomes: PathBuf,
     /// Output archive
     #[arg(short, long)]
     output: PathBuf,
-    /// Optional genome order (one accession per line), applied within species
+    /// Optional genome order (one accession per line), applied among genomes with the same
+    /// taxonomy
     #[arg(long)]
     order: Option<PathBuf>,
-    /// Accessions of the species representatives: they go to the front of their pack, so
+    /// Accessions of the representative genomes (for GTDB, the species representatives): they
+    /// go to the front of their pack, so
     /// the genomes asked for most often need the least decoding, and are marked in the archive
     /// (see --representatives of extract and list)
     #[arg(long, visible_alias = "reps")]
     representatives: Option<PathBuf>,
-    /// Pool species smaller than this many bases with taxonomic neighbours
+    /// Pool genomes whose taxonomy has fewer than this many bases with those of taxonomic
+    /// neighbours
     #[arg(long, default_value_t = 200_000_000)]
     min_pack_bases: u64,
     /// Split packs larger than this many bases (at most 4,000,000,000)
@@ -489,6 +511,17 @@ struct BuildArgs {
     /// `info` shows it
     #[arg(long, value_name = "KEY=VALUE", value_parser = parse_meta)]
     meta: Vec<(String, String)>,
+    /// Name the ranks of the taxonomy, first to last, e.g.
+    /// kingdom,phylum,class,order,family,genus,species: each is then a column of the genomes
+    /// (`list --columns`, --where, SQL) and a rank for `taxa -r`, with the name at that place of
+    /// a genome's lineage. Without it, lineages written d__...;p__...;...;s__... have the
+    /// columns domain to species
+    #[arg(long, value_name = "NAME,NAME,...")]
+    ranks: Option<String>,
+    /// The name of the column that says which genomes are representatives (see
+    /// --representatives), in `list --columns`, --where and SQL
+    #[arg(long, value_name = "NAME", default_value = gcompress::table::REPRESENTATIVE)]
+    representative_column: String,
     /// Store a table of per-genome metadata, NAME=FILE[,FILE...] (repeatable): TSV, or CSV by
     /// name; plain, gzip or zstd. Rows are keyed by the column `accession`, else the first
     /// column; see `gcompress table add` for more options
@@ -547,7 +580,7 @@ struct Selection {
     /// "SELECT accession FROM genomes ORDER BY bases DESC LIMIT 10"
     #[arg(long, value_name = "QUERY")]
     sql: Option<String>,
-    /// Keep the species representatives: of the whole archive, or among the genomes selected
+    /// Keep the representative genomes: of the whole archive, or among the genomes selected
     /// otherwise. For archives told which these are (`--representatives FILE` of build or append)
     #[arg(long, visible_alias = "reps")]
     representatives: bool,
@@ -638,9 +671,9 @@ struct ListArgs {
     #[arg(short, long)]
     long: bool,
     /// Print a table with these columns, comma-separated: accession, pack, index, fasta_bytes,
-    /// contigs, bases, md5, verbatim, taxonomy, domain, phylum, class, order, family, genus,
-    /// genes (or genes_SET with several gene sets),
-    /// species, and any column of the archive's tables
+    /// contigs, bases, md5, verbatim, representative, taxonomy, the ranks (domain, phylum,
+    /// class, order, family, genus, species, or those the archive names: see `info`),
+    /// genes (or genes_SET with several gene sets), and any column of the archive's tables
     #[arg(long, value_delimiter = ',', value_name = "COLUMNS", conflicts_with = "long")]
     columns: Vec<String>,
     /// Print one line per contig: accession, contig, length and description (the rest of its
@@ -652,14 +685,19 @@ struct ListArgs {
     no_header: bool,
 }
 
-/// A GTDB rank prefix for `taxa -r`: d, p, c, o, f, g or s, with or without its `__`.
-fn parse_rank(s: &str) -> std::result::Result<String, String> {
-    let r = s.trim_end_matches('_').to_lowercase();
-    match r.as_str() {
-        "d" | "p" | "c" | "o" | "f" | "g" | "s" => Ok(r.to_string()),
-        "domain" | "phylum" | "class" | "order" | "family" | "genus" | "species" => Ok(r[..1].to_string()),
-        _ => Err(format!("{s:?} is not a rank: d, p, c, o, f, g or s, or domain, phylum, class, order, family, genus or species")),
+/// The metadata that names the ranks and the column of representatives, from the options of
+/// `build` and `append`, after `meta`: an option given replaces a `--meta` of the same key.
+fn with_view_names(meta: &[(String, String)], ranks: Option<&str>, representative: Option<&str>) -> Vec<(String, String)> {
+    use gcompress::table::{META_RANKS, META_REPRESENTATIVE, REPRESENTATIVE};
+    let mut out = meta.to_vec();
+    if let Some(r) = ranks {
+        out.push((META_RANKS.to_string(), r.split(',').map(str::trim).collect::<Vec<_>>().join(",")));
     }
+    if let Some(r) = representative {
+        // the usual name is not stored: an archive without the key has it
+        out.push((META_REPRESENTATIVE.to_string(), if r.trim() == REPRESENTATIVE { String::new() } else { r.trim().to_string() }));
+    }
+    out
 }
 
 /// `KEY=VALUE` for `--meta`. Keys and values end up in one line of text each, so neither may
@@ -758,9 +796,12 @@ struct TaxaArgs {
     archive: PathBuf,
     #[command(flatten)]
     sel: Selection,
-    /// Rank: d, p, c, o, f, g or s, or its name (domain, phylum, ..., species)
-    #[arg(short, long, default_value = "s", value_parser = parse_rank)]
-    rank: String,
+    /// The rank to list: one the archive names (see `build --ranks`), a prefix its lineages
+    /// are written with (g for g__Escherichia; domain to species stand for d to s), or a place
+    /// in the lineage counted from 1 [default: the last name of each lineage, which is the
+    /// species where lineages end with one]
+    #[arg(short, long)]
+    rank: Option<String>,
 }
 
 #[derive(Args)]
@@ -901,13 +942,18 @@ fn report_listed<'a>(genomes: &[gcompress::plan::InputGenome], file: Option<&std
     let (Some(file), Some(listed)) = (file, listed) else { return Ok(()) };
     let wanted: std::collections::HashSet<&str> = genomes.iter().map(|g| g.accession.as_str()).collect();
     let (mut n, mut hit) = (0u64, 0u64);
+    // the first few, for a hint if none is found
+    let mut again: Vec<&String> = Vec::new();
     for a in listed {
         n += 1;
         hit += u64::from(wanted.contains(a.as_str()));
+        if again.len() < 100 {
+            again.push(a);
+        }
     }
     let what = if strict { "in the genome table" } else { "among the new genomes" };
     if hit == 0 && n > 0 {
-        let msg = format!("none of the {} accessions of {} is {what}", commas(n), file.display());
+        let msg = format!("none of the {} accessions of {} is {what}{}", commas(n), file.display(), gcompress::catalog::source_prefix_hint(again.iter().map(|a| a.as_str()), &|a| wanted.contains(a)));
         if strict {
             bail!("{msg}");
         }
@@ -940,10 +986,15 @@ fn without_dirs(text: &str) -> String {
     text.split_inclusive([' ', ';', ',']).map(cut).collect()
 }
 
-fn cmd_build(a: BuildArgs) -> Result<()> {
+fn cmd_build(mut a: BuildArgs) -> Result<()> {
     if !a.dry_run {
         check_writable_output(&a.output, Some(a.force))?;
     }
+    // the names of the ranks and of the column of representatives are metadata of the archive
+    let given = with_view_names(&a.meta, a.ranks.as_deref(), Some(&a.representative_column));
+    a.meta.clear();
+    gcompress::archive::merge_meta(&mut a.meta, &given);
+    gcompress::table::ViewNames::from_meta(&a.meta)?;
     if a.keep_going && a.dry_run {
         bail!("--keep-going applies to a build that writes; --dry-run writes nothing");
     }
@@ -956,6 +1007,10 @@ fn cmd_build(a: BuildArgs) -> Result<()> {
         a.representatives.as_ref().map(|p| read_accessions(p)).transpose()?.unwrap_or_default().into_iter().collect();
     report_listed(&genomes, a.order.as_deref(), order.as_ref().map(|o| o.keys()), true)?;
     report_listed(&genomes, a.representatives.as_deref(), Some(representatives.iter()), true)?;
+    if order.is_none() && genomes.len() > 1 && genomes.iter().all(|g| g.taxonomy.is_empty()) {
+        // the taxonomy is what puts similar genomes in the same pack
+        warn!("No genome has a taxonomy and no order is given: genomes are packed in the order of their accessions, which may leave similar genomes far apart. `gcompress order` writes an order by similarity for --order, and the archive is then smaller. Smaller packs (--max-pack-bases 250000000) make an archive of mixed genomes quicker to build and to read single genomes from.");
+    }
     check_pack_options(a.min_pack_bases, a.max_pack_bases)?;
     let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases, representatives: representatives.clone(), ..Default::default() };
     let packs = plan_packs(&genomes, order.as_ref(), &popts);
@@ -1084,7 +1139,7 @@ fn build_tables_and_genes(a: &BuildArgs, genomes: &[gcompress::plan::InputGenome
 }
 
 /// `build --dry-run` (review U8): every check a build makes before it writes, each reported,
-/// then the packing plan on stdout: pack, genomes, bases, first and last species.
+/// then the packing plan on stdout: pack, genomes, bases, first and last taxon.
 fn build_dry_run(a: &BuildArgs, genomes: &[gcompress::plan::InputGenome], packs: &[Vec<usize>]) -> Result<()> {
     let mut problems = 0;
     let mut check = |what: &str, r: Result<()>| {
@@ -1139,8 +1194,8 @@ fn select(ar: &Arc<Archive>, sel: &Selection, default_all: bool) -> Result<(Vec<
         bail!("nothing selected: use --all, --taxon, --genome, --list, --representatives, --where or --sql");
     }
     if sel.representatives && !ar.catalog.has_representatives() {
-        // a metadata table may tell, as GTDB's does
-        let column = gcompress::table::view_columns(&ar.catalog.tables, &ar.catalog.gene_sets).into_iter().find(|(n, c)| matches!(c, ViewColumn::Table(..)) && n.to_lowercase().contains("representative"));
+        // a metadata table may tell
+        let column = gcompress::table::view_columns(&ar.catalog.tables, &ar.catalog.gene_sets, &gcompress::table::ViewNames::of(&ar.catalog)).into_iter().find(|(n, c)| matches!(c, ViewColumn::Table(..)) && n.to_lowercase().contains("representative"));
         let hint = column.map_or(String::new(), |(n, _)| format!(", or select by the column of its metadata with --where {n}"));
         bail!("the archive does not say which genomes are representatives; `gcompress append ARCHIVE --representatives FILE` stores it{hint}");
     }
@@ -1182,7 +1237,7 @@ fn select(ar: &Arc<Archive>, sel: &Selection, default_all: bool) -> Result<(Vec<
     if let Some(q) = &sel.sql {
         let rows = sql_accessions(ar, q)?;
         if rows.is_empty() {
-            warn!("The query returned no genomes{}.", no_match_hint(q));
+            warn!("The query returned no genomes{}.", no_match_hint(q, ar));
         }
         // a first column of something else than accessions is a mistake, not a list of misses
         let (found, not_found) = ar.resolve_accessions(rows.iter().map(|s| s.as_str()).filter(|s| !s.trim().is_empty()));
@@ -1214,15 +1269,15 @@ fn sql_where(ar: &Arc<Archive>, ids: Option<Vec<u32>>, expr: &str) -> Result<Vec
     found.sort_unstable();
     found.dedup();
     if found.is_empty() {
-        warn!("No genomes match --where{}.", no_match_hint(expr));
+        warn!("No genomes match --where{}.", no_match_hint(expr, ar));
     }
     Ok(found)
 }
 
 /// What to add to "nothing was found" for a query with a rank prefix where none belongs.
 #[cfg(feature = "sql")]
-fn no_match_hint(sql: &str) -> String {
-    gcompress::sql::prefix_hint(sql).map_or(String::new(), |h| format!("; {h}"))
+fn no_match_hint(sql: &str, ar: &Archive) -> String {
+    gcompress::sql::prefix_hint(sql, &gcompress::table::ViewNames::of(&ar.catalog)).map_or(String::new(), |h| format!("; {h}"))
 }
 
 #[cfg(feature = "sql")]
@@ -1269,6 +1324,9 @@ fn read_table(name: &str, files: &[PathBuf], key: Option<&str>, types: &[(String
     if rep.not_in_archive > 0 {
         let n = rep.not_in_archive as u64;
         warn!("Table {name}: {} for genomes not in the archive {} left out.", plural(n, "row", "rows"), if n == 1 { "was" } else { "were" });
+        if let Some((first, k)) = &rep.prefixed {
+            warn!("Table {name}: {} of them {} in the archive without the prefix of {first}. Prefixes are not removed: take them off in the file and add the table again.", commas(*k as u64), if *k == 1 { "is" } else { "are" });
+        }
     }
     if rep.no_key > 0 {
         let n = rep.no_key as u64;
@@ -1774,9 +1832,18 @@ fn list_contigs(ar: &Archive, ids: &[u32], out: &mut impl Write) -> Result<()> {
 }
 
 fn cmd_list(a: ListArgs) -> Result<()> {
-    // a stored table's column needs the whole genome table
-    let tables = a.columns.iter().any(|n| !CATALOG_COLUMNS.iter().any(|c| c.0 == n.trim()));
-    let ar = open_archive_for(&a.archive, if tables { None } else { accessions_only(&a.sel)? }, false)?;
+    // for a few accessions, only those genomes are read from the catalogue; a stored table's
+    // column needs the whole genome table. The ranks and the column of representatives are the
+    // catalogue's under the names the archive gives them, which it has to be opened to know.
+    let only = accessions_only(&a.sel)?;
+    let part = only.is_some();
+    let mut ar = open_archive_for(&a.archive, only, false)?;
+    if part && a.columns.iter().any(|n| !FIXED_COLUMNS.iter().any(|c| c.0 == n.trim())) {
+        let own = gcompress::table::ViewNames::of(&ar.catalog).columns();
+        if a.columns.iter().any(|n| !own.iter().any(|c| c.0 == n.trim())) {
+            ar = open_archive(&a.archive)?;
+        }
+    }
     let (ids, n_missing) = select(&ar, &a.sel, true)?;
     let ids_empty = ids.is_empty();
     // what was found is listed, as `extract` writes it, and the exit status tells of the rest
@@ -1812,7 +1879,8 @@ fn list_genomes(ar: &std::mem::ManuallyDrop<Arc<Archive>>, a: &ListArgs, ids: Ve
         }
     };
     // the tables are read only when a column of theirs is asked for
-    let catalog_only = names.iter().all(|n| CATALOG_COLUMNS.iter().any(|c| c.0 == n));
+    let of_catalog = gcompress::table::ViewNames::of(&ar.catalog).columns();
+    let catalog_only = names.iter().all(|n| of_catalog.iter().any(|c| c.0 == *n));
     let view = if catalog_only { GenomeView::catalog_only(Arc::clone(ar)) } else { GenomeView::new(Arc::clone(ar))? };
     let cols: Vec<ViewColumn> = names.iter().map(|n| view.find(n).ok_or_else(|| unknown_column(n, &view.closest(n)))).collect::<Result<_>>()?;
     view.preload(&cols)?;
@@ -2282,7 +2350,7 @@ fn cmd_table_schema(a: TableSchemaArgs) -> Result<()> {
         }
         Some(gcompress::table::GENOMES) => {
             // every column of `genomes`: from the catalogue's directory alone, unless asked to summarise
-            let cols = gcompress::table::view_columns(&c.tables, &c.gene_sets);
+            let cols = gcompress::table::view_columns(&c.tables, &c.gene_sets, &gcompress::table::ViewNames::of(c));
             let view = if a.summary { Some(GenomeView::new(Arc::clone(&ar))?) } else { None };
             let mut summaries = std::collections::HashMap::new();
             if let Some(v) = &view {
@@ -2293,7 +2361,7 @@ fn cmd_table_schema(a: TableSchemaArgs) -> Result<()> {
             writeln!(out, "column\ttype\tfrom{}", if a.summary { "\tsummary" } else { "" })?;
             for (name, col) in &cols {
                 let (ty, from) = match col {
-                    ViewColumn::Catalog(CatColumn::Accession | CatColumn::Md5 | CatColumn::Taxonomy | CatColumn::Rank(_)) => ("text".to_string(), "catalogue".to_string()),
+                    ViewColumn::Catalog(CatColumn::Accession | CatColumn::Md5 | CatColumn::Taxonomy | CatColumn::Rank(_) | CatColumn::Level(_)) => ("text".to_string(), "catalogue".to_string()),
                     ViewColumn::Catalog(CatColumn::Verbatim | CatColumn::Representative) => ("boolean".to_string(), "catalogue".to_string()),
                     ViewColumn::Catalog(_) => ("integer".to_string(), "catalogue".to_string()),
                     ViewColumn::Table(t, i) => (c.tables[*t].columns[*i].ty.name().to_string(), format!("table {}", c.tables[*t].name)),
@@ -2380,7 +2448,7 @@ fn cmd_sql(a: SqlArgs) -> Result<()> {
         },
     )?;
     out.borrow_mut().flush()?;
-    if let (0, Some(h)) = (rows, gcompress::sql::prefix_hint(&a.query)) {
+    if let (0, Some(h)) = (rows, gcompress::sql::prefix_hint(&a.query, &gcompress::table::ViewNames::of(&ar.catalog))) {
         warn!("The query returned no rows; {h}.");
     }
     Ok(())
@@ -2394,22 +2462,24 @@ fn cmd_sql(_: SqlArgs) -> Result<()> {
 fn cmd_taxa(a: TaxaArgs) -> Result<()> {
     let ar = open_archive(&a.archive)?;
     let (ids, n_missing) = select(&ar, &a.sel, true)?;
-    let prefix = format!("{}__", a.rank.trim_end_matches('_'));
+    let rank = gcompress::table::RankPick::of(&ar.catalog, a.rank.as_deref())?;
     let mut counts: BTreeMap<&str, (usize, std::collections::BTreeSet<u32>)> = BTreeMap::new();
     for &id in &ids {
         let g = &ar.catalog.genomes[id as usize];
         let t = &ar.catalog.taxa[g.taxon as usize];
-        if let Some(r) = t.split(';').find(|r| r.starts_with(&prefix)) {
+        if let Some(r) = rank.name(t) {
             let e = counts.entry(r).or_default();
             e.0 += 1;
             e.1.insert(g.pack);
         }
     }
+    if counts.is_empty() && !ids.is_empty() {
+        warn!("None of the {} has a name at that rank.", plural(ids.len() as u64, "genome selected", "genomes selected"));
+    }
     if !ids.is_empty() {
         let mut out = std::io::BufWriter::new(std::io::stdout().lock());
         writeln!(out, "taxon\tgenomes\tpacks")?;
         for (t, (n, p)) in counts {
-            debug_assert!(ar.catalog.taxa.iter().any(|x| taxon_matches(x, t)));
             writeln!(out, "{t}\t{n}\t{}", p.len())?;
         }
         out.flush()?;
@@ -2478,15 +2548,9 @@ fn param_steps(params: &str) -> Vec<(&'static str, &str)> {
 
 fn cmd_info(a: InfoArgs) -> Result<()> {
     use std::collections::HashSet;
-    const RANKS: [(&str, &str, &str); 7] = [
-        ("d__", "domain", "domains"),
-        ("p__", "phylum", "phyla"),
-        ("c__", "class", "classes"),
-        ("o__", "order", "orders"),
-        ("f__", "family", "families"),
-        ("g__", "genus", "genera"),
-        ("s__", "species", "species"),
-    ];
+    // how many of a rank written with a prefix are told: "3 genera"
+    const PLURALS: [(&str, &str, &str); 7] =
+        [("d", "domain", "domains"), ("p", "phylum", "phyla"), ("c", "class", "classes"), ("o", "order", "orders"), ("f", "family", "families"), ("g", "genus", "genera"), ("s", "species", "species")];
     let ar = Archive::open_quiet(&a.archive)?;
     let c = &ar.catalog;
     let np = c.packs.len();
@@ -2516,17 +2580,39 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
     let n_genomes = c.genomes.len() as u64;
     let representatives = c.genomes.iter().filter(|g| g.representative).count() as u64;
 
-    let mut names: [HashSet<&str>; RANKS.len()] = Default::default();
+    // the names of each rank: by its place in the lineage where the archive names its ranks,
+    // else by the prefix a name is written with, in the order the prefixes are met
+    let view_names = gcompress::table::ViewNames::of(c);
+    let mut rank_labels: Vec<String> = view_names.ranks.clone().unwrap_or_default();
+    let mut names: Vec<HashSet<&str>> = rank_labels.iter().map(|_| HashSet::new()).collect();
     let mut domains: BTreeMap<&str, u64> = BTreeMap::new();
     let mut largest: Vec<(u64, &str)> = Vec::new();
     for (t, &n) in c.taxa.iter().zip(&per_lineage).filter(|(_, &n)| n > 0) {
-        for r in t.split(';') {
-            if let Some(k) = RANKS.iter().position(|(prefix, ..)| r.starts_with(prefix)) {
+        if t.is_empty() {
+            *domains.entry("no taxonomy").or_default() += n;
+            largest.push((n, "no taxonomy"));
+            continue;
+        }
+        for (i, r) in t.split(';').map(str::trim).enumerate() {
+            let bare = gcompress::table::bare_name(r);
+            let k = match &view_names.ranks {
+                Some(_) => Some(i).filter(|&i| i < names.len()),
+                None if bare.len() < r.len() => {
+                    let prefix = &r[..r.len() - bare.len() - 2];
+                    Some(rank_labels.iter().position(|l| l == prefix).unwrap_or_else(|| {
+                        rank_labels.push(prefix.to_string());
+                        names.push(HashSet::new());
+                        names.len() - 1
+                    }))
+                }
+                None => None,
+            };
+            if let Some(k) = k.filter(|_| !bare.is_empty()) {
                 names[k].insert(r);
             }
         }
-        *domains.entry(t.split(';').next().unwrap_or("")).or_default() += n;
-        largest.push((n, t.rsplit(';').next().unwrap_or(t)));
+        *domains.entry(gcompress::table::bare_name(t.split(';').next().unwrap_or("").trim())).or_default() += n;
+        largest.push((n, t.rsplit(';').next().unwrap_or(t).trim()));
     }
     largest.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(y.1)));
 
@@ -2583,20 +2669,29 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
     }
     writeln!(o)?;
 
-    let by_domain: Vec<String> = domains.iter().map(|(d, n)| format!("{} {}", d.strip_prefix("d__").unwrap_or(d), commas(*n))).collect();
+    let by_domain: Vec<String> = domains.iter().map(|(d, n)| format!("{d} {}", commas(*n))).collect();
     match by_domain.len() {
         2..=4 => writeln!(o, "{:W$}{} ({})", "Genomes", commas(n_genomes), by_domain.join(", "))?,
         _ => writeln!(o, "{:W$}{}", "Genomes", commas(n_genomes))?,
     }
-    let ranks: Vec<String> = RANKS.iter().zip(&names).filter(|(_, s)| !s.is_empty()).map(|((_, one, many), s)| plural(s.len() as u64, one, many)).collect();
+    let ranks: Vec<String> = rank_labels
+        .iter()
+        .zip(&names)
+        .filter(|(_, s)| !s.is_empty())
+        .map(|(label, s)| match (&view_names.ranks, PLURALS.iter().find(|p| p.0 == label)) {
+            (None, Some((_, one, many))) => plural(s.len() as u64, one, many),
+            (None, None) => format!("{} with {label}__", commas(s.len() as u64)),
+            (Some(_), _) => format!("{label} {}", commas(s.len() as u64)),
+        })
+        .collect();
     match ranks.is_empty() {
         true => writeln!(o, "{:W$}{}", "Taxa", plural(largest.len() as u64, "lineage", "lineages"))?,
         false => writeln!(o, "{:W$}{}", "Taxa", ranks.join(", "))?,
     }
     if representatives > 0 {
-        writeln!(o, "{:W$}{} (--representatives selects them)", "", plural(representatives, "species representative", "species representatives"))?;
+        writeln!(o, "{:W$}{} (--representatives selects them)", "", plural(representatives, "representative genome", "representative genomes"))?;
     } else if c.marks_representatives {
-        writeln!(o, "{:W$}no species representatives: the archive marks them, and none of its genomes is one", "")?;
+        writeln!(o, "{:W$}no representative genomes: the archive marks them, and none of its genomes is one", "")?;
     }
     if largest.len() > 1 {
         let top: Vec<String> = largest.iter().take(3).map(|(n, t)| format!("{t} ({})", commas(*n))).collect();
@@ -2648,7 +2743,7 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
         0 => writeln!(o, "{:W$}0", "Packs")?,
         n => writeln!(o, "{:W$}{} (median {}, largest {})", "Packs", commas(n as u64), scaled(sizes[n / 2], "B"), scaled(sizes[n - 1], "B"))?,
     }
-    for (k, name) in class.iter().zip(["one species", "pooled"]).filter(|(k, _)| k.packs > 0) {
+    for (k, name) in class.iter().zip(["one lineage", "pooled"]).filter(|(k, _)| k.packs > 0) {
         writeln!(
             o,
             "  {name:<13}{}, {}, {} -> {} ({:.1}x)",
@@ -3169,7 +3264,7 @@ fn cmd_order(a: OrderArgs) -> Result<()> {
     let big = |v: &Vec<usize>| v.len() >= a.min_species && v.iter().map(|&i| genomes[i].est_bases).sum::<u64>() >= a.min_species_bases;
     let need: Vec<usize> = by_species.values().filter(|v| big(v)).flatten().copied().collect();
     info!(
-        "{} genomes, {} species; sketching the {} genomes in species with >= {} genomes.",
+        "{} genomes, {} groups with the same taxonomy; sketching the {} genomes in groups of >= {} genomes.",
         commas(genomes.len() as u64),
         commas(by_species.len() as u64),
         commas(need.len() as u64),
@@ -3189,7 +3284,7 @@ fn cmd_order(a: OrderArgs) -> Result<()> {
         })
         .collect::<Result<_>>()?;
     drop(progress);
-    info!("Ordering genomes within species.");
+    info!("Ordering genomes within groups.");
     let mut sk: Vec<Vec<u64>> = vec![Vec::new(); genomes.len()];
     for (i, s) in sk_list {
         sk[i] = s;
@@ -3208,7 +3303,12 @@ fn cmd_order(a: OrderArgs) -> Result<()> {
     sp.sort();
     if !a.tree.is_empty() {
         let placed = sp.iter().filter(|x| x.0 != usize::MAX).count();
-        info!("{} tree leaves; {placed}/{} species placed by tree.", commas(leaf_rank.len() as u64), sp.len());
+        info!("{} tree leaves; {placed}/{} groups placed by tree.", commas(leaf_rank.len() as u64), sp.len());
+        if placed == 0 && !leaf_rank.is_empty() {
+            let known: std::collections::HashSet<&str> = genomes.iter().map(|g| g.accession.as_str()).collect();
+            let hint = gcompress::catalog::source_prefix_hint(leaf_rank.keys().map(|l| l.as_str()), &|a| known.contains(a));
+            warn!("None of the {} is an accession of the genome table{hint}: the trees change nothing.", plural(leaf_rank.len() as u64, "tree leaf", "tree leaves"));
+        }
     }
     let mut out = std::io::BufWriter::new(std::fs::File::create(&a.output)?);
     for g in sp.iter().map(|&(_, k)| &ordered[k]) {
@@ -3237,10 +3337,11 @@ fn cmd_repair(a: RepairArgs) -> Result<()> {
     Ok(())
 }
 
-fn cmd_append(a: AppendArgs) -> Result<()> {
+fn cmd_append(mut a: AppendArgs) -> Result<()> {
     use gcompress::archive::{append_archive, preview_append, AppendOptions};
     use std::collections::{HashMap, HashSet};
     let t0 = Instant::now();
+    a.meta = with_view_names(&a.meta, a.ranks.as_deref(), a.representative_column.as_deref());
     if a.prune && a.genomes.is_none() {
         bail!("--prune needs --genomes: it removes the genomes that are not in that table");
     }
@@ -3253,6 +3354,12 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
     }
     let all = a.genomes.as_ref().map(|p| read_genomes_tsv(p)).transpose()?.unwrap_or_default();
     let ar = open_to_change(&a.archive)?;
+    if !a.meta.is_empty() {
+        // before anything is encoded
+        let mut meta = ar.catalog.meta.clone();
+        gcompress::archive::merge_meta(&mut meta, &a.meta);
+        gcompress::table::ViewNames::from_meta(&meta)?;
+    }
     let retaxonomy: HashMap<String, String> =
         all.iter().map(|g| (gcompress::catalog::normalize_accession(&g.accession).to_string(), g.taxonomy.clone())).collect();
     {
@@ -3275,7 +3382,7 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
             }
         }
         if let Some((acc, old, new)) = first.filter(|_| changed * 2 > listed) {
-            warn!("The genome table gives {} of the {} genomes it shares with the archive another taxonomy (first: {acc}, from {old:?} to {new:?}). Is it the right table, with the full GTDB taxonomy? `append --dry-run` lists every change.", commas(changed as u64), commas(listed as u64));
+            warn!("The genome table gives {} of the {} genomes it shares with the archive another taxonomy (first: {acc}, from {old:?} to {new:?}). Is it the right table, with the taxonomy written as in the archive? `append --dry-run` lists every change.", commas(changed as u64), commas(listed as u64));
         }
     }
     let mut remove: Vec<String> = Vec::new();
@@ -3344,7 +3451,8 @@ fn cmd_append(a: AppendArgs) -> Result<()> {
         let new: HashSet<&str> = fresh.iter().map(|g| gcompress::catalog::normalize_accession(&g.accession)).chain(restore.iter().map(|r| r.entry.accession.as_str())).collect();
         let (old_hits, new_hits) = (representatives.iter().filter(|r| held.contains_key(r.as_str())).count(), representatives.iter().filter(|r| new.contains(r.as_str())).count());
         if old_hits + new_hits == 0 {
-            bail!("none of the {} accessions of {} is in the archive or among the new genomes", commas(representatives.len() as u64), p.display());
+            let hint = gcompress::catalog::source_prefix_hint(representatives.iter().map(|r| r.as_str()), &|a| held.contains_key(a) || new.contains(a));
+            bail!("none of the {} accessions of {} is in the archive or among the new genomes{hint}", commas(representatives.len() as u64), p.display());
         }
         info!("{}: {} representatives, {} of them in the archive and {} among the new genomes.", p.display(), commas(representatives.len() as u64), commas(old_hits as u64), commas(new_hits as u64));
         let marked = held.values().filter(|&&r| r).count();

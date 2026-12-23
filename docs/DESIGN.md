@@ -2194,3 +2194,73 @@ profile fails for every genome, so for the first; it used to be found once all g
   a blob that has it.
 - The gene step of `build --genes` is recorded in the parameters as `genes build SET`, not `genes add SET`: it leaves no
   earlier catalogue in the file, and `info` no longer counts it as a change that did.
+
+## 31. Not tied to GTDB (2026-12-24)
+
+gCompress was developed on the GTDB and had taken on some of its habits. A survey found them in five places:
+accessions, ranks, the name of the representatives' column, the placement of appended genomes, and wording. The archive
+format had none, and needed no change.
+
+**Accessions are kept as given.** `normalize_accession` used to cut a leading `RS_` or `GB_`, the prefixes GTDB writes
+in its taxonomy, metadata and tree files, wherever an accession was read: the genome table, lists, tables, genes
+tables, tree leaves and the library's lookups. A genome named `RS_7` or `GB_sample1` by its owner was therefore stored
+as `7` or `sample1`. It now only trims spaces. The other choice considered was to cut the prefix only before `GCA_` or
+`GCF_`; it was not taken, since a rule about one project's names is what this section removes, and a user who gives
+consistent files loses nothing. What is kept is a hint and never a change of data: where an accession is not found and
+would be without its prefix, the message says so (`--genome`, `--list`, `--order`, `--representatives`, tables, genes
+tables and trees), and a table's rows left out for that reason are counted apart. Archives already built are read as
+before; only lookups written with a prefix no longer find their genome.
+
+**Ranks.** The columns `domain` to `species` and `taxa -r` knew the seven prefixes `d__` to `s__`. Three ways to serve
+other lineages were weighed: columns `rank1` to `rankN` by position, guessing ranks from prefixes, and letting the
+archive name its ranks. The last was chosen: `build --ranks NAME,NAME,...` (and `append --ranks`) names the ranks by
+their place in the lineage, and each is a column of the genome table and a rank for `taxa -r`; a prefix on a name is
+taken off the value. Without it nothing changes: lineages written with GTDB's prefixes have their seven columns, by
+prefix and not by place, so a lineage that skips a rank still fills the right columns. `taxa` lists the last name of
+each lineage unless told a rank (the species, for GTDB), and `-r` also takes any prefix the archive's lineages are
+written with and a place counted from 1. `info` counts the names per rank under whatever the ranks are called, and the
+genomes without a taxonomy.
+
+**Where the names live.** The rank names and the name of the representatives' column are two keys of the catalogue's
+free-form metadata, `ranks` and `representative_column` ([FORMAT.md](FORMAT.md)). No catalogue version was needed, an
+older build reads such an archive and shows the keys as metadata, and `subset` and `compact` carry them along. The
+names are checked when they are set: letters, digits and `_`, no two alike, and none that of another catalogue
+column. A value that fails the check, written by hand with an older build, counts as not given.
+
+**Representatives.** Which genomes are representatives was always the user's to say; only the column was called
+`species_representative`. It is `representative` now, `--representative-column` names it otherwise, and a query that
+still uses the old name is told the new one.
+
+**Appended genomes.** `append` looked for the pack of a new genome's species, then its genus, then its family, by
+searching the lineage for `;s__` and `;g__`. It now takes the whole lineage, then the lineage without its last name,
+then without its last two, which is the same thing for GTDB and works for any lineage. The first name alone (a domain
+or kingdom) is never used: it is too wide to say where a genome belongs.
+
+**Genomes without a taxonomy** have always been stored, in one group, in the order of their accessions. Measured on
+3,000 random R232 genomes of 1,978 species (10.8 GB of FASTA; 24 threads to build, 4 to read one genome, mean of 12):
+
+| Genome table | Packs | Archive | Build | One genome | All genomes, 32 threads |
+|---|---|---|---|---|---|
+| GTDB taxonomy | default | 1,332 MB | 76 s | 0.9 s | 6.1 s |
+| no taxonomy | default (2 Gbp) | 1,544 MB (+16%) | 602 s | 10.3 s | 24.9 s |
+| no taxonomy, `order` | default (2 Gbp) | 1,372 MB (+3%) | 564 s | 8.2 s | 24.7 s |
+| no taxonomy | 250 Mbp | 1,852 MB (+39%) | 109 s | 1.5 s | 7.1 s |
+| no taxonomy, `order` | 250 Mbp | 1,415 MB (+6%) | 112 s | 1.8 s | 6.6 s |
+
+`order` took 23 s (19 s of it reading the genomes) and 0.5 GB for the 3,000 genomes, and 83 s (78 s reading) and 0.6 GB for 12,000 random genomes in one group, on 32 threads:
+the time is that of reading the files. So an order made
+from the genomes themselves stands in for a taxonomy at a cost of 3 to 6% in size. The pack size matters more than it
+does with a taxonomy: one group of mixed genomes is cut into six packs of 2 Gbp, each built on one thread and read from
+its start, where the same genomes by taxonomy make many small packs. `build` therefore says so when no genome has a
+taxonomy and no order is given, and the README recommends `order` with `--max-pack-bases 250000000`. Choosing a
+smaller pack size by itself for such input was left out: it would change what an unchanged command line builds.
+
+**Left as it is.** Gene files keep the names GTDB gives them (`<acc>_protein.gff`, `.fna`, `.faa`); the profile decides
+the names, and other profiles have their own. The suggestions for a misspelt taxon still know GTDB's suffixes (`_A`),
+which costs other collections nothing.
+
+**Checks.** A test builds an archive from names such as `RS_7`, `GB_sample-1` and `mouse.gut.bin.12` with lineages
+without prefixes, with other prefixes and with none, and goes through `list`, `extract`, `taxa`, `info`, SQL, `--ranks`,
+`--representative-column`, `append`, tables, trees and the hints. On `r232_reps.gcz`, `list --long`, `taxa` at each of
+the seven ranks, and a set of `--where` and SQL queries print what they printed before, byte for byte; `info` and the
+schema differ only in the wording of the representatives and in the column's name.

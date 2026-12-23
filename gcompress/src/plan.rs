@@ -223,7 +223,7 @@ pub fn read_order(path: &Path) -> Result<HashMap<String, usize>> {
 }
 
 /// Accessions from a list file (`extract --list`, `append --remove`, `--order`): the first
-/// tab-separated field of each line, without GTDB's `RS_`/`GB_` prefix. Blank lines and lines
+/// tab-separated field of each line. Blank lines and lines
 /// that start with `#` are skipped. A path of `-` reads stdin.
 pub fn read_accessions(path: &Path) -> Result<Vec<String>> {
     let f: Box<dyn std::io::Read> = if path.as_os_str() == "-" { Box::new(std::io::stdin()) } else { Box::new(std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?) };
@@ -232,7 +232,7 @@ pub fn read_accessions(path: &Path) -> Result<Vec<String>> {
     for line in BufReader::new(f).lines() {
         let line = line.with_context(|| format!("reading {}", path.display()))?;
         let a = line.split('\t').next().unwrap_or("").trim();
-        // the header row of a table (`list --long`, GTDB's metadata) is not an accession
+        // the header row of a table (`list --long`, a metadata table) is not an accession
         if first && is_header_row(&line) {
             first = false;
             continue;
@@ -247,7 +247,7 @@ pub fn read_accessions(path: &Path) -> Result<Vec<String>> {
 
 #[derive(Clone, Debug)]
 pub struct PlanOptions {
-    /// Species smaller than this are pooled with taxonomic neighbours until this size.
+    /// Genomes with the same taxonomy (a species, for GTDB) that are fewer bases than this are pooled with taxonomic neighbours until this size.
     pub min_pack_bases: u64,
     /// Packs are split so that they do not exceed this size (a single genome may).
     pub max_pack_bases: u64,
@@ -257,7 +257,7 @@ pub struct PlanOptions {
     /// largest one; but each pack indexes its whole reference again, which must not become most
     /// of the work (review P2).
     pub ref_pack_bases: Option<u64>,
-    /// The species representatives. They go to the front of their pack, ahead of every other
+    /// The representative genomes. They go to the front of their pack, ahead of every other
     /// genome in it, so that the genomes asked for most often need the least decoding.
     pub representatives: HashSet<String>,
 }
@@ -362,7 +362,7 @@ pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>
     packs
 }
 
-/// An order with its accessions as archives store them (without GTDB's `RS_` or `GB_`); of two
+/// An order with its accessions as archives store them (without spaces around them); of two
 /// that name the same genome, the earlier place counts.
 pub(crate) fn normalized_order(order: &HashMap<String, usize>) -> HashMap<&str, usize> {
     let mut out: HashMap<&str, usize> = HashMap::with_capacity(order.len());
@@ -395,7 +395,7 @@ mod tests {
         };
         let row = "RS_GCF_1.1\ta.fna\td__Bacteria\t5\n";
         for head in ["", "accession\tpath\ttaxonomy\tbases\n", "\u{feff}Accession\tpath\ttaxonomy\n", "# made by hand\n\naccession\tpath\n"] {
-            assert_eq!(read(&format!("{head}{row}")).unwrap(), ["GCF_1.1"], "{head:?}");
+            assert_eq!(read(&format!("{head}{row}")).unwrap(), ["RS_GCF_1.1"], "{head:?}");
         }
         // only the first row can be a header
         let e = read(&format!("{row}accession\tpath\n")).unwrap_err();
@@ -476,8 +476,11 @@ mod tests {
         assert_eq!(names(&opts), vec![vec!["A2"], vec!["A1", "GB_A3"], vec!["B1", "B2", "C1"]]);
         // a representative leads its pack: the first pack of a split species, and, together
         // with the other representatives, a pooled pack; the other genomes keep their order
-        opts.representatives = ["A3", "B2", "C1", "Z9"].iter().map(|s| s.to_string()).collect();
+        opts.representatives = ["GB_A3", "B2", "C1", "Z9"].iter().map(|s| s.to_string()).collect();
         assert_eq!(names(&opts), vec![vec!["GB_A3"], vec!["A2", "A1"], vec!["B2", "C1", "B1"]]);
+        // an accession is its whole name: A3 is not GB_A3
+        opts.representatives = ["A3", "B2", "C1"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(names(&opts), vec![vec!["A2"], vec!["A1", "GB_A3"], vec!["B2", "C1", "B1"]]);
         // a species without a representative in the list stays where it was
         opts.representatives = ["C1"].iter().map(|s| s.to_string()).collect();
         assert_eq!(names(&opts), vec![vec!["A2"], vec!["A1", "GB_A3"], vec!["C1", "B1", "B2"]]);

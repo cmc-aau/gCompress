@@ -1,7 +1,7 @@
 //! gCompress: a taxonomy-aware compressed archive for large collections of genome assemblies.
 //!
 //! An archive is a set of independently decodable *packs* (groups of related genomes)
-//! plus a *catalogue* mapping genomes and GTDB taxa to packs. See `docs/DESIGN.md`.
+//! plus a *catalogue* mapping genomes and their taxa to packs. See `docs/DESIGN.md`.
 //!
 //! # Reading an archive
 //!

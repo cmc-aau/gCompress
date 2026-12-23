@@ -1598,6 +1598,9 @@ pub struct ImportReport {
     pub rows_kept: usize,
     /// Rows whose accession is not in the archive (dropped).
     pub not_in_archive: usize,
+    /// The first of them that is in the archive without a leading `RS_` or `GB_`, and how many
+    /// are: the file names its genomes another way than the archive does.
+    pub prefixed: Option<(String, usize)>,
     /// Rows with no accession (dropped).
     pub no_key: usize,
     /// Columns whose inferred type may surprise, as (column, why).
@@ -1646,6 +1649,9 @@ pub fn encode_raw_ranked(name: &str, raw: &RawTable, types: &[(String, ColType)]
             keep.push((k, r));
         } else {
             rep.not_in_archive += 1;
+            if crate::catalog::without_source_prefix(a).is_some_and(|bare| rank(bare).is_some()) {
+                rep.prefixed.get_or_insert_with(|| (a.to_string(), 0)).1 += 1;
+            }
         }
     }
     rep.rows_kept = keep.len();
@@ -1653,7 +1659,10 @@ pub fn encode_raw_ranked(name: &str, raw: &RawTable, types: &[(String, ColType)]
         let first = (0..raw.rows).map(|r| raw.cols[0].get(r)).find(|a| !a.is_empty());
         match first {
             None => bail!("table {name} has no rows with an accession"),
-            Some(a) => bail!("none of the {} accessions of table {name} is a genome of the archive (the first is {a})", raw.rows - rep.no_key),
+            Some(a) => {
+                let hint = crate::catalog::source_prefix_hint(rep.prefixed.iter().map(|p| p.0.as_str()), &|a| rank(a).is_some());
+                bail!("none of the {} accessions of table {name} is a genome of the archive (the first is {a}){hint}", raw.rows - rep.no_key)
+            }
         }
     }
     drop(seen);
@@ -1818,16 +1827,20 @@ pub enum CatColumn {
     Bases,
     Md5,
     Verbatim,
-    /// A species representative; missing when the archive does not say.
+    /// A representative genome; missing when the archive does not say.
     Representative,
     Taxonomy,
     /// One rank of the taxonomy, by its prefix letter.
     Rank(char),
+    /// One rank of the taxonomy, by its place in the lineage (from 0), in an archive that names
+    /// its ranks.
+    Level(u8),
     /// The number of genes of a genome in a gene set (by its index); missing without genes.
     Genes(usize),
 }
 
-pub const CATALOG_COLUMNS: [(&str, CatColumn); 17] = [
+/// The columns every archive has under the same name.
+pub const FIXED_COLUMNS: [(&str, CatColumn); 9] = [
     ("accession", CatColumn::Accession),
     ("pack", CatColumn::Pack),
     ("index", CatColumn::Index),
@@ -1836,16 +1849,89 @@ pub const CATALOG_COLUMNS: [(&str, CatColumn); 17] = [
     ("bases", CatColumn::Bases),
     ("md5", CatColumn::Md5),
     ("verbatim", CatColumn::Verbatim),
-    ("species_representative", CatColumn::Representative),
     ("taxonomy", CatColumn::Taxonomy),
-    ("domain", CatColumn::Rank('d')),
-    ("phylum", CatColumn::Rank('p')),
-    ("class", CatColumn::Rank('c')),
-    ("order", CatColumn::Rank('o')),
-    ("family", CatColumn::Rank('f')),
-    ("genus", CatColumn::Rank('g')),
-    ("species", CatColumn::Rank('s')),
 ];
+
+/// The columns for the ranks of an archive that does not name them: those of a lineage written
+/// `d__...;p__...;...;s__...`, by the prefix of each name.
+pub const PREFIX_RANKS: [(&str, char); 7] = [("domain", 'd'), ("phylum", 'p'), ("class", 'c'), ("order", 'o'), ("family", 'f'), ("genus", 'g'), ("species", 's')];
+
+/// The metadata key (`--meta`) under which an archive names the ranks of its lineages, in
+/// order and separated by commas, and the one for the name of the column that says which
+/// genomes are representatives.
+pub const META_RANKS: &str = "ranks";
+pub const META_REPRESENTATIVE: &str = "representative_column";
+/// The name of that column unless the archive gives another.
+pub const REPRESENTATIVE: &str = "representative";
+/// The most ranks an archive may name.
+pub const MAX_RANKS: usize = 64;
+
+/// How an archive names the catalogue columns that are its own to name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewNames {
+    /// The ranks of a lineage, first to last: column `ranks[i]` is the `i`th name of the
+    /// taxonomy. `None`: the columns of [`PREFIX_RANKS`].
+    pub ranks: Option<Vec<String>>,
+    pub representative: String,
+}
+
+impl Default for ViewNames {
+    fn default() -> Self {
+        ViewNames { ranks: None, representative: REPRESENTATIVE.to_string() }
+    }
+}
+
+impl ViewNames {
+    /// From an archive's metadata, checked: names that SQL takes unquoted, no two the same and
+    /// none that of a column every archive has.
+    pub fn from_meta(meta: &[(String, String)]) -> Result<ViewNames> {
+        let get = |key: &str| meta.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.trim()).filter(|v| !v.is_empty());
+        let mut names = ViewNames::default();
+        let name_ok = |n: &str| n.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if let Some(r) = get(META_REPRESENTATIVE) {
+            if !name_ok(r) {
+                bail!("{r:?} cannot name the column of representatives: letters, digits and _, not starting with a digit");
+            }
+            names.representative = r.to_string();
+        }
+        if let Some(list) = get(META_RANKS) {
+            let ranks: Vec<String> = list.split(',').map(|r| r.trim().to_string()).collect();
+            if ranks.len() > MAX_RANKS {
+                bail!("{} ranks, more than {MAX_RANKS}", ranks.len());
+            }
+            if let Some(bad) = ranks.iter().find(|r| !name_ok(r)) {
+                bail!("{bad:?} cannot name a rank: letters, digits and _, not starting with a digit (ranks are given as NAME,NAME,...)");
+            }
+            names.ranks = Some(ranks);
+        }
+        let mut seen: std::collections::HashSet<String> = FIXED_COLUMNS.iter().map(|c| c.0.to_string()).chain(["genes".to_string()]).collect();
+        for n in std::iter::once(&names.representative).chain(names.ranks.iter().flatten()) {
+            // `genes_SET` counts the genes of a set
+            if !seen.insert(n.to_lowercase()) || n.to_lowercase().starts_with("genes_") {
+                bail!("{n:?} is the name of another column of the genomes: the ranks and the column of representatives need names of their own");
+            }
+        }
+        Ok(names)
+    }
+
+    /// Of an archive; names that cannot be used (written by hand with `--meta` by a build that
+    /// did not check them) count as not given.
+    pub fn of(cat: &crate::catalog::Catalog) -> ViewNames {
+        ViewNames::from_meta(&cat.meta).unwrap_or_default()
+    }
+
+    /// The catalogue's columns under these names, in the order `SELECT *` gives them.
+    pub fn columns(&self) -> Vec<(String, CatColumn)> {
+        let mut out: Vec<(String, CatColumn)> = FIXED_COLUMNS[..8].iter().map(|(n, c)| (n.to_string(), *c)).collect();
+        out.push((self.representative.clone(), CatColumn::Representative));
+        out.push((FIXED_COLUMNS[8].0.to_string(), FIXED_COLUMNS[8].1));
+        match &self.ranks {
+            Some(ranks) => out.extend(ranks.iter().enumerate().map(|(i, r)| (r.clone(), CatColumn::Level(i as u8)))),
+            None => out.extend(PREFIX_RANKS.iter().map(|(n, r)| (n.to_string(), CatColumn::Rank(*r)))),
+        }
+        out
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ViewColumn {
@@ -1866,13 +1952,12 @@ pub struct GenomeView {
     /// Genes per genome of each gene set, by (pack, index), worked out when first asked for.
     #[allow(clippy::type_complexity)]
     gene_counts: Vec<std::sync::OnceLock<HashMap<(u32, u32), u32>>>,
-    /// Per rank (in the order of [`RANKS`]) and taxon, where the rank's name is in the taxonomy
-    /// string: a scan over a rank would otherwise split the string for every genome.
-    ranks: [OnceLock<Vec<(u32, u32)>>; 7],
+    /// Per rank column (in the order of [`PREFIX_RANKS`], or of the ranks the archive names) and
+    /// taxon, where the rank's name is in the taxonomy string: a scan over a rank would
+    /// otherwise split the string for every genome.
+    ranks: Vec<OnceLock<Vec<(u32, u32)>>>,
     has_representatives: OnceLock<bool>,
 }
-
-const RANKS: [char; 7] = ['d', 'p', 'c', 'o', 'f', 'g', 's'];
 
 /// The most columns SQLite holds in a table (`SQLITE_MAX_COLUMN`): a stored table and the
 /// `genomes` view must keep within it.
@@ -1898,8 +1983,8 @@ pub fn check_column_names(names: &[String]) -> Result<()> {
 
 /// Check that the `genomes` view over `tables` and `gene_sets` stays within the columns SQLite
 /// holds.
-pub fn check_view_width(tables: &[TableEntry], gene_sets: &[crate::genes::GeneSet]) -> Result<()> {
-    let n = view_columns(tables, gene_sets).len();
+pub fn check_view_width(tables: &[TableEntry], gene_sets: &[crate::genes::GeneSet], names: &ViewNames) -> Result<()> {
+    let n = view_columns(tables, gene_sets, names).len();
     if n > MAX_SQL_COLUMNS {
         bail!("the genomes view of SQL would have {n} columns, more than the {MAX_SQL_COLUMNS} SQLite holds; leave out columns, or drop a table");
     }
@@ -1910,8 +1995,8 @@ pub fn check_view_width(tables: &[TableEntry], gene_sets: &[crate::genes::GeneSe
 /// the gene sets (`genes`, or `genes_SET` when there are several), then every table's but its
 /// key, as `TABLE_COLUMN` where a name is taken, with `_2`, `_3`, ... after a name that is still
 /// taken. No two names are equal ignoring case.
-pub fn view_columns(tables: &[TableEntry], gene_sets: &[crate::genes::GeneSet]) -> Vec<(String, ViewColumn)> {
-    let mut columns: Vec<(String, ViewColumn)> = CATALOG_COLUMNS.iter().map(|(n, c)| (n.to_string(), ViewColumn::Catalog(*c))).collect();
+pub fn view_columns(tables: &[TableEntry], gene_sets: &[crate::genes::GeneSet], names: &ViewNames) -> Vec<(String, ViewColumn)> {
+    let mut columns: Vec<(String, ViewColumn)> = names.columns().into_iter().map(|(n, c)| (n, ViewColumn::Catalog(c))).collect();
     for (i, s) in gene_sets.iter().enumerate() {
         let name = if gene_sets.len() == 1 { "genes".to_string() } else { format!("genes_{}", s.name) };
         columns.push((name, ViewColumn::Catalog(CatColumn::Genes(i))));
@@ -1945,15 +2030,15 @@ impl GenomeView {
     /// Load every table of `archive` (only their keys are decoded).
     pub fn new(archive: Arc<Archive>) -> Result<GenomeView> {
         let tables: Vec<LoadedTable> = archive.catalog.tables.par_iter().map(|e| LoadedTable::load(&archive, e)).collect::<Result<_>>()?;
-        let columns = view_columns(&archive.catalog.tables, &archive.catalog.gene_sets);
+        let columns = view_columns(&archive.catalog.tables, &archive.catalog.gene_sets, &ViewNames::of(&archive.catalog));
         let gene_counts = archive.catalog.gene_sets.iter().map(|_| Default::default()).collect();
-        Ok(GenomeView { archive, tables, columns, gene_counts, ranks: Default::default(), has_representatives: Default::default() })
+        Ok(GenomeView { archive, tables, columns, gene_counts, ranks: rank_caches(), has_representatives: Default::default() })
     }
 
     /// The catalogue's columns only; no table is read.
     pub fn catalog_only(archive: Arc<Archive>) -> GenomeView {
-        let columns = view_columns(&[], &[]);
-        GenomeView { archive, tables: Vec::new(), columns, gene_counts: Vec::new(), ranks: Default::default(), has_representatives: Default::default() }
+        let columns = view_columns(&[], &[], &ViewNames::of(&archive.catalog));
+        GenomeView { archive, tables: Vec::new(), columns, gene_counts: Vec::new(), ranks: rank_caches(), has_representatives: Default::default() }
     }
 
     /// The value of column `col` for genome `id` as text, as `list` writes it (nothing when
@@ -1984,6 +2069,10 @@ impl GenomeView {
 
     /// The names closest to `name`, for "did you mean" in error messages.
     pub fn closest(&self, name: &str) -> Vec<String> {
+        // the column of representatives under the name it had before it could be named
+        if name.eq_ignore_ascii_case("species_representative") {
+            return self.columns.iter().filter(|c| c.1 == ViewColumn::Catalog(CatColumn::Representative)).map(|c| c.0.clone()).collect();
+        }
         closest(name, self.columns.iter().map(|c| c.0.as_str()))
     }
 
@@ -2008,25 +2097,10 @@ impl GenomeView {
                 CatColumn::Taxonomy => Cell::Text(&cat.taxa[g.taxon as usize]),
                 // the name without its "g__" prefix; empty when the taxonomy lacks the rank
                 CatColumn::Rank(r) => {
-                    let taxon = &cat.taxa[g.taxon as usize];
-                    match RANKS.iter().position(|&x| x == r) {
-                        Some(k) => {
-                            let spans = self.ranks[k].get_or_init(|| {
-                                cat.taxa
-                                    .iter()
-                                    .map(|t| {
-                                        let name = rank_of(t, r);
-                                        let at = if name.is_empty() { 0 } else { name.as_ptr() as usize - t.as_ptr() as usize };
-                                        (at as u32, (at + name.len()) as u32)
-                                    })
-                                    .collect()
-                            });
-                            let (a, b) = spans[g.taxon as usize];
-                            Cell::Text(&taxon[a as usize..b as usize])
-                        }
-                        None => Cell::Text(rank_of(taxon, r)),
-                    }
+                    let k = PREFIX_RANKS.iter().position(|x| x.1 == r).unwrap_or(0);
+                    self.rank_cell(g.taxon, k, &|t| rank_of(t, r))
                 }
+                CatColumn::Level(i) => self.rank_cell(g.taxon, i as usize, &|t| level_of(t, i as usize)),
                 CatColumn::Genes(s) => {
                     let counts = self.gene_counts[s].get_or_init(|| cat.gene_sets[s].locate().into_iter().map(|(k, v)| (k, v.2)).collect());
                     match counts.get(&(g.pack, g.index)) {
@@ -2045,6 +2119,25 @@ impl GenomeView {
         })
     }
 
+    /// The name of taxon `taxon` in rank column `k`, which `name` finds in a taxonomy string.
+    fn rank_cell(&self, taxon: u32, k: usize, name: &dyn Fn(&str) -> &str) -> Cell<'_> {
+        let cat = &self.archive.catalog;
+        let text = &cat.taxa[taxon as usize];
+        let Some(cache) = self.ranks.get(k) else { return Cell::Text(name(text)) };
+        let spans = cache.get_or_init(|| {
+            cat.taxa
+                .iter()
+                .map(|t| {
+                    let n = name(t);
+                    let at = if n.is_empty() { 0 } else { n.as_ptr() as usize - t.as_ptr() as usize };
+                    (at as u32, (at + n.len()) as u32)
+                })
+                .collect()
+        });
+        let (a, b) = spans[taxon as usize];
+        Cell::Text(&text[a as usize..b as usize])
+    }
+
     /// Decode the table columns among `cols` in parallel, ahead of a scan.
     pub fn preload(&self, cols: &[ViewColumn]) -> Result<()> {
         cols.par_iter().try_for_each(|c| match c {
@@ -2052,6 +2145,96 @@ impl GenomeView {
             ViewColumn::Catalog(_) => Ok(()),
         })
     }
+}
+
+fn rank_caches() -> Vec<OnceLock<Vec<(u32, u32)>>> {
+    (0..MAX_RANKS).map(|_| OnceLock::new()).collect()
+}
+
+/// A name of a lineage without the prefix some taxonomies write before it: `Escherichia` for
+/// `g__Escherichia`. A prefix is one to three letters before `__`.
+pub fn bare_name(name: &str) -> &str {
+    match name.split_once("__") {
+        Some((p, rest)) if (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphabetic()) => rest,
+        _ => name,
+    }
+}
+
+/// Which name of a lineage a rank is: what `taxa -r` lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RankPick {
+    /// The last name: the taxon the genome is placed in.
+    Last,
+    /// The name at this place, from 0.
+    Level(usize),
+    /// The name written with this prefix (`g` for `g__Escherichia`).
+    Prefix(String),
+}
+
+impl RankPick {
+    /// The name of `taxonomy` at this rank, as it is written; `None` if it has none.
+    pub fn name<'a>(&self, taxonomy: &'a str) -> Option<&'a str> {
+        match self {
+            RankPick::Last => taxonomy.rsplit(';').next(),
+            RankPick::Level(i) => taxonomy.split(';').nth(*i),
+            RankPick::Prefix(p) => taxonomy.split(';').find(|n| n.trim_start().strip_prefix(p.as_str()).is_some_and(|r| r.starts_with("__"))),
+        }
+        .filter(|n| !n.trim().is_empty())
+    }
+
+    /// The rank `asked` for in the archive of `cat`: one of the ranks it names, a prefix its
+    /// lineages are written with (or domain to species for d to s), or a place in the lineage
+    /// counted from 1. `None` asks for the last name of each lineage.
+    pub fn of(cat: &crate::catalog::Catalog, asked: Option<&str>) -> Result<RankPick> {
+        let Some(asked) = asked.map(str::trim).filter(|a| !a.is_empty()) else { return Ok(RankPick::Last) };
+        let names = ViewNames::of(cat);
+        if let Some(i) = names.ranks.iter().flatten().position(|r| r.eq_ignore_ascii_case(asked)) {
+            return Ok(RankPick::Level(i));
+        }
+        let depth = cat.taxa.iter().filter(|t| !t.is_empty()).map(|t| t.split(';').count()).max().unwrap_or(0);
+        if let Ok(n) = asked.parse::<usize>() {
+            if (1..=depth).contains(&n) {
+                return Ok(RankPick::Level(n - 1));
+            }
+        }
+        let mut prefixes: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for n in cat.taxa.iter().flat_map(|t| t.split(';')).map(str::trim) {
+            let bare = bare_name(n);
+            if bare.len() < n.len() {
+                prefixes.insert(&n[..n.len() - bare.len() - 2]);
+            }
+        }
+        let short = asked.trim_end_matches('_');
+        let wanted = PREFIX_RANKS.iter().find(|(n, _)| n.eq_ignore_ascii_case(short)).map_or(short.to_string(), |(_, c)| c.to_string());
+        if let Some(p) = prefixes.iter().find(|p| **p == wanted).or_else(|| prefixes.iter().find(|p| p.eq_ignore_ascii_case(&wanted))) {
+            return Ok(RankPick::Prefix(p.to_string()));
+        }
+        let mut have = Vec::new();
+        if let Some(r) = &names.ranks {
+            have.push(r.join(", "));
+        }
+        if !prefixes.is_empty() {
+            have.push(format!("the prefixes {}", prefixes.iter().copied().collect::<Vec<_>>().join(", ")));
+        }
+        match depth {
+            0 => {}
+            1 => have.push("1 (the place in the lineage)".to_string()),
+            n => have.push(format!("a place in the lineage from 1 to {n}")),
+        }
+        if have.is_empty() {
+            bail!("{asked:?} is not a rank: the genomes of this archive have no taxonomy");
+        }
+        bail!("{asked:?} is not a rank of this archive: it has {}", have.join("; "))
+    }
+}
+
+/// The `i`th name (from 0) of a taxonomy string, without spaces around it and without its
+/// prefix ("" when the lineage is shorter).
+pub fn level_of(taxonomy: &str, i: usize) -> &str {
+    if taxonomy.is_empty() {
+        return "";
+    }
+    taxonomy.split(';').nth(i).map_or("", |n| bare_name(n.trim()))
 }
 
 /// The name of rank `r` in a taxonomy string, without its prefix ("" when it lacks the rank).
@@ -2267,7 +2450,7 @@ mod tests {
     fn stacking_merge_and_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let (a, b) = (dir.path().join("a.tsv"), dir.path().join("b.tsv.gz"));
-        std::fs::write(&a, "accession\tcomp\tflag\tdate\tcountry\nRS_GCF_1.1\t99.5\tt\t2020-01-02\tDenmark\nGB_GCA_2.1\t50\tf\tnone\tDenmark\n").unwrap();
+        std::fs::write(&a, "accession\tcomp\tflag\tdate\tcountry\nGCF_1.1\t99.5\tt\t2020-01-02\tDenmark\n GCA_2.1 \t50\tf\tnone\tDenmark\n").unwrap();
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut gz, b"country\taccession\textra\nSpain\tGCF_3.1\tx\nFrance\tGCF_9.1\ty\n").unwrap();
         std::fs::write(&b, gz.finish().unwrap()).unwrap();
@@ -2353,10 +2536,17 @@ mod tests {
     fn keys_and_names() {
         let mut t = raw("id\taccession\n1\tx\n", false);
         assert!(t.set_key(Some("id")).is_err(), "another column is named accession");
-        let mut t2 = raw("id\tv\nGCF_1.1\t1\nRS_GCF_1.1\t2\n", false);
+        let mut t2 = raw("id\tv\nGCF_1.1\t1\n GCF_1.1\t2\n", false);
         t2.set_key(Some("id")).unwrap();
         let e = encode_raw("meta", &t2, &[], &|_| true, "").err().unwrap();
         assert!(format!("{e}").contains("appears twice"), "{e}");
+        // an accession with a prefix is another genome: its row is left out, and counted
+        let mut t3 = raw("id\tv\nGCF_1.1\t1\nRS_GCF_1.1\t2\nGB_GCF_7.1\t3\n", false);
+        t3.set_key(Some("id")).unwrap();
+        let (_, rep) = encode_raw("meta", &t3, &[], &|a| a == "GCF_1.1", "").unwrap();
+        assert_eq!((rep.rows_kept, rep.not_in_archive, rep.prefixed), (1, 2, Some(("RS_GCF_1.1".to_string(), 1))));
+        let e = encode_raw("meta", &raw("accession\tv\nRS_GCF_1.1\t2\n", false), &[], &|a| a == "GCF_1.1", "").err().unwrap();
+        assert!(format!("{e}").contains("GCF_1.1 is there"), "{e}");
         let _ = &mut t;
         for bad in ["", "Meta", "1x", "genomes", "a-b", "sqlite_x"] {
             assert!(check_table_name(bad).is_err(), "{bad}");
@@ -2464,6 +2654,24 @@ mod tests {
     fn rank_and_closest() {
         assert_eq!(rank_of("d__Bacteria;p__P1;g__Esch;s__Esch coli", 'g'), "Esch");
         assert_eq!(rank_of("d__Bacteria", 's'), "");
+        // by place, for archives that name their ranks: with or without a prefix
+        assert_eq!((level_of("Bacteria; Pseudomonadota;g__Esch", 1), level_of("Bacteria;P;g__Esch", 2), level_of("Bacteria", 1), level_of("", 0)), ("Pseudomonadota", "Esch", "", ""));
+        assert_eq!((bare_name("g__Esch"), bare_name("sp__X y"), bare_name("a__b__c"), bare_name("my__name__"), bare_name("long__x"), bare_name("9__x"), bare_name("__x")), ("Esch", "X y", "b__c", "name__", "long__x", "9__x", "__x"));
+        // the names an archive gives its ranks and its column of representatives
+        let meta = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let n = ViewNames::from_meta(&meta(&[("release", "1"), (META_RANKS, "kingdom, genus,species"), (META_REPRESENTATIVE, "type_strain")])).unwrap();
+        assert_eq!((n.ranks.as_deref(), n.representative.as_str()), (Some(&["kingdom".to_string(), "genus".into(), "species".into()][..]), "type_strain"));
+        let cols: Vec<String> = n.columns().into_iter().map(|c| c.0).collect();
+        assert_eq!(cols, ["accession", "pack", "index", "fasta_bytes", "contigs", "bases", "md5", "verbatim", "type_strain", "taxonomy", "kingdom", "genus", "species"]);
+        let usual: Vec<String> = ViewNames::default().columns().into_iter().map(|c| c.0).collect();
+        assert_eq!(usual[8..], ["representative", "taxonomy", "domain", "phylum", "class", "order", "family", "genus", "species"]);
+        for bad in [[(META_RANKS, "a,,b")], [(META_RANKS, "a b")], [(META_RANKS, "a,A")], [(META_RANKS, "pack")], [(META_RANKS, "genes")], [(META_RANKS, "Genes_prodigal")], [(META_RANKS, "1st")], [(META_RANKS, "representative")], [(META_REPRESENTATIVE, "md5")], [(META_REPRESENTATIVE, "a-b")]] {
+            assert!(ViewNames::from_meta(&meta(&bad)).is_err(), "{bad:?}");
+        }
+        assert!(ViewNames::from_meta(&meta(&[(META_RANKS, "representative"), (META_REPRESENTATIVE, "rep")])).is_ok());
+        // which name of a lineage `taxa -r` lists
+        let t = "d__Bacteria;p__P1;g__Esch;s__Esch coli";
+        assert_eq!((RankPick::Last.name(t), RankPick::Level(1).name(t), RankPick::Level(9).name(t), RankPick::Prefix("g".into()).name(t), RankPick::Prefix("f".into()).name(t), RankPick::Last.name("")), (Some("s__Esch coli"), Some("p__P1"), None, Some("g__Esch"), None, None));
         let names = ["checkm2_completeness", "checkm2_contamination", "genus", "gc_percentage"];
         assert_eq!(closest("checkm2_completenes", names.iter().copied())[0], "checkm2_completeness");
         assert_eq!(closest("completeness", names.iter().copied()), ["checkm2_completeness"]);

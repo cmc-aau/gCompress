@@ -1756,8 +1756,8 @@ pub struct GeneRow {
     pub faa: Option<String>,
 }
 
-/// Check the rows of a genes table: there are some, no genome is named twice (`RS_GCF_1.1` and
-/// `GCF_1.1` are the same genome), and `known` has each of them.
+/// Check the rows of a genes table: there are some, no genome is named twice, and `known` has
+/// each of them.
 pub fn check_gene_rows(rows: &[GeneRow], known: &dyn Fn(&str) -> bool) -> Result<()> {
     if rows.is_empty() {
         bail!("the genes table lists no genomes");
@@ -1775,7 +1775,8 @@ pub fn check_gene_rows(rows: &[GeneRow], known: &dyn Fn(&str) -> bool) -> Result
     }
     if !unknown.is_empty() {
         let n = unknown.len();
-        bail!("{n} genome{} of the genes table {} not in the genome table or the archive: {}{}", if n == 1 { "" } else { "s" }, if n == 1 { "is" } else { "are" }, unknown[..n.min(10)].join(", "), if n > 10 { ", ..." } else { "" });
+        let hint = crate::catalog::source_prefix_hint(unknown.iter().copied(), known);
+        bail!("{n} genome{} of the genes table {} not in the genome table or the archive: {}{}{hint}", if n == 1 { "" } else { "s" }, if n == 1 { "is" } else { "are" }, unknown[..n.min(10)].join(", "), if n > 10 { ", ..." } else { "" });
     }
     Ok(())
 }

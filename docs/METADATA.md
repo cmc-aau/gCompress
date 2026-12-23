@@ -40,7 +40,7 @@ R232's two GTDB metadata files (bacteria and archaea), joined:
 
 | | |
 |---|---|
-| Rows | 901,341, one per genome, keyed by `accession` (`RS_GCF_…`, `GB_GCA_…`) |
+| Rows | 901,341, one per genome, keyed by `accession` (`RS_GCF_…`, `GB_GCA_…`; the prefixes are taken off before the files are given to gCompress, §4) |
 | Columns | 113. Inferred types: 55 integer, 16 floating point, 5 boolean (`t`/`f`), 2 date, 35 text; missing values written `none` |
 | Plain TSV | 1.19 GB |
 | TSV, zstd −19 | 168 MB |
@@ -51,8 +51,9 @@ R232's two GTDB metadata files (bacteria and archaea), joined:
 
 The archive's catalogue already holds, per genome: accession, taxonomy, pack and index, FASTA bytes, bases,
 contigs, MD5 and whether it is stored verbatim. Those are available to SQL without any table (§5.2). Since the
-third review it can also record which genomes are species representatives (`species_representative`, set by
-`--representatives FILE` of `build` or `append`); the GTDB table has that as `gtdb_representative`.
+third review it can also record which genomes are representatives (the column `representative`, or the name
+`--representative-column` gives it; set by `--representatives FILE` of `build` or `append`); the GTDB table has its
+species representatives as `gtdb_representative`.
 
 ## 3. Choice of engine
 
@@ -169,9 +170,11 @@ version 4 catalogue says "unsupported catalogue version 4". The footer and pack 
 
 ### 4.2 The key
 
-Column 0 holds accessions, taken from the column `--key` names. On import they are normalised the way `--list`
-already normalises them (`normalize_accession` trims spaces and drops a leading `RS_` or `GB_`, the prefixes GTDB
-adds; other accessions pass unchanged), and the column is named `accession`.
+Column 0 holds accessions, taken from the column `--key` names. On import the spaces around them are trimmed, as
+`--list` does, and the column is named `accession`. Nothing else is taken off: since gCompress is not tied to GTDB
+([DESIGN.md](DESIGN.md) §31), a key must be the accession as the archive has it. GTDB's metadata files write
+`RS_GCF_…` and `GB_GCA_…`, so the prefix is removed first (`sed -E 's/^(RS|GB)_//'`). Rows left out because of it are
+counted in a warning of their own, and a table none of whose keys match is refused with that hint.
 
 - Rows whose accession is not in the archive, and rows with no accession, are dropped, with a count in a
   warning.
@@ -275,7 +278,7 @@ csvtk filter2 -t -f '$checkm2_completeness >= 95' metadata.tsv | cut -f1 | gcomp
   (integers, floats, booleans, and dates as `YYYY-MM-DD` strings; `None` where missing); `to_pandas()` and
   `to_polars()` convert when those packages are installed, so the module itself gains no dependency.
 - Export writes the values as stored (NULL as an empty cell; a tab or line break inside a value as a space),
-  so a table goes out as it came in, but for the spelling of missing values and accessions without `RS_`/`GB_`.
+  so a table goes out as it came in, but for the spelling of missing values.
   On R232's metadata every other cell matched the input, but for 24 e-values written `1.44e-7` instead of
   `1.44e-07`. A real column written with a fixed number of decimals keeps them (mode 2, §4.1). CSV comes from `gcompress sql --csv`.
 

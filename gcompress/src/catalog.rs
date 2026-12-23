@@ -7,7 +7,7 @@
 //! of metadata (`crate::table`); an archive without tables is still written as version 3.
 //! Version 5 adds, last, the gene set directory (`crate::genes`), after the table directory
 //! if there is one; an archive without genes is written as version 3 or 4.
-//! Version 6 adds, last, which genomes are species representatives (a bit each); an archive
+//! Version 6 adds, last, which genomes are representatives (a bit each); an archive
 //! that does not say is written as version 3, 4 or 5.
 //! Versions 1 and 2 are one zstd frame over a single record stream; they are still read.
 
@@ -72,7 +72,7 @@ pub struct GenomeEntry {
     pub n_records: u32,
     pub md5: [u8; 16],
     pub raw_mode: bool,
-    /// A species representative, as `build` or `append --representatives` was told. When no
+    /// A representative genome, as `build` or `append --representatives` was told. When no
     /// genome is one, the archive does not say ([`Catalog::has_representatives`]).
     pub representative: bool,
 }
@@ -94,7 +94,7 @@ pub struct Catalog {
     pub tables: Vec<TableEntry>,
     /// Gene sets (catalogue version 5).
     pub gene_sets: Vec<GeneSet>,
-    /// The archive says which genomes are species representatives, even if none of those in this
+    /// The archive says which genomes are representatives, even if none of those in this
     /// catalogue is one.
     pub marks_representatives: bool,
 }
@@ -679,7 +679,7 @@ impl Catalog {
         self.taxa = kept;
     }
 
-    /// Whether the archive says which genomes are species representatives.
+    /// Whether the archive says which genomes are representatives.
     pub fn has_representatives(&self) -> bool {
         self.marks_representatives || self.genomes.iter().any(|g| g.representative)
     }
@@ -796,7 +796,7 @@ impl Catalog {
         self.genomes.iter().enumerate().map(|(i, g)| (g.accession.as_str(), i as u32)).collect()
     }
 
-    /// The genome id of each accession (RS_/GB_ prefixes allowed), `None` where the archive
+    /// The genome id of each accession, `None` where the archive
     /// does not hold it. One pass over the genome table, which for a handful of accessions is
     /// several times cheaper than building [`Self::accession_index`].
     pub fn lookup(&self, accessions: &[&str]) -> Vec<Option<u32>> {
@@ -840,7 +840,7 @@ impl Catalog {
 impl Catalog {
     /// Taxa close to `query`, which matched no genome, for a "did you mean" (review U6): the
     /// name in another case or without its rank prefix ("Escherichia coli" for
-    /// "s__Escherichia coli"), names that extend it with a GTDB suffix ("s__Helicobacter
+    /// "s__Escherichia coli"), names that extend it with a suffix as GTDB writes them ("s__Helicobacter
     /// pylori_C" for "s__Helicobacter pylori") or that it extends, and else names a few edits
     /// away. A lineage ("d__Bacteria;p__…") is matched as far as it goes and its first rank
     /// that matches nothing is suggested among the archive's names at that place. At most
@@ -905,12 +905,15 @@ impl Catalog {
     }
 
     /// Accessions of the archive that `acc` (not in it) may have meant: the same assembly with
-    /// another version, or its GenBank/RefSeq twin (GCA_ for GCF_, or the reverse). One
-    /// list per accession, built from one pass over the catalogue.
+    /// another version, its GenBank/RefSeq twin (GCA_ for GCF_, or the reverse), or, first, the
+    /// accession without a leading `RS_` or `GB_` (which is not removed for it). One list per
+    /// accession, built from one pass over the catalogue.
     pub fn suggest_accessions(&self, accs: &[&str]) -> Vec<Vec<String>> {
         // the assembly's number, without its GCA_/GCF_ and its version
         fn number(a: &str) -> Option<&str> {
-            let (_, rest) = normalize_accession(a).split_once('_')?;
+            // also of an accession written with a source's prefix (RS_GCF_...), which is then
+            // suggested without it
+            let (_, rest) = without_source_prefix(a).unwrap_or(a.trim()).split_once('_')?;
             Some(rest.split('.').next().unwrap_or(rest))
         }
         let upper: Vec<String> = accs.iter().map(|a| a.trim().to_ascii_uppercase()).collect();
@@ -920,13 +923,24 @@ impl Catalog {
                 wanted.entry(n).or_default().push(i);
             }
         }
+        let mut bare: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, a) in accs.iter().enumerate() {
+            if let Some(b) = without_source_prefix(a) {
+                bare.entry(b).or_default().push(i);
+            }
+        }
         let mut out = vec![Vec::new(); accs.len()];
-        if wanted.is_empty() {
+        if wanted.is_empty() && bare.is_empty() {
             return out;
         }
         for g in &self.genomes {
+            for &i in bare.get(g.accession.as_str()).into_iter().flatten() {
+                out[i].retain(|a| *a != g.accession);
+                out[i].insert(0, g.accession.clone());
+                out[i].truncate(3);
+            }
             for &i in number(&g.accession).and_then(|n| wanted.get(n)).into_iter().flatten() {
-                if out[i].len() < 3 {
+                if out[i].len() < 3 && !out[i].contains(&g.accession) {
                     out[i].push(g.accession.clone());
                 }
             }
@@ -982,13 +996,26 @@ pub fn nested_dir(accession: &str) -> Option<String> {
     })
 }
 
-/// An accession as archives store it: without GTDB's `RS_` or `GB_` and without spaces around it.
+/// An accession as archives store it: as it is given, without spaces around it. Nothing else is
+/// taken off: the files given to gCompress must name a genome the same way everywhere.
 pub fn normalize_accession(a: &str) -> &str {
+    a.trim()
+}
+
+/// `a` without a leading `RS_` or `GB_`, if it has one. Some sources (GTDB's taxonomy, metadata
+/// and tree files) write accessions so. gCompress does not remove the prefix; this is for
+/// saying so where an accession is not found and would be without it.
+pub fn without_source_prefix(a: &str) -> Option<&str> {
     let a = a.trim();
-    if a.len() > 3 && (a.starts_with("RS_") || a.starts_with("GB_")) {
-        &a[3..]
-    } else {
-        a
+    a.strip_prefix("RS_").or_else(|| a.strip_prefix("GB_")).filter(|r| !r.is_empty())
+}
+
+/// What to tell of `unknown` accessions of which some are `known` without their `RS_` or `GB_`
+/// (empty if none is).
+pub fn source_prefix_hint<'a>(unknown: impl Iterator<Item = &'a str>, known: &dyn Fn(&str) -> bool) -> String {
+    match unknown.filter_map(|a| without_source_prefix(a).filter(|r| known(r)).map(|r| (a.trim(), r))).next() {
+        Some((a, r)) => format!(" ({r} is there: prefixes such as that of {a} are not removed, so take them off in the file)"),
+        None => String::new(),
     }
 }
 
@@ -1054,7 +1081,13 @@ mod tests {
         assert_eq!(lines.len(), MISSES_SHOWN + 1);
         assert_eq!(lines[1], "accession not in the archive: GCF_1.9; did you mean 'GCF_1.1'?");
         assert_eq!(lines[MISSES_SHOWN], "... and 15 more accessions not in the archive");
-        assert_eq!(normalize_accession("RS_GCF_1.1"), "GCF_1.1");
+        // accessions are kept as they are given, apart from spaces around them
+        assert_eq!(normalize_accession(" RS_GCF_1.1\t"), "RS_GCF_1.1");
+        assert_eq!((without_source_prefix("RS_GCF_1.1"), without_source_prefix(" GB_x"), without_source_prefix("GCF_1.1"), without_source_prefix("RS_")), (Some("GCF_1.1"), Some("x"), None, None));
+        // the accession without its prefix is suggested first, and said to be there
+        assert_eq!(d.suggest_accessions(&["RS_GCA_2.1", "GB_GCF_1.1"]), [vec!["GCA_2.1".to_string()], vec!["GCF_1.1".into()]]);
+        assert!(source_prefix_hint(["zzz", "RS_GCA_2.1"].into_iter(), &|a| a == "GCA_2.1").contains("GCA_2.1 is there"));
+        assert_eq!(source_prefix_hint(["zzz", "RS_GCA_2.1"].into_iter(), &|_| false), "");
         assert_eq!(nested_dir("GCF_000005845.2").as_deref(), Some("GCF/000/005/845"));
         assert_eq!(nested_dir("GCA_963974225.1").as_deref(), Some("GCA/963/974/225"));
         assert_eq!(nested_dir("GCA_963974225").as_deref(), Some("GCA/963/974/225"));

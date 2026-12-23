@@ -68,7 +68,8 @@ fn build_extract_roundtrip() {
             std::fs::write(&p, &data).unwrap();
             p
         };
-        let prefix = if i % 3 == 0 { "RS_" } else { "" };
+        // spaces around an accession are not part of it
+        let prefix = if i % 3 == 0 { " " } else { "" };
         tsv.push_str(&format!("{prefix}{acc}\t{}\t{}\n", path.display(), taxa[i % taxa.len()]));
         expected.insert(acc, data);
     }
@@ -145,7 +146,7 @@ fn check_append(dir: &tempfile::TempDir, genomes: &[gcompress::plan::InputGenome
     };
     assert_eq!(packs.iter().map(|p| p.len()).sum::<usize>(), 8);
     check_append_split(&Archive::open(&out).unwrap().catalog, &genomes[0]);
-    let aopts = AppendOptions { remove: vec!["RS_GCF_000000003.1".into()], retaxonomy, ..Default::default() };
+    let aopts = AppendOptions { remove: vec![" GCF_000000003.1".into()], retaxonomy, ..Default::default() };
     let s = append_archive(&out, &fresh, &packs, &refs, &opts, &aopts).unwrap();
     assert_eq!((s.build.n_genomes, s.removed), (8, 1));
     assert!(s.with_reference > 0, "new packs of existing taxa reference old packs");
@@ -221,7 +222,7 @@ fn check_archive(
     assert_eq!(ar.catalog.genomes_in_taxon("d__Bacteria;p__P1;c__C1;o__O1;f__F1").len(), 12);
 
     // single genome by accession (with GTDB prefix)
-    let (ids, missing) = ar.resolve_accessions(["GB_GCF_000000013.1", "GCF_999.1"].into_iter());
+    let (ids, missing) = ar.resolve_accessions([" GCF_000000013.1", "GCF_999.1"].into_iter());
     assert_eq!(missing, vec!["GCF_999.1".to_string()]);
     let one = Mutex::new(Vec::new());
     ar.par_for_each(&ids, true, |_, d| {
@@ -432,7 +433,7 @@ fn rejects_unsafe_accessions() {
         assert!(read_genomes_tsv(&t).is_err(), "{bad:?} accepted");
     }
     let t = dir.path().join("ok.tsv");
-    std::fs::write(&t, "RS_GCF_000005845.2\t/dev/null\ts__X\nmy-genome_1.v2\t/dev/null\ts__X\n").unwrap();
+    std::fs::write(&t, "GCF_000005845.2\t/dev/null\ts__X\nmy-genome_1.v2\t/dev/null\ts__X\n").unwrap();
     assert_eq!(read_genomes_tsv(&t).unwrap().len(), 2);
 }
 
@@ -459,7 +460,7 @@ fn stream_genome_and_budget() {
     build_archive(&genomes, &packs, &out, &BuildOptions { max_memory: Some(1), ..test_opts(0) }).unwrap();
 
     let mut ar = Archive::open(&out).unwrap();
-    assert_eq!(ar.genome("RS_GCF_000000004.1").unwrap(), files[4].1);
+    assert_eq!(ar.genome(" GCF_000000004.1").unwrap(), files[4].1);
     assert!(ar.genome("GCF_999999999.1").is_err());
     ar.max_memory = Some(1);
     let ar = Arc::new(ar);
@@ -582,10 +583,11 @@ fn table_input_edge_cases() {
     assert!(encode_raw("m", &raw, &[], &|a| a == "GCF_9.1", "m.csv").is_ok());
 }
 
-/// The library takes accessions with GTDB's prefixes, or spaces around them, as the
-/// command-line tool does, and refuses a genome given under two spellings.
+/// The library takes accessions with spaces around them, as the command-line tool does, and
+/// refuses a genome given twice. Nothing else is taken off an accession: one written with a
+/// prefix is another genome.
 #[test]
-fn library_strips_gtdb_prefixes() {
+fn library_trims_accessions() {
     use gcompress::archive::{add_genes, append_archive, preview_append, AppendOptions, GeneAddOptions};
     use gcompress::genes::GeneRow;
     let dir = tempfile::tempdir().unwrap();
@@ -593,22 +595,34 @@ fn library_strips_gtdb_prefixes() {
     let accs = ["GCF_000000001.1", "GCF_000000002.1", "GCF_000000003.1"];
     let files: Vec<(&str, Vec<u8>)> = accs.iter().map(|a| (*a, fasta(&[("c1", &random_seq(5_000, &mut seed))], 80))).collect();
     let mut genomes = write_inputs(dir.path(), &files);
-    for (g, spelt) in genomes.iter_mut().zip(["RS_GCF_000000001.1", " GCF_000000002.1", "GB_GCF_000000003.1"]) {
+    for (g, spelt) in genomes.iter_mut().zip(["\tGCF_000000001.1 ", " GCF_000000002.1", "GCF_000000003.1 "]) {
         g.accession = spelt.to_string();
     }
     let out = dir.path().join("a.gcz");
     let reps = |a: &str| std::iter::once(a.to_string()).collect::<std::collections::HashSet<_>>();
-    build_archive(&genomes[..2], &[vec![0, 1]], &out, &BuildOptions { representatives: reps("RS_GCF_000000001.1"), ..test_opts(0) }).unwrap();
+    build_archive(&genomes[..2], &[vec![0, 1]], &out, &BuildOptions { representatives: reps(" GCF_000000001.1"), ..test_opts(0) }).unwrap();
     verify_all(&out, &files[..2]);
     let twice = [genomes[0].clone(), gcompress::plan::InputGenome { accession: accs[0].into(), ..genomes[0].clone() }];
     assert!(build_archive(&twice, &[vec![0, 1]], &dir.path().join("b.gcz"), &test_opts(0)).unwrap_err().to_string().contains("given twice"));
     let marked = || -> Vec<bool> { Archive::open(&out).unwrap().catalog.genomes.iter().map(|g| g.representative).collect() };
     assert_eq!(marked(), [true, false]);
+    {
+        let ar = Archive::open(&out).unwrap();
+        assert_eq!(ar.catalog.genomes.iter().map(|g| g.accession.as_str()).collect::<Vec<_>>(), accs[..2]);
+        assert_eq!(ar.catalog.lookup(&[" GCF_000000001.1", "RS_GCF_000000001.1", "GB_GCF_000000002.1"]), [Some(0), None, None]);
+        // with a prefix it is a genome of its own, stored under that name
+        let other = [gcompress::plan::InputGenome { accession: "RS_GCF_000000001.1".into(), ..genomes[0].clone() }, genomes[0].clone()];
+        let both = dir.path().join("both.gcz");
+        build_archive(&other, &[vec![0, 1]], &both, &test_opts(0)).unwrap();
+        let mut names: Vec<String> = Archive::open(&both).unwrap().catalog.genomes.iter().map(|g| g.accession.clone()).collect();
+        names.sort();
+        assert_eq!(names, ["GCF_000000001.1", "RS_GCF_000000001.1"]);
+    }
     // already there, in any spelling
     assert!(append_archive(&out, &genomes[..1], &[vec![0]], &[None], &test_opts(0), &AppendOptions::default()).is_err());
     let aopts = AppendOptions {
-        representatives: Some(reps("GB_GCF_000000003.1")),
-        retaxonomy: [("RS_GCF_000000001.1".to_string(), "d__B;s__Y".to_string())].into(),
+        representatives: Some(reps(" GCF_000000003.1")),
+        retaxonomy: [(" GCF_000000001.1".to_string(), "d__B;s__Y".to_string())].into(),
         ..Default::default()
     };
     let s = preview_append(&out, &genomes[2..], &[vec![0]], &[None], &aopts).unwrap();
@@ -622,12 +636,12 @@ fn library_strips_gtdb_prefixes() {
     std::fs::write(&gff, "##gff-version 3\nc1\tX\trRNA\t3\t60\t.\t+\t.\tID=r\n").unwrap();
     let row = |a: &str| GeneRow { accession: a.into(), gff: gff.to_str().unwrap().into(), table: None, fna: None, faa: None };
     let opts = GeneAddOptions { set: "x".into(), profile: gcompress::gff::PROFILE_GFF, ..Default::default() };
-    assert!(add_genes(&out, &[row("RS_GCF_000000001.1"), row(accs[0])], &opts, None).err().unwrap().to_string().contains("twice"));
-    assert_eq!(add_genes(&out, &[row("RS_GCF_000000001.1"), row(accs[1])], &opts, None).unwrap().genomes, 2);
+    assert!(add_genes(&out, &[row(" GCF_000000001.1"), row(accs[0])], &opts, None).err().unwrap().to_string().contains("twice"));
+    assert_eq!(add_genes(&out, &[row(" GCF_000000001.1"), row(accs[1])], &opts, None).unwrap().genomes, 2);
 }
 
-/// Review 4 (B77, B78) through the library: an order and a new taxonomy may name genomes as GTDB
-/// does, and a genes table that cannot be stored is refused before the build encodes anything.
+/// Review 4 (B77, B78) through the library: an order and a new taxonomy may name genomes with
+/// spaces around the accession, and a genes table that cannot be stored is refused before the build encodes anything.
 #[test]
 fn library_order_and_gene_rows() {
     use gcompress::archive::{plan_append, BuildGenes, GeneAddOptions};
@@ -645,7 +659,7 @@ fn library_order_and_gene_rows() {
     let order = |prefix: &str| -> HashMap<String, usize> { accs.iter().rev().enumerate().map(|(i, a)| (format!("{prefix}{a}"), i)).collect() };
     let plain = plan_packs(&genomes, Some(&order("")), &popts);
     assert_ne!(plain, plan_packs(&genomes, None, &popts));
-    assert_eq!(plain, plan_packs(&genomes, Some(&order("RS_")), &popts));
+    assert_eq!(plain, plan_packs(&genomes, Some(&order(" ")), &popts));
 
     // two genomes of a species in a pack each, and a third to append
     for g in genomes.iter_mut() {
@@ -658,10 +672,10 @@ fn library_order_and_gene_rows() {
     // neither pack is nearer by taxonomy: the first one
     assert_eq!(home(&HashMap::new(), None), [Some(0)]);
     // beside the second genome in the order
-    let beside: HashMap<String, usize> = [("GB_GCF_000000002.1".to_string(), 0), ("RS_GCF_000000003.1".to_string(), 1)].into();
+    let beside: HashMap<String, usize> = [(" GCF_000000002.1".to_string(), 0), (" GCF_000000003.1".to_string(), 1)].into();
     assert_eq!(home(&HashMap::new(), Some(&beside)), [Some(1)]);
     // the first genome is given another species
-    let moved: HashMap<String, String> = [("RS_GCF_000000001.1".to_string(), "d__B;s__Y".to_string())].into();
+    let moved: HashMap<String, String> = [(" GCF_000000001.1".to_string(), "d__B;s__Y".to_string())].into();
     assert_eq!(home(&moved, None), [Some(1)]);
 
     // genes: a genome twice, one that is not built, and genes that are not of the profile
@@ -677,7 +691,7 @@ fn library_order_and_gene_rows() {
     };
     let generic = gcompress::gff::PROFILE_GFF;
     for (rows, profile, message) in [
-        (vec![row("RS_GCF_000000001.1"), row(accs[0])], generic, "twice"),
+        (vec![row(" GCF_000000001.1"), row(accs[0])], generic, "twice"),
         (vec![row(accs[0]), row(accs[3])], generic, "not in the genome table"),
         (vec![], generic, "lists no genomes"),
         (vec![row(accs[0])], gcompress::genes::PROFILE_PRODIGAL, "do not fit its genome with --gene-profile prodigal"),
@@ -686,5 +700,5 @@ fn library_order_and_gene_rows() {
         assert!(r.as_ref().is_err_and(|e| e.contains(message)), "{message}: {r:?}");
         assert!(left.is_empty(), "{message}: {left:?}");
     }
-    assert_eq!(build(vec![row("RS_GCF_000000001.1"), row(accs[1])], generic), (Ok(Some(2)), vec!["b.gcz".to_string()]));
+    assert_eq!(build(vec![row(" GCF_000000001.1"), row(accs[1])], generic), (Ok(Some(2)), vec!["b.gcz".to_string()]));
 }

@@ -32,6 +32,25 @@ No version has been released yet. Until one is, the archive format may change wi
 
 ### Changed
 
+- gCompress is no longer tied to GTDB. What that changes for GTDB's own files:
+  - Accessions are kept exactly as given. A leading `RS_` or `GB_` is no longer removed, from the genome table or from
+    lists, tables, genes tables and trees, so GTDB's taxonomy, metadata and tree files need it taken off first
+    (`sed -E 's/^(RS|GB)_//'`; for a tree, `sed -E 's/(RS|GB)_(GC[AF]_)/\2/g'`). Where an accession is not found
+    and would be without its prefix, the message says so.
+  - The column that says which genomes are representatives is `representative`, not `species_representative`.
+    `--representative-column NAME` of `build` and `append` gives it another name.
+  - `taxa` lists the last name of each lineage unless `-r` names a rank. For GTDB's lineages that is the species, as
+    before.
+- A taxonomy is any lineage with `;` between its names, with rank prefixes or without, or empty. `build --ranks
+  NAME,NAME,...` names its ranks, which are then columns for `list --columns`, `--where` and `sql` and ranks for
+  `taxa -r`; `append --ranks` names them later. Without it, lineages written `d__...;s__...` have the columns
+  `domain` to `species`, as before.
+- `taxa -r` also takes any prefix the lineages are written with and a place in the lineage (`-r 2`), and an unknown
+  rank is answered with those the archive has. `info` counts the names of every rank, whatever it is called, and
+  the genomes without a taxonomy.
+- `append` finds the pack for a genome of a new taxon by the lineage above it, whatever its names look like.
+- `build` says so when no genome has a taxonomy and no order is given: `order` then decides how small the archive is.
+
 - New packs that `append` adds with a reference pack are split at that pack's size, but not below
   250 Mbp, unless `--max-pack-bases` is given: appending 750 genomes takes 37 s instead of 61 s, for
   0.2% in size.

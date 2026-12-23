@@ -30,7 +30,7 @@ ar.accessions(taxon="s__Escherichia coli") # list of accessions
 ar.entries()                               # (accession, taxonomy, fasta_bytes, contigs, bases, md5) per genome
 ar.taxonomy("GCF_000005845.2")
 
-# species representatives, for archives told which these are (`--representatives FILE` of build or append);
+# representative genomes (for GTDB, the species representatives), for archives told which these are (`--representatives FILE` of build or append);
 # genomes(), accessions() and entries() take it, alone or with the other selections
 ar.has_representatives
 ar.accessions(taxon="g__Escherichia", representatives=True)

@@ -257,7 +257,7 @@ impl Archive {
         })
     }
 
-    /// Those of `ids` (all when `None`) that are species representatives; a ValueError when the
+    /// Those of `ids` (all when `None`) that are representative genomes; a ValueError when the
     /// archive does not say which are.
     fn representatives_of(&self, ids: Option<Vec<u32>>) -> PyResult<Vec<u32>> {
         let core = self.core()?;
@@ -513,7 +513,7 @@ impl Archive {
     /// Accessions of all genomes, or of those in `taxon` (e.g. "g__Escherichia"), and of
     /// those for which the SQL expression `where` is true (as `--where`: any column of the
     /// catalogue or of the archive's tables, e.g. "checkm2_completeness >= 95"). With
-    /// `representatives`, only the species representatives among them; a ValueError if the
+    /// `representatives`, only the representative genomes among them; a ValueError if the
     /// archive does not say which these are.
     #[pyo3(signature = (taxon=None, r#where=None, representatives=false))]
     fn accessions(&self, py: Python<'_>, taxon: Option<&str>, r#where: Option<&str>, representatives: bool) -> PyResult<Vec<String>> {
@@ -532,7 +532,7 @@ impl Archive {
         })
     }
 
-    /// Whether the archive says which genomes are species representatives.
+    /// Whether the archive says which genomes are representative genomes.
     #[getter]
     fn has_representatives(&self) -> PyResult<bool> {
         Ok(self.core()?.catalog.has_representatives())
@@ -606,7 +606,7 @@ impl Archive {
 
     /// One tuple per genome (all, or those in `taxon`): accession, taxonomy, size of the
     /// FASTA file in bytes, number of contigs, number of bases, MD5 of the file (hex). With
-    /// `representatives`, only the species representatives, as for `accessions`.
+    /// `representatives`, only the representative genomes, as for `accessions`.
     #[pyo3(signature = (taxon=None, representatives=false))]
     fn entries(&self, taxon: Option<&str>, representatives: bool) -> PyResult<Vec<Entry>> {
         let core = self.core()?;
@@ -689,7 +689,7 @@ impl Archive {
         Ok(GeneFileIter { stream: Mutex::new(stream), pid: std::process::id(), kind })
     }
 
-    /// GTDB taxonomy string of a genome.
+    /// Taxonomy of a genome: its lineage as the archive was given it (may be empty).
     fn taxonomy(&self, accession: &str) -> PyResult<String> {
         let core = self.core()?;
         let c = &core.catalog;
@@ -707,7 +707,7 @@ impl Archive {
     /// Iterate over genomes as (accession, taxonomy, fasta bytes): those in `taxon`, those
     /// listed in `accessions`, both, or every genome when neither is given; then only those
     /// for which the SQL expression `where` is true, and with `representatives` only the
-    /// species representatives, as for `accessions`. Genomes arrive in no particular order.
+    /// representative genomes, as for `accessions`. Genomes arrive in no particular order.
     /// With `verify`, each is checked against its MD5.
     #[pyo3(signature = (taxon=None, accessions=None, r#where=None, verify=false, representatives=false))]
     fn genomes(&self, py: Python<'_>, taxon: Option<&str>, accessions: Option<&Bound<'_, PyAny>>, r#where: Option<&str>, verify: bool, representatives: bool) -> PyResult<GenomeIter> {

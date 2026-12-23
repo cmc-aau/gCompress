@@ -47,7 +47,7 @@ impl Source {
     fn position(&self, table: Option<usize>, acc: &str) -> Option<usize> {
         let ar = &self.view.archive;
         if let (None, None) = (table, &self.ids) {
-            // the archive's lookup accepts RS_ and GB_; SQL equality does not
+            // the archive's lookup trims spaces; SQL equality does not
             return ar.lookup(&[acc])[0].filter(|&id| ar.catalog.genomes[id as usize].accession == acc).map(|id| id as usize);
         }
         let slot = table.map_or(0, |t| t + 1);
@@ -282,7 +282,7 @@ unsafe impl VTab for Tab {
                 .iter()
                 .map(|(n, c)| {
                     let ty = match c {
-                        ViewColumn::Catalog(crate::table::CatColumn::Accession | crate::table::CatColumn::Md5 | crate::table::CatColumn::Taxonomy | crate::table::CatColumn::Rank(_)) => "TEXT",
+                        ViewColumn::Catalog(crate::table::CatColumn::Accession | crate::table::CatColumn::Md5 | crate::table::CatColumn::Taxonomy | crate::table::CatColumn::Rank(_) | crate::table::CatColumn::Level(_)) => "TEXT",
                         ViewColumn::Catalog(_) => "INTEGER",
                         ViewColumn::Table(t, i) => decl(src.view.tables[*t].column_type(*i)),
                     };
@@ -676,23 +676,31 @@ mod tests {
 
 /// For a query that found nothing: a name written with its rank prefix (`s__Helicobacter
 /// pylori`) where the columns of ranks hold names without it, with what to write instead.
-pub fn prefix_hint(sql: &str) -> Option<String> {
-    const RANKS: [(&str, &str); 7] = [("d__", "domain"), ("p__", "phylum"), ("c__", "class"), ("o__", "order"), ("f__", "family"), ("g__", "genus"), ("s__", "species")];
+pub fn prefix_hint(sql: &str, names: &crate::table::ViewNames) -> Option<String> {
     let tokens = tokens(sql);
     let word = |w: &str| tokens.iter().any(|t| matches!(t, Token::Word(x) | Token::Name(x) if x.eq_ignore_ascii_case(w)));
     // the column `taxonomy` does have the prefixes
     if word("taxonomy") {
         return None;
     }
-    let texts = tokens.iter().filter_map(|t| if let Token::Text(s) = t { Some(s.as_str()) } else { None });
-    let (name, (prefix, column)) = texts.into_iter().find_map(|t| RANKS.iter().find(|(p, c)| t.starts_with(p) && word(c)).map(|r| (t, *r)))?;
-    let bare = &name[prefix.len()..];
+    let mut texts = tokens.iter().filter_map(|t| if let Token::Text(s) = t { Some(s.as_str()) } else { None });
+    let (name, column) = match &names.ranks {
+        // a rank the archive names, and any name written with a prefix
+        Some(ranks) => {
+            let column = ranks.iter().find(|r| word(r))?;
+            (texts.find(|t| crate::table::bare_name(t).len() < t.len())?, column.as_str())
+        }
+        None => texts.find_map(|t| crate::table::PREFIX_RANKS.iter().find(|(c, p)| t.strip_prefix(*p).is_some_and(|r| r.starts_with("__")) && word(c)).map(|r| (t, r.0)))?,
+    };
+    let bare = crate::table::bare_name(name);
     Some(format!("the column {column} holds names without their rank prefix: '{bare}', not '{name}' (--taxon takes the prefix)"))
 }
 
 #[cfg(test)]
 mod hint_tests {
-    use super::prefix_hint;
+    fn prefix_hint(q: &str) -> Option<String> {
+        super::prefix_hint(q, &crate::table::ViewNames::default())
+    }
 
     #[test]
     fn rank_prefixes_in_queries() {

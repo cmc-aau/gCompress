@@ -51,7 +51,8 @@ def main(path, binary):
     fasta = ar.get(first)
     assert hashlib.md5(fasta).hexdigest() == entries[at][5]
     assert fasta == cli(binary, "extract", path, "--genome", first, "-c")
-    assert ar.get("RS_" + first) == fasta, "GTDB prefixes are accepted"
+    assert ar.get(" " + first + "\n") == fasta, "spaces around an accession are not part of it"
+    assert "RS_" + first not in ar, "an accession is the whole name"
     for call in (lambda: ar.get("GCF_999999999.9"), lambda: ar.taxonomy("nope"), lambda: ar.genomes(accessions=["nope"]), lambda: ar.contigs("nope"), lambda: ar.accessions(taxon="g__No_such_genus"), lambda: ar.genomes(taxon="s__No such")):
         try:
             call()

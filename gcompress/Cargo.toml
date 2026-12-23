@@ -3,7 +3,7 @@ name = "gcompress"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.91"
-description = "Compressed, taxonomy-aware archive format and CLI for GTDB genome assemblies"
+description = "Compressed, taxonomy-aware archives of genome assemblies: a command-line tool, a library and a file format"
 license = "MIT"
 publish = false
 

@@ -33,7 +33,13 @@ without those of the versions before it:
 | 3 | nothing of the below | |
 | 4 | tables | the tables' directory: name, place, checksum, rows, column names, types and missing counts |
 | 5 | genes | the gene sets' directory: name, profile, scores, source; per set the gene blobs, each with its pack, place, checksum and the genomes it holds |
-| 6 | marked representatives | one bit per genome, set for species representatives |
+| 6 | marked representatives | one bit per genome, set for the representative genomes |
+
+Two keys of the metadata are read by gCompress itself, and both are optional: `ranks` names the ranks of the
+taxonomy, first to last and separated by commas (`build --ranks`), and `representative_column` names the column that
+says which genomes are representatives (`representative` without it). They only name columns of the genome table as
+`list`, `--where` and SQL show it; nothing stored depends on them, and a reader that does not know them shows them as
+metadata.
 
 Container version 3 marks the sequence codec of the single-table literal model ([DESIGN.md](DESIGN.md) §19.4).
 Archives of containers 1 and 2 hold packs of the earlier codec, which this version does not

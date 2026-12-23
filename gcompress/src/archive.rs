@@ -123,7 +123,7 @@ pub struct BuildOptions {
     /// its pack is encoded without it, and a pack with none left is not written.
     /// [`BuildSummary::failed`] lists them.
     pub keep_going: bool,
-    /// Accessions of the species representatives, which the catalogue then marks. `append`
+    /// Accessions of the representative genomes, which the catalogue then marks. `append`
     /// takes them in [`AppendOptions`].
     pub representatives: std::collections::HashSet<String>,
     /// Genes to store with the genomes (`build` only; [`add_genes`] adds them to an archive).
@@ -247,7 +247,7 @@ const BUILD_MEMORY_BASE: u64 = 64 << 20;
 
 /// Apply `set` to catalogue metadata: a pair replaces the value of its key, in place, and an
 /// empty value removes the key.
-fn merge_meta(meta: &mut Vec<(String, String)>, set: &[(String, String)]) {
+pub fn merge_meta(meta: &mut Vec<(String, String)>, set: &[(String, String)]) {
     for (k, v) in set {
         match (meta.iter().position(|(mk, _)| mk == k), v.is_empty()) {
             (Some(i), true) => {
@@ -588,7 +588,8 @@ pub fn build_archive(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, 
             Some(p) => *p = true,
         }
     }
-    crate::table::check_view_width(&opts.tables.iter().map(|t| t.entry.clone()).collect::<Vec<_>>(), &[])?;
+    let names = crate::table::ViewNames::from_meta(&opts.meta)?;
+    crate::table::check_view_width(&opts.tables.iter().map(|t| t.entry.clone()).collect::<Vec<_>>(), &[], &names)?;
     if let Some(genes) = &opts.genes {
         // before the genomes are encoded, which may take hours
         check_build_genes(genomes, genes)?;
@@ -628,7 +629,7 @@ pub fn build_archive(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, 
     })
 }
 
-/// `genomes` with their accessions as archives store them (without GTDB's `RS_` or `GB_`),
+/// `genomes` with their accessions as archives store them (without spaces around them),
 /// each checked to be usable as a file name and given once.
 fn checked_accessions(genomes: &[InputGenome]) -> Result<Cow<'_, [InputGenome]>> {
     let mut seen = std::collections::HashSet::with_capacity(genomes.len());
@@ -1116,7 +1117,7 @@ pub struct AppendOptions {
     /// another one once it is locked, nothing is written: pack ids, a merged table or the
     /// genomes to restore could belong to an archive that is no longer there.
     pub base: Option<ArchiveState>,
-    /// Accessions of the species representatives: from now on these are the archive's, and no
+    /// Accessions of the representative genomes: from now on these are the archive's, and no
     /// others. `None` keeps those it has.
     pub representatives: Option<std::collections::HashSet<String>>,
 }
@@ -1217,7 +1218,7 @@ fn check_tables_after(cat: &Catalog, aopts: &AppendOptions) -> Result<()> {
     }
     let mut after: Vec<crate::table::TableEntry> = cat.tables.iter().filter(|t| !aopts.drop_tables.contains(&t.name) && !aopts.tables.iter().any(|n| n.entry.name == t.name)).cloned().collect();
     after.extend(aopts.tables.iter().map(|t| t.entry.clone()));
-    crate::table::check_view_width(&after, &cat.gene_sets)
+    crate::table::check_view_width(&after, &cat.gene_sets, &crate::table::ViewNames::of(cat))
 }
 
 fn check_drop_tables(cat: &Catalog, aopts: &AppendOptions) -> Result<()> {
@@ -1345,14 +1346,17 @@ pub fn plan_append(
     order: Option<&HashMap<String, usize>>,
     opts: &crate::plan::PlanOptions,
 ) -> (Vec<Vec<usize>>, Vec<Option<u32>>) {
+    // a lineage, then what it is in: without its last name, then without its last two (for
+    // d__...;g__...;s__... the species, its genus and its family). The first name alone (a
+    // domain or a kingdom) is too wide to be the home of a genome.
     fn key(t: &str, level: usize) -> Option<&str> {
-        match level {
-            0 => Some(t),
-            1 => t.find(";s__").map(|i| &t[..i]),
-            _ => t.find(";g__").map(|i| &t[..i]),
+        let mut t = t;
+        for _ in 0..level {
+            t = &t[..t.rfind(';')?];
         }
+        (!t.is_empty() && (level == 0 || t.contains(';'))).then_some(t)
     }
-    // callers may name genomes as GTDB does (RS_GCF_...), the catalogue never does
+    // callers may leave spaces around an accession, the catalogue never does
     let retaxonomy: HashMap<&str, &str> = retaxonomy.iter().map(|(k, v)| (crate::catalog::normalize_accession(k), v.as_str())).collect();
     let order_given = order;
     let order = order.map(crate::plan::normalized_order);
@@ -1543,6 +1547,11 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
     let mut taxon_id = edit_catalog(&mut cat, aopts, &mut sum, false);
     let old_meta = cat.meta.clone();
     merge_meta(&mut cat.meta, &opts.meta);
+    if cat.meta != old_meta {
+        // the names of the ranks and of the column of representatives are metadata
+        let names = crate::table::ViewNames::from_meta(&cat.meta)?;
+        crate::table::check_view_width(&cat.tables, &cat.gene_sets, &names)?;
+    }
     if genomes.is_empty() && sum.removed == 0 && sum.retaxonomized == 0 && sum.restored == 0 && sum.marked + sum.unmarked == 0 && cat.meta == old_meta && !aopts.changes_tables() {
         // a new catalogue would only add dead space (31 MB each time on GTDB R232)
         sum.unchanged = true;
@@ -1653,7 +1662,7 @@ const LOOKUPS_BEFORE_INDEX: u64 = 16;
 /// A genome from [`Archive::stream`].
 pub struct Genome {
     pub accession: String,
-    /// GTDB taxonomy string, `d__...;s__...`.
+    /// The taxonomy: a lineage, its names separated by `;` (`d__...;s__...`), or empty.
     pub taxonomy: String,
     /// The FASTA file as it was given to `build`, byte for byte (decompressed).
     pub fasta: Vec<u8>,
@@ -2670,7 +2679,7 @@ impl Archive {
         Stream { rx, complete, ended: false }
     }
 
-    /// The genome ids of `accessions` (as [`Catalog::lookup`]; RS_/GB_ prefixes allowed). The first lookups scan the
+    /// The genome ids of `accessions` (as [`Catalog::lookup`]). The first lookups scan the
     /// genome table; once there have been [`LOOKUPS_BEFORE_INDEX`], an index of the accessions
     /// is built and answers the rest.
     pub fn lookup(&self, accessions: &[&str]) -> Vec<Option<u32>> {
@@ -2701,7 +2710,7 @@ impl Archive {
             .collect()
     }
 
-    /// Resolve accessions (RS_/GB_ prefixes allowed) to genome ids: the ids found, and the
+    /// Resolve accessions to genome ids: the ids found, and the
     /// accessions not in the archive.
     pub fn resolve_accessions<'a>(&self, accs: impl Iterator<Item = &'a str>) -> (Vec<u32>, Vec<String>) {
         let accs: Vec<&str> = accs.map(crate::catalog::normalize_accession).collect();
