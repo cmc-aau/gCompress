@@ -15,7 +15,7 @@ Each finding has two markers.
 - **reading**: follows from the code; not run.
 - **unmeasured**: an idea with no number behind it yet.
 
-**Now** says where it stands (last updated 2026-12-22 17:56, Vancouver, BC time, UTC−07:00):
+**Now** says where it stands (last updated 2026-12-22 20:21, Vancouver, BC time, UTC−07:00):
 
 - **fixed** or **done**: in the code, with the check that was made.
 - **partly**: some of it is in the code; the cell says which part is left.
@@ -37,6 +37,7 @@ reviewed.
 | 9. Second review (2026-12-21) | E1, E2: decoding about a quarter and encoding about a fifth faster on pooled packs, same format. E3 and C1 were measured and not adopted. All 29 bugs, B20–B48, are fixed. E4–E12 and U1–U14 are done (R232 plans 2.5–3.8x faster, build memory 12–32% lower, point lookups a quarter faster with 40% less memory) | none |
 | 10. Third review (2026-12-22) | all 24 bugs, B49–B72, and the smaller ones of §10.1; E13–E20 (pooled packs encode about 16% faster, gzip output at nearly the speed of plain, a genus's proteins in 20 GB, not 129); U15–U20 | none |
 | 11. Timing and size against earlier versions (2026-12-23) | no unexplained loss of speed or size | none: P1 (indexing reference packs), P2 (smaller packs in `append`) and P3 (extracting an updated archive in half the time) are done |
+| 12. Outside review (2026-12-23) | 21 of its 22 bugs are fixed or documented and one cannot happen; C2 makes R232 about 1.4% smaller without a format change | the small speedups E4, E8 and E10, and the features of §12.3 |
 
 How far the addressed items were taken:
 
@@ -713,3 +714,55 @@ counting GC and complementing genes many bases at a time (`verify` with genes 1�
 Where the rest of the time goes: extraction is 96% sequence decoding (literals 55%, range coder 26%), which E1 and E13
 have already worked on. `verify` with genes spends 57% on rebuilding genes, spread over many lines, none above
 4%. From 8 to 64 threads, extraction runs 4.4 times as fast and `verify` with genes 4.1 times.
+
+## 12. Outside review (2026-12-23)
+
+Another reviewer (Gemini) went through commit ffd37fd. Each finding was checked here against the code, and the main ones by
+running them. The ids are that review's own, and are not those of the sections above.
+
+### 12.1 Bugs
+
+| ID | Finding | Evidence | Now |
+|---|---|---|---|
+| B1 | `list --genome` of a genome that is no representative left `species_representative` empty instead of `no`. | confirmed | **fixed** |
+| B2 | Python's `set_threads` after `fork` dropped a thread pool of the parent. | reading; 200 forks showed no hang | **fixed**, as in `pool()` |
+| B3 | SQLite's memory limit is one for the process, so archives with different budgets share it. | reading | documented for Python |
+| B4 | In anchor mode the decoder did not check that a far match and a copy's length stay within the anchors and the genome's own block. | reading | **fixed**, test `copies_stay_in_scope` |
+| B5 | `table add --merge` forgot the types of the stored columns: a version `1.10` became `1.1`, with a warning. | confirmed | **fixed**: text stays text and real stays real where that loses nothing |
+| B6 | A catalogue of version 1 or 2 was decompressed without a size limit. | reading | **fixed** |
+| B7 | Opening an archive did not check where its gene blobs lie. | reading | **fixed** |
+| B8 | A damaged key column of a table might be skipped. | reading | not a bug: loading the table already decodes that column and fails |
+| B9 | `order --tree` ignored quoted leaf names. GTDB's trees have none. | confirmed | **fixed** |
+| B10 | `extract --files proteins --skip-existing` counted genomes without genes as already there. | confirmed | **fixed** |
+| B11 | `append --representatives` did not put representatives first in packs with a reference. | confirmed: some 14,000 in R226 updated to R232 | **fixed** for new appends |
+| B12 | A GFF whose `##FASTA` section starts with a contig shorter than the lines was refused. | confirmed | **fixed** |
+| B13, B14 | `repair` did not check that the file was not replaced meanwhile, nor `table drop` that the archive had not changed. | reading | **fixed**; no test, as they need a race |
+| B15 | `accession = 1.5` in SQL found nothing where a scan does. | reading | **fixed** |
+| B16 | The default memory budget ignored what other programs in the same control group use. | reading | **fixed** |
+| B17–B19 | Crafted gene blobs and pack directories: an unchecked sum, two line widths for one record, a gene shorter than a codon. | reading | **fixed** |
+| B20, B21 | Timestamps with impossible days; a byte order mark followed by a space. | reading | **fixed** |
+| B22 | Python's `fetch_regions` raised `ValueError` for a missing accession, not `KeyError`; `caller_gc=True` was ignored for genes that are not Prodigal's. | confirmed; reading | **fixed**: `KeyError`, and `ValueError` |
+
+`info` also showed changes of gene sets as part of the build, and counted only appends among the changes that left old
+catalogues: both fixed. The command-line test `outside_review` covers most of these.
+
+### 12.2 Speed and compression
+
+| ID | Finding | Measured | Now |
+|---|---|---|---|
+| E3 | `build --genes` and `append --genes` opened the gene files one by one. | 45 ms a file on the network file system, 6 ms on 8 threads: about 11 hours against 1.5 for R232's 901,340 | **done**, on all threads; not timed on all of R232 |
+| C2 | Matches are chosen as if every literal cost 2 bits. | the R232 sample −1.37%, Campylobacterales −6.30% ([DESIGN.md](DESIGN.md) §27) | **done** |
+| C5 | Model transitions apart from transversions. | −0.44% on pooled and −0.79% on species packs, but pooled packs decode 6% slower and the format changes | **dropped**: too little for slower reading |
+| C1, C6 | Fewer index entries in long matches; literal contexts of 7 or 8 bases, or other rates. | C1 +0.04%; C6 +0.06% to +0.64% | **dropped** |
+| E1 | A string is allocated for each gene's GC. | `verify` of 26 million genes: no difference | **dropped** |
+| E2 | Genes are translated for each candidate header style. | 15% of the time of `genes add` for *E. coli* with FASTA files, none without | **dropped** |
+| E5 | K-mers are hashed twice when indexed. | 2% slower on one pack, 3% faster on another | **dropped** |
+| E4, E8, E10 | A misspelt taxon takes 1.0 s, not 0.2; a Python iterator waits on a pool thread; `, *` inside a string in SQL reads every column (0.9 s, not 0.4). | confirmed | **open**, small |
+
+C8 (CRLF files) helps nothing in GTDB: R232 has no genome stored byte for byte. C3, C4, C7, C9, E6, E7, E9 and E11 were only read; none
+looked worth more than a small gain.
+
+### 12.3 Features it suggests
+
+**Open**: `build --genes` and `append --genes` for gene callers other than Prodigal; type hints and a selection of
+representatives in Python; tables, genes and unused space in `stats`; splitting `main.rs`.

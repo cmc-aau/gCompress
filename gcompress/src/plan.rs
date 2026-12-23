@@ -22,11 +22,17 @@ pub const MAX_GENOME_BASES: u64 = 1 << 40;
 /// Check that every input file is a file that can be opened and read, before hours of encoding
 /// reach the one that is not. Lists up to ten problems.
 pub fn check_inputs(genomes: &[InputGenome]) -> Result<()> {
-    let progress = crate::progress::Progress::new("Checking input files", genomes.len() as u64, crate::progress::Unit::Items);
-    let bad: Vec<String> = genomes
+    check_files("Checking input files", &genomes.iter().map(|g| (g.accession.as_str(), g.path.as_str())).collect::<Vec<_>>())
+}
+
+/// [`check_inputs`] for any files, as (accession, path); `label` names the progress bar. Many are
+/// opened at once: on a network file system each takes tens of milliseconds.
+pub fn check_files(label: &str, files: &[(&str, &str)]) -> Result<()> {
+    let progress = crate::progress::Progress::new(label, files.len() as u64, crate::progress::Unit::Items);
+    let bad: Vec<String> = files
         .par_iter()
-        .filter_map(|g| {
-            let r = check_input(g);
+        .filter_map(|&(accession, path)| {
+            let r = check_file(accession, path);
             progress.inc(1);
             r
         })
@@ -39,19 +45,23 @@ pub fn check_inputs(genomes: &[InputGenome]) -> Result<()> {
 /// be opened or read (no permission, a failing disk), or is compressed in a way gCompress does
 /// not read.
 pub fn check_input(g: &InputGenome) -> Option<String> {
-    match std::fs::metadata(&g.path) {
+    check_file(&g.accession, &g.path)
+}
+
+fn check_file(accession: &str, path: &str) -> Option<String> {
+    match std::fs::metadata(path) {
         Ok(m) if m.is_file() => {
             let mut head = [0u8; 6];
-            match std::fs::File::open(&g.path).and_then(|f| std::os::unix::fs::FileExt::read_at(&f, &mut head, 0)) {
+            match std::fs::File::open(path).and_then(|f| std::os::unix::fs::FileExt::read_at(&f, &mut head, 0)) {
                 Ok(n) => match crate::archive::input_compression(&head[..n]) {
-                    crate::archive::InputCompression::Unsupported(what) => Some(format!("{}: {} is {what}-compressed; gCompress reads plain, gzip and zstd files", g.accession, g.path)),
+                    crate::archive::InputCompression::Unsupported(what) => Some(format!("{accession}: {path} is {what}-compressed; gCompress reads plain, gzip and zstd files")),
                     _ => None,
                 },
-                Err(e) => Some(format!("{}: {}: {e}", g.accession, g.path)),
+                Err(e) => Some(format!("{accession}: {path}: {e}")),
             }
         }
-        Ok(_) => Some(format!("{}: {} is not a file", g.accession, g.path)),
-        Err(e) => Some(format!("{}: {}: {e}", g.accession, g.path)),
+        Ok(_) => Some(format!("{accession}: {path} is not a file")),
+        Err(e) => Some(format!("{accession}: {path}: {e}")),
     }
 }
 
@@ -343,13 +353,15 @@ pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>
         i = j;
     }
     flush(&mut pool, &mut pool_bases, &mut packs);
-    if !opts.representatives.is_empty() {
-        // stable: the representatives keep their order, and so do the other genomes
-        for p in packs.iter_mut() {
-            p.sort_by_key(|&g| later[g]);
-        }
+    for p in &mut packs {
+        representatives_first(p, |g| !later[g]);
     }
     packs
+}
+
+/// Move the representatives of `pack` to its front. They keep their order, and so do the others.
+pub(crate) fn representatives_first(pack: &mut [usize], is_representative: impl Fn(usize) -> bool) {
+    pack.sort_by_key(|&g| !is_representative(g));
 }
 
 #[cfg(test)]

@@ -90,6 +90,9 @@ pub struct Catalog {
     pub tables: Vec<TableEntry>,
     /// Gene sets (catalogue version 5).
     pub gene_sets: Vec<GeneSet>,
+    /// Set in a catalogue read for a few genomes ([`Self::from_stored_only`]) when the archive
+    /// marks representatives, whether or not one of those genomes is one.
+    pub marks_representatives: bool,
 }
 
 /// Compress sections and put the section table in front: the stored form of a catalogue.
@@ -311,7 +314,7 @@ impl Catalog {
     fn from_stored_with(data: &[u8], only: Option<&std::collections::HashSet<&str>>) -> Result<Catalog> {
         if !data.starts_with(CATALOG_MAGIC) {
             // versions 1 and 2: one zstd frame over the record stream
-            let mut c = Catalog::deserialize(&zstd::stream::decode_all(data).context("decompressing the catalogue")?)?;
+            let mut c = Catalog::deserialize(&unzstd(data).context("decompressing the catalogue")?)?;
             if let Some(only) = only {
                 c.keep_only(only);
             }
@@ -574,6 +577,7 @@ impl Catalog {
                 bail!("trailing bytes in catalogue taxonomy");
             }
         }
+        self.marks_representatives = reps.is_some();
         let n_packs = self.packs.len();
         // where each genome chunk starts in the genome table
         let starts: Vec<usize> = sections.iter().scan(0, |at, s| Some(std::mem::replace(at, *at + if s.0 == SEC_GENOMES { s.1 as usize } else { 0 }))).collect();
@@ -642,6 +646,7 @@ impl Catalog {
 
     /// Keep only the genomes of `only` and the taxa they use (see [`Self::from_stored_only`]).
     fn keep_only(&mut self, only: &std::collections::HashSet<&str>) {
+        self.marks_representatives = self.has_representatives();
         self.genomes.retain(|g| only.contains(g.accession.as_str()));
         let mut used = vec![u32::MAX; self.taxa.len()];
         let mut kept = Vec::new();
@@ -658,7 +663,7 @@ impl Catalog {
 
     /// Whether the archive says which genomes are species representatives.
     pub fn has_representatives(&self) -> bool {
-        self.genomes.iter().any(|g| g.representative)
+        self.marks_representatives || self.genomes.iter().any(|g| g.representative)
     }
 
     fn check_references(&self) -> Result<()> {
@@ -984,6 +989,7 @@ mod tests {
             meta: vec![],
             tables: vec![],
             gene_sets: vec![],
+            marks_representatives: false,
             taxa: vec![
                 "d__Bacteria;p__P;c__C;o__O;f__F;g__Escherichia;s__Escherichia coli".into(),
                 "d__Bacteria;p__P;c__C;o__O;f__F;g__Escherichia_A;s__Escherichia_A sp1".into(),
@@ -1073,6 +1079,7 @@ mod tests {
             genomes,
             tables: vec![],
             gene_sets: vec![],
+            marks_representatives: false,
         }
     }
 

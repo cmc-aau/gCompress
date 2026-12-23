@@ -32,6 +32,15 @@ fn runtime(e: anyhow::Error) -> PyErr {
     PyRuntimeError::new_err(format!("{e:#}"))
 }
 
+/// `caller_gc` is for Prodigal's files; a ValueError for a gene set of another kind.
+fn check_caller_gc(core: &gcompress_core::archive::Archive, set: Option<&str>, caller_gc: bool) -> PyResult<()> {
+    let set = &core.catalog.gene_sets[core.gene_set(set).map_err(runtime)?];
+    if caller_gc && set.profile != gcompress_core::genes::PROFILE_PRODIGAL {
+        return Err(PyValueError::new_err(format!("caller_gc applies to Prodigal's files; gene set {} holds {} genes, whose files have no gc_cont", set.name, gcompress_core::genes::profile_name(set.profile))));
+    }
+    Ok(())
+}
+
 /// The thread pool: the process it was made in, and the pool (`None` until first used).
 struct Pool {
     pid: u32,
@@ -539,7 +548,7 @@ impl Archive {
     /// "gff" (the caller's GFF: Prodigal's, or NCBI's for a set of the ncbi profile), "genes"
     /// (gene FASTA) or "proteins" (protein FASTA). `set` names the gene set when the archive
     /// has several. With `caller_gc`, each gene's gc_cont is the gene caller's value, as in
-    /// Prodigal's own files, not the GC of the gene itself (Prodigal's profile).
+    /// Prodigal's own files, not the GC of the gene itself; a ValueError for other sets.
     #[pyo3(signature = (accession, kind="proteins", set=None, caller_gc=false))]
     fn gene_file(&self, py: Python<'_>, accession: &str, kind: &str, set: Option<&str>, caller_gc: bool) -> PyResult<String> {
         use gcompress_core::genes::Want;
@@ -551,6 +560,7 @@ impl Archive {
         };
         self.id(accession)?;
         let core = self.core()?;
+        check_caller_gc(&core, set, caller_gc)?;
         let f = work(py, || core.gene_files(accession, set, want))?.map_err(runtime)?;
         let text = match kind {
             "gff" => f.gff,
@@ -575,6 +585,7 @@ impl Archive {
         };
         let ids = self.accession_ids(&accession_list(accessions)?)?;
         let core = self.core()?;
+        check_caller_gc(&core, set, caller_gc)?;
         let files = work(py, || core.gene_files_of(&ids, set, want))?.map_err(runtime)?;
         files
             .into_iter()
@@ -678,6 +689,7 @@ impl Archive {
             };
             rs.push(Region { accession: t.get_item(0)?.extract()?, contig: t.get_item(1)?.extract()?, range });
         }
+        self.accession_ids(&rs.iter().map(|r| r.accession.clone()).collect::<Vec<_>>())?;
         let core = self.core()?;
         let seqs = work(py, || core.fetch_regions(&rs))?;
         seqs.into_iter()
@@ -725,7 +737,10 @@ fn set_threads(n: usize) -> bool {
     let mut p = POOL.lock().unwrap_or_else(|e| e.into_inner());
     if p.threads != n {
         p.threads = n;
-        p.pool = None;
+        // as in `pool`: threads made before a fork cannot be joined in the child
+        if let Some(old) = p.pool.take().filter(|_| p.pid != std::process::id()) {
+            std::mem::forget(old);
+        }
     }
     true
 }

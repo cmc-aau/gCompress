@@ -1422,7 +1422,9 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
                 .filter(|&id| {
                     let g = &ar.catalog.genomes[id as usize];
                     let dir = dir_of(&g.accession);
-                    !names_of(g).iter().all(|n| dir.join(n).exists())
+                    // a genome with no files to write (no genes) is left for the warning below
+                    let names = names_of(g);
+                    names.is_empty() || !names.iter().all(|n| dir.join(n).exists())
                 })
                 .collect();
             if ids.len() < before {
@@ -1985,11 +1987,9 @@ fn read_genes_arg(set: &str, file: &std::path::Path, scores: bool, held: &dyn Fn
     if let Some(r) = rows.iter().find(|r| !held(gcompress::catalog::normalize_accession(&r.accession))) {
         bail!("--genes {set}: {} is not in the genome table or the archive", r.accession);
     }
-    for r in &rows {
-        for f in std::iter::once(&r.gff).chain(r.fna.iter()).chain(r.faa.iter()) {
-            std::fs::File::open(f).with_context(|| format!("--genes {set}: {}: opening {f}", r.accession))?;
-        }
-    }
+    let files: Vec<(&str, &str)> = rows.iter().flat_map(|r| std::iter::once(&r.gff).chain(r.fna.iter()).chain(r.faa.iter()).map(|f| (r.accession.as_str(), f.as_str()))).collect();
+    info!("Checking that the {} gene files of set {set} can be read.", commas(files.len() as u64));
+    gcompress::plan::check_files("Checking gene files", &files).with_context(|| format!("--genes {set}"))?;
     if let Some(s) = cat.and_then(|c| c.gene_sets.iter().find(|s| s.name == set)) {
         if s.profile != PROFILE_PRODIGAL {
             bail!("--genes {set}: gene set {set} holds {} genes; --genes adds Prodigal's", profile_name(s.profile));
@@ -2142,7 +2142,7 @@ fn cmd_table_drop(a: TableDropArgs) -> Result<()> {
     let ar = open_to_change(&a.archive)?;
     find_table(&ar, &a.name)?;
     let params = format!("table drop {}", a.name);
-    append_archive(&a.archive, &[], &[], &[], &BuildOptions { params, ..Default::default() }, &AppendOptions { drop_tables: vec![a.name.clone()], ..Default::default() })?;
+    append_archive(&a.archive, &[], &[], &[], &BuildOptions { params, ..Default::default() }, &AppendOptions { drop_tables: vec![a.name.clone()], base: Some(ar.state), ..Default::default() })?;
     info!("Dropped table {} from {}; its space is unused until `gcompress compact`.", a.name, a.archive.display());
     Ok(())
 }
@@ -2396,10 +2396,10 @@ fn plural(n: u64, one: &str, many: &str) -> String {
 }
 
 /// One screen about an archive, from the catalogue alone (no pack is read).
-/// The steps recorded in a catalogue's parameters: the build, then each append, subset and
-/// compact ("build params | append <time>: ... | subset <time>: ...").
+/// The steps recorded in a catalogue's parameters: the build, then each append, change of a
+/// gene set, subset and compact ("build params | append <time>: ... | subset <time>: ...").
 fn param_steps(params: &str) -> Vec<(&'static str, &str)> {
-    const STEPS: [(&str, &str); 3] = [(" | append ", "Append"), (" | subset ", "Subset"), (" | compact ", "Compact")];
+    const STEPS: [(&str, &str); 4] = [(" | append ", "Append"), (" | genes ", "Gene set"), (" | subset ", "Subset"), (" | compact ", "Compact")];
     let mut out = Vec::new();
     let (mut label, mut rest) = ("Build", params);
     while let Some((at, skip, next)) = STEPS.iter().filter_map(|(sep, l)| rest.find(sep).map(|at| (at, sep.len(), *l))).min() {
@@ -2522,10 +2522,11 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
     writeln!(o, "{:W$}{created}, by {} (container v{}, catalogue v{})", "Created", c.tool_version, ar.format_version, c.version)?;
     // the codec's tuning constants are in `stats`; here they would bury the options that matter
     let params = without_dirs(&elide_braces(&timestamp::humanize(&c.params)));
-    let mut appends = 0u64;
+    // changes made in place, each of which left the catalogue before it in the file
+    let mut changes = 0u64;
     for (label, text) in param_steps(&params) {
         writeln!(o, "{:W$}{text}", label)?;
-        appends += (label == "Append") as u64;
+        changes = if matches!(label, "Append" | "Gene set") { changes + 1 } else { 0 };
     }
     for (k, v) in &c.meta {
         writeln!(o, "{:W$}{k} = {v}", "Metadata")?;
@@ -2652,7 +2653,7 @@ fn cmd_info(a: InfoArgs) -> Result<()> {
             (false, true) => " and replaced or dropped genes",
             (false, false) => "",
         };
-        writeln!(o, "  {:<13}{} of earlier catalogues{tables}, from {}", "catalogues", scaled(old_catalogs, "B"), plural(appends, "append", "appends"))?;
+        writeln!(o, "  {:<13}{} of earlier catalogues{tables}, from {}", "catalogues", scaled(old_catalogs, "B"), plural(changes, "change", "changes"))?;
     }
     if ar.trailing_bytes > 0 {
         writeln!(

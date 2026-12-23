@@ -40,17 +40,12 @@ pub fn parse(s: &str) -> Option<u64> {
     if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b[19] != b'Z' {
         return None;
     }
-    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
-    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let num = |r: std::ops::Range<usize>| s.get(r).filter(|t| t.bytes().all(|b| b.is_ascii_digit()))?.parse::<i64>().ok();
+    let days = crate::table::parse_date(s.get(..10)?)?;
     let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+    if hh > 23 || mm > 59 || ss > 60 {
         return None;
     }
-    let y = y - i64::from(m <= 2);
-    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
     u64::try_from(days * 86_400 + hh * 3_600 + mm * 60 + ss).ok()
 }
 
@@ -91,7 +86,9 @@ mod tests {
             assert_eq!(parse(&utc_iso(secs)), Some(secs), "{secs}");
         }
         assert_eq!(parse("yesterday"), None);
-        assert_eq!(parse("2026-13-01T00:00:00Z"), None);
+        for bad in ["2026-13-01T00:00:00Z", "2026-02-29T00:00:00Z", "2026-04-31T00:00:00Z", "2026-01-01T-1:-1:-1Z", "2026-01-01T+1:00:00Z", "+026-01-01T00:00:00Z", "2026-01-01T24:00:00Z"] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
     }
 
     #[test]

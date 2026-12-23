@@ -393,6 +393,12 @@ pub struct ParseStats {
 
 const JUMP_W: usize = 64;
 
+/// What a literal costs, in 16ths of a bit, by how many of the last 16 bases the most recent
+/// diagonal predicted. The coder codes a base that was predicted in a small fraction of a bit, so
+/// where the diagonal does well, another match saves far less than the 2 bits a base of a genome
+/// takes on its own. The values were chosen by archive size, on 15 packs of R232 (DESIGN.md §27).
+const LITERAL_COST: [i64; 17] = [32, 32, 32, 32, 30, 30, 28, 26, 24, 22, 18, 16, 12, 10, 6, 4, 1];
+
 /// Number of positions in `[i, i + w)` where the diagonal predicts the base correctly.
 #[inline]
 fn ident(s: &[u8], dg: Diag, sc: &Scope, i: usize, w: usize) -> usize {
@@ -525,6 +531,8 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
         let mut ahead_pos = usize::MAX;
         // hashes (forward, reverse complement) of the k-mers looked ahead at, by position
         let mut ring = [(usize::MAX, false, (0usize, 0u64), (0usize, 0u64)); AHEAD];
+        // the position where the last match ended
+        let mut after_match = usize::MAX;
 
         while i < be {
             // positions passed since the last visit (many after a match): their buckets are
@@ -543,6 +551,20 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
                     next_ins += p.step as usize;
                 }
             }
+            if after_match == i {
+                for q in i..i + NEAR_AHEAD {
+                    let near = ring[q % AHEAD];
+                    if near.0 != q {
+                        break;
+                    }
+                    for pp in idx.get_hashed(near.2) {
+                        crate::hint::prefetch(s, pp);
+                    }
+                    for pos in idx.get_hashed(near.3) {
+                        crate::hint::prefetch(s, pos + k - 1);
+                    }
+                }
+            }
             let room = be - i;
             // best: (score, cur_start, match, kind)
             let mut best: Option<(i64, usize, Match, Kind)> = None;
@@ -557,7 +579,10 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
                 if m.len < min {
                     return;
                 }
-                let score = 2 * m.len as i64 - kind_cost(kind, cs as u64, &m);
+                // going on along the same diagonal keeps the full price: a long match is cheaper
+                // than a run of literals, however well they are predicted
+                let per_base = if kind == Kind::Rep(0) || cache.n == 0 { 32 } else { LITERAL_COST[(phits & 0xFFFF).count_ones() as usize] };
+                let score = per_base * m.len as i64 / 16 - kind_cost(kind, cs as u64, &m);
                 if score > 0 && best.is_none_or(|b| score > b.0) {
                     *best = Some((score, cs, m, kind));
                 }
@@ -723,6 +748,18 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
                     i = cs + m.len as usize;
                     lit_start = i;
                     phits = 0xFFFF;
+                    // nothing was asked for ahead of the positions after a match: their buckets
+                    // are asked for here, and arrive while the k-mers of the match are indexed
+                    let mut kmer = 0u64;
+                    for q in i..(i + AHEAD).min((be + 1).saturating_sub(k)) {
+                        kmer = if q == i { kmer_at(s, q, k) } else { ((kmer << 2) | s[q + k - 1] as u64) & kmask };
+                        let (qf, qr) = (kmer & smask, rc_kmer(kmer, p.k) & smask);
+                        let (hf, hr) = (idx.hash(qf), idx.hash(qr));
+                        idx.prefetch_hashed(hf);
+                        idx.prefetch_hashed(hr);
+                        ring[q % AHEAD] = (q, qf == qr, hf, hr);
+                    }
+                    after_match = i;
                 }
             }
         }

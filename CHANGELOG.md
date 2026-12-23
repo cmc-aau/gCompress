@@ -32,6 +32,13 @@ No version has been released yet. Until one is, the archive format may change wi
   0.2% in size.
 - Archives updated with `append` are extracted in about half the time and memory: R226 updated to R232 in 11 min
   and 42 GB instead of 22 min and 87 GB.
+- Archives are smaller: about 1.4% on a sample of R232, and more for species with many varied genomes (6% for
+  the Campylobacterales). The format is the same. Building takes about the same CPU time, but a pack of a large, varied
+  species takes up to half as long again.
+- `table add --merge` keeps the type of a column stored as text or as real, so `--types` need not be repeated.
+- The default memory budget leaves out what other programs in the same Slurm job or control group use.
+- `build --genes` and `append --genes` check their gene files on all threads, which saves hours for all of GTDB on a
+  network file system.
 - A header row in the genome table of `build`, `append` and `order` is skipped if its first column is
   `accession`, as in the other tables and lists.
 - On macOS, half of the installed memory is taken as available when `--max-memory` is not given. There

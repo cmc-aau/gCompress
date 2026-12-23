@@ -1159,6 +1159,9 @@ pub struct RawTable {
     /// For each row, its file (index into `files`) and line, for messages.
     origin: Vec<(u32, u64)>,
     pub files: Vec<String>,
+    /// The types that columns with values have in the archive, for a table merged into: a
+    /// column stored as text or as real stays that, so `--types` need not be given again.
+    stored_types: HashMap<String, ColType>,
 }
 
 /// A decompressor on a thread of its own, read here a block at a time, so inflating and parsing
@@ -1326,7 +1329,7 @@ impl RawTable {
             let mut map = Vec::with_capacity(fields.len());
             let mut seen = HashSet::new();
             for (k, name) in fields.iter().enumerate() {
-                let name = name.trim().trim_start_matches('\u{feff}');
+                let name = name.trim_start_matches('\u{feff}').trim();
                 let name = if name.is_empty() { format!("column_{}", k + 1) } else { name.to_string() };
                 if !seen.insert(name.clone()) {
                     bail!("{}: column {name:?} appears twice in the header", path.display());
@@ -1415,7 +1418,7 @@ impl RawTable {
     /// A table decoded from an archive, back as text (for `table add --merge`).
     pub fn from_loaded(t: &LoadedTable) -> Result<RawTable> {
         let (names, rows) = (t.names(), t.rows());
-        let cols: Vec<RawColumn> = (0..names.len())
+        let cols: Vec<(RawColumn, Option<ColType>)> = (0..names.len())
             .into_par_iter()
             .with_max_len(1)
             .map(|i| {
@@ -1427,10 +1430,13 @@ impl RawTable {
                     raw.push(&s);
                 }
                 raw.data.shrink_to_fit();
-                Ok(raw)
+                let ty = (!raw.data.is_empty()).then(|| t.column_type(i));
+                Ok((raw, ty))
             })
             .collect::<Result<_>>()?;
-        Ok(RawTable { names, rows, cols, files: vec!["the archive".into()], origin: (0..rows).map(|r| (0, r as u64 + 1)).collect() })
+        let (cols, types): (Vec<_>, Vec<_>) = cols.into_iter().unzip();
+        let stored_types = names.iter().cloned().zip(types).filter_map(|(n, ty)| Some((n, ty?))).collect();
+        Ok(RawTable { names, rows, cols, stored_types, files: vec!["the archive".into()], origin: (0..rows).map(|r| (0, r as u64 + 1)).collect() })
     }
 
     /// As [`Self::from_loaded`], from columns already decoded.
@@ -1455,7 +1461,7 @@ impl RawTable {
     pub fn merge(self, newer: RawTable) -> RawTable {
         let replaced: HashSet<&str> = (0..newer.rows).map(|r| newer.cols[0].get(r)).collect();
         let old_row: HashMap<&str, usize> = (0..self.rows).map(|r| (self.cols[0].get(r), r)).collect();
-        let mut out = RawTable { files: newer.files.clone(), ..Default::default() };
+        let mut out = RawTable { files: newer.files.clone(), stored_types: self.stored_types.clone(), ..Default::default() };
         let mut names = newer.names.clone();
         for n in &self.names {
             if !names.contains(n) {
@@ -1595,7 +1601,12 @@ pub fn encode_raw_ranked(name: &str, raw: &RawTable, types: &[(String, ColType)]
                 let (ty, note) = match types.iter().find(|(n, _)| *n == raw.names[c]) {
                     _ if c == 0 => (ColType::Text, None),
                     Some(t) => (t.1, None),
-                    None => infer_noted(&cells, &null),
+                    None => match (raw.stored_types.get(&raw.names[c]), infer_noted(&cells, &null)) {
+                        // text that now looks like numbers: 1.10 would become 1.1
+                        (Some(ColType::Text), _) => (ColType::Text, None),
+                        (Some(ColType::Real), (ColType::Integer, _)) if cells.iter().all(|s| null(s) || exact_as_real(s)) => (ColType::Real, None),
+                        (_, inferred) => inferred,
+                    },
                 };
                 let col = parse_column(&raw.names[c], ty, &cells, &|i| raw.origin(keep[i]), &null)?;
                 drop(cells);
@@ -2190,6 +2201,35 @@ mod tests {
         assert_eq!(texts(&fc[4]), ["Denmark", "Spain"]);
         let all: HashSet<&str> = ["GCF_1.1", "GCA_2.1", "GCF_3.1"].into_iter().collect();
         assert!(filter_table(&nt.entry, nt.blob.clone(), 1 << 20, &all).unwrap().is_none());
+    }
+
+    /// Merging keeps a column stored as text or as real what it is, and the values of the rest
+    /// decide as before. A byte order mark before a space is taken off the first column's name.
+    #[test]
+    fn merge_keeps_types() {
+        let read = |t: &str| {
+            let mut t = raw(t, false);
+            t.set_key(None).unwrap();
+            t
+        };
+        let first = read("\u{feff} accession\tversion\tlen\tn\tempty\nGCF_1.1\t1.10\t5\t1\t\nGCF_2.1\t2.0\t6\t2\t\n");
+        let types = [("version".to_string(), ColType::Text), ("len".to_string(), ColType::Real)];
+        let (nt, _) = encode_raw("m", &first, &types, &|_| true, "").unwrap();
+        let merge = |new: &str| {
+            let (stored, cols) = roundtrip(&nt);
+            let mut old = RawTable::from_columns(&stored.names(), &cols);
+            old.stored_types = (0..cols.len()).filter(|&i| i != 4).map(|i| (stored.name(i).to_string(), stored.ty(i))).collect();
+            let (m, _) = encode_raw("m", &old.merge(read(new)), &[], &|_| true, "").unwrap();
+            let (s, c) = roundtrip(&m);
+            let ty = |n: &str| s.ty(s.names().iter().position(|x| x == n).unwrap());
+            (ty("version"), ty("len"), ty("n"), ty("empty"), texts(&c[1]))
+        };
+        let (version, len, n, empty, values) = merge("accession\tversion\tlen\tn\tempty\nGCF_3.1\t3.20\t7\t2.5\t8\n");
+        assert_eq!((version, len, n, empty), (ColType::Text, ColType::Real, ColType::Real, ColType::Integer));
+        assert_eq!(values, ["1.10", "2.0", "3.20"]);
+        // a number that a real cannot hold exactly is kept in full
+        assert_eq!(merge("accession\tlen\nGCF_3.1\t1234567890123456789\n").1, ColType::Integer);
+        assert_eq!(merge("accession\tlen\nGCF_3.1\t1234567890.123456789\n").1, ColType::Text);
     }
 
     #[test]

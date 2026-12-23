@@ -380,7 +380,7 @@ fn code_match<C: BitIo>(c: &mut C, m: &mut Models, cache: &RepCache, pos: u64, p
         Kind::Far => {
             set_cat(c, 5);
             let rc = m.rc[0].code(c, em.rc as u32) == 1;
-            let d = m.dist.code(c, pos.wrapping_sub(em.ref_start).wrapping_sub(1)).checked_add(1).filter(|&d| d <= pos).context("corrupt gseq stream: distance beyond start")?;
+            let d = m.dist.code(c, pos.wrapping_sub(em.ref_start).wrapping_sub(1)).checked_add(1).filter(|&d| d <= pos && cache.scope.ok(pos - d)).context("corrupt gseq stream: distance beyond start")?;
             set_cat(c, 6);
             let len = if jump { 0 } else { match_len(m.len_far.code(c, em.len.wrapping_sub(mins.far)), mins.far)? };
             Match { rc, ref_start: pos - d, len }
@@ -507,6 +507,11 @@ fn decode_symbols(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize, 
             bail!("corrupt gseq stream: bad match length");
         }
         let r = mt.ref_start as usize;
+        // in anchor mode a copy stays within the anchors or this block: what lies between them
+        // may not have been decoded
+        if len > if mt.rc { scope.rc_cap(mt.ref_start) } else { scope.fwd_cap(mt.ref_start) } {
+            bail!("corrupt gseq stream: match out of range");
+        }
         if mt.rc {
             if len > r + 1 {
                 bail!("corrupt gseq stream: rc match before start");
@@ -1191,6 +1196,31 @@ mod tests {
                 assert!(v == all[..end], "stream {i}, prefix {end}, reference handed over");
             }
             assert!(gs.decode_prefix_ref(reference, n + 1).is_err());
+        }
+    }
+
+    /// A copy that runs from the anchors into another genome's block is refused: a decoder of
+    /// one genome does not have those symbols.
+    #[test]
+    fn copies_stay_in_scope() {
+        let mut seed = 5u64;
+        let mut s: Vec<u8> = (0..3_000).map(|_| (rng(&mut seed) % 4) as u8).collect();
+        let p = MatchParams::default();
+        let blocks = Blocks { starts: vec![0, 1_000, 2_000], anchor_end: 1_000 };
+        let mins = Mins { far: p.min_match as u64, rep: p.min_rep as u64, near: p.min_near as u64 };
+        for (len, rc, ok) in [(100usize, false, false), (30, false, true), (100, true, true)] {
+            let r = 970usize;
+            for j in 0..len {
+                s[2_000 + j] = if rc { 3 - s[r - j] } else { s[r + j] };
+            }
+            let m = Match { rc, ref_start: r as u64, len: len as u64 };
+            let tokens = [Token::new(1_000, None), Token::new(1_000, None), Token::new(0, Some((m, Kind::Far))), Token::new(1_000 - len as u64, None)];
+            let (data, _) = encode_symbols(&s, &tokens, &p, &blocks);
+            let mut got = s.clone();
+            got[2_000..].fill(0);
+            let done = decode_symbols(&data[2], &mut got, 2_000, 3_000, 3_000, blocks.scope(2), mins);
+            assert_eq!(done.is_ok(), ok, "{len} {rc}: {done:?}");
+            assert!(!ok || got == s);
         }
     }
 

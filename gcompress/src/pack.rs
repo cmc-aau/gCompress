@@ -412,7 +412,9 @@ fn parse_index(n_genomes: usize, dir_buf: &[u8], hdr: &[u8], len_buf: &[u8], seq
                 let mut exceptions = Vec::with_capacity(ne);
                 let mut prev = 0u32;
                 for _ in 0..ne {
-                    prev = prev.checked_add(r.u32()?).context("pack directory: bad line-width exception")?;
+                    let step = r.u32()?;
+                    // each record has one width at most
+                    prev = prev.checked_add(step).filter(|&p| (step > 0 || exceptions.is_empty()) && (p as u64) < n_records as u64).context("pack directory: bad line-width exception")?;
                     exceptions.push((prev, r.u32()?));
                 }
                 let nr = n_records as usize;
@@ -695,6 +697,27 @@ mod tests {
             assert_eq!(&out, g);
             assert_eq!(md5_of(&out), metas[i].md5);
         }
+    }
+
+    /// A record has at most one line width of its own: a second would hide those after it.
+    #[test]
+    fn line_width_exceptions_are_distinct() {
+        // three records of one residue, each exception as (step from the one before, width)
+        let parse = |exceptions: &[(u64, u64)]| {
+            let mut dir = Writer::new();
+            dir.u8(0);
+            dir.uvar(3);
+            dir.uvar(60);
+            dir.u8(1);
+            dir.uvar(exceptions.len() as u64);
+            for &(step, width) in exceptions {
+                dir.uvar(step);
+                dir.uvar(width);
+            }
+            parse_index(1, &dir.buf, b"a\nb\nc\n", &[1, 1, 1], 3, 0).is_ok()
+        };
+        assert!(parse(&[]) && parse(&[(0, 70), (1, 80), (1, 90)]) && parse(&[(2, 70)]));
+        assert!(!parse(&[(0, 70), (0, 80)]) && !parse(&[(1, 70), (0, 80), (1, 90)]) && !parse(&[(3, 70)]) && !parse(&[(2, 70), (1, 70)]));
     }
 
     /// Every subset of a pack decodes to the same genomes as a full decode, whichever of

@@ -592,6 +592,7 @@ fn build_archive_at(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, o
         genomes: genome_entries,
         tables,
         gene_sets: Vec::new(),
+        marks_representatives: false,
     };
     summary.archive_bytes = write_catalog(&mut w, pos, &catalog)?;
     w.flush()?;
@@ -1278,6 +1279,10 @@ pub fn plan_append(
             refs.push(Some(p));
         }
     }
+    // representatives first, as in the packs `plan_packs` makes
+    for p in &mut packs {
+        crate::plan::representatives_first(p, |g| opts.representatives.contains(crate::catalog::normalize_accession(&genomes[g].accession)));
+    }
     if !homeless.is_empty() {
         let sub: Vec<InputGenome> = homeless.iter().map(|&i| genomes[i].clone()).collect();
         for pk in crate::plan::plan_packs(&sub, order, opts) {
@@ -1676,6 +1681,7 @@ pub enum Repair {
 pub fn repair_archive(path: &Path) -> Result<Repair> {
     let file = std::fs::OpenOptions::new().read(true).write(true).open(path).with_context(|| format!("opening {} for writing", path.display()))?;
     lock_exclusive(&file, path)?;
+    check_same_file(&file, path)?;
     let len = file.metadata()?.len();
     if len >= SUPERBLOCK_LEN + FOOTER_LEN && damaged_final_magic(&file, len)? {
         file.write_all_at(FOOT_MAGIC, len - FOOTER_LEN)?;
@@ -1793,6 +1799,9 @@ impl Archive {
         }
         if let Some(t) = catalog.tables.iter().find(|t| t.offset < SUPERBLOCK_LEN || t.offset.checked_add(t.len).is_none_or(|end| end > packs_end)) {
             bail!("catalogue places table {} outside the archive", t.name);
+        }
+        if let Some(s) = catalog.gene_sets.iter().find(|s| s.blobs.iter().any(|b| b.offset < SUPERBLOCK_LEN || b.offset.checked_add(b.len).is_none_or(|end| end > packs_end))) {
+            bail!("catalogue places genes of set {} outside the archive", s.name);
         }
         let file_len = foot + FOOTER_LEN;
         // the footer in use says how the archive is laid out now: an append to an older
@@ -2343,6 +2352,7 @@ impl Archive {
                 genomes,
                 tables,
                 gene_sets,
+                marks_representatives: false,
             };
             let end = write_catalog(&mut w, pos, &new)?;
             w.flush()?;

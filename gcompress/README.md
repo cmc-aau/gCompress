@@ -228,7 +228,8 @@ gcompress table schema gtdb.gcz [NAME | genomes] [--summary]   # also `table lis
 - `table add` refuses a name already in the archive unless `--replace` (swap it) or `--merge`
   is given. `--merge` takes the new file's values for the genomes and columns it has, and keeps
   every other value: a file with `accession` and one new column adds that column. An empty cell
-  in the new file does replace the old value. `build --table NAME=FILE[,FILE...]` and `append --table` add or replace one. Like an
+  in the new file does replace the old value. A column stored as text stays text, so `--types`
+  need not be repeated; `--types col=TYPE` changes it. `build --table NAME=FILE[,FILE...]` and `append --table` add or replace one. Like an
   `append`, a table write goes after the last footer, so an interrupted one changes nothing.
 - `append` leaves tables alone: bringing them up to a new release is the user's job. The row of
   a genome that an append removes is hidden from queries and `table export`, and is back if
@@ -407,9 +408,9 @@ takes about 2.3 bytes per base for a pack of one species and 3.5 for a pooled pa
 2 Gbp pack needs 5 to 7 GB; decoding takes a little over the size of the pack's FASTA text.
 gCompress estimates this for each pack and starts a pack only while the estimates of the packs
 in progress fit in a budget: 80% of the memory available when it starts (the smaller of the
-kernel's `MemAvailable` and the lowest memory limit of the process's control group and the
-groups above it: a Slurm job's or a systemd unit's limit, cgroup v1 or v2; on macOS, half of the
-installed memory counts as available), or `--max-memory SIZE`
+kernel's `MemAvailable` and what is left under the memory limits of the process's control group and the
+groups above it: a Slurm job's or a systemd unit's limit, cgroup v1 or v2, less what other programs in
+it use; on macOS, half of the installed memory counts as available), or `--max-memory SIZE`
 (`64G`, `800M`; `0` for no limit). A pack that exceeds the budget on its own still runs, alone.
 The budget is a plan, not an enforced limit: the estimates are measured averages.
 

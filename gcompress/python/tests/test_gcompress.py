@@ -121,6 +121,13 @@ def main(path, binary):
             pass
         else:
             raise AssertionError("a bad region must raise ValueError")
+    for missing in (lambda: ar.fetch("no such accession", name), lambda: ar.fetch_regions([(first, name), ("no such accession", name)])):
+        try:
+            missing()
+        except KeyError:
+            pass
+        else:
+            raise AssertionError("a missing accession must raise KeyError")
     check_genes(ar, path, binary)
     check_tables(ar, path, binary)
     try:
@@ -167,8 +174,18 @@ def check_genes(ar, path, binary):
             assert batch[acc] == ar.gene_file(acc, "gff", set=gene_set)
             out = cli(binary, "extract", path, "--genome", acc, "--set", gene_set, "--files", "gff", "-c", "-q").decode()
             assert batch[acc] == out
-        caller = ar.gene_files(list(batch)[:5], "gff", set=gene_set, caller_gc=True)
-        assert set(caller) == set(list(batch)[:5])
+        few = list(batch)[:5]
+        if ";gc_cont=" in batch[few[0]]:
+            assert set(ar.gene_files(few, "gff", set=gene_set, caller_gc=True)) == set(few)
+        else:
+            # only Prodigal's files have the caller's GC
+            for call in (lambda: ar.gene_files(few, "gff", set=gene_set, caller_gc=True), lambda: ar.gene_file(few[0], "gff", set=gene_set, caller_gc=True)):
+                try:
+                    call()
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("caller_gc must raise ValueError for a set that is not Prodigal's")
     try:
         ar.gene_files(["no such accession"])
     except KeyError:

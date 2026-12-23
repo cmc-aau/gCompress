@@ -1132,10 +1132,10 @@ pub fn parse_gff(input: &genes::GeneInput, contigs: &[RawContig], profile: u8) -
     }
     let mut g = GffGenome { final_newline: text.ends_with('\n') || text.is_empty(), table: input.table.unwrap_or(0), widths: [NCBI_WIDTH; 2], ..Default::default() };
     if let Some(t) = trailer {
-        let lines: Vec<&str> = t.lines().take(2).collect();
-        let width = lines.get(1).map_or(0, |l| l.len());
-        let full = lines.first().is_some_and(|h| h.len() > 1 && contigs.first().is_some_and(|c| h.as_bytes()[1..] != c.name[..]));
-        g.trailer = u8::try_from(width).ok().filter(|&w| w > 0).context("the ##FASTA section has lines longer than 255")?;
+        // the longest line: a contig shorter than the lines of the others may come first
+        let width = t.lines().filter(|l| !l.starts_with('>')).map(str::len).max().unwrap_or(0);
+        let full = t.lines().next().is_some_and(|h| h.len() > 1 && contigs.first().is_some_and(|c| h.as_bytes()[1..] != c.name[..]));
+        g.trailer = u8::try_from(width).ok().filter(|&w| w > 0).context("the ##FASTA section has no sequence, or lines longer than 255")?;
         g.trailer_how = if full { TRAILER_FULL } else { 0 };
         let as_is = trailer_text(contigs, g.trailer, g.trailer_how);
         if t.as_bytes() != as_is {
@@ -1153,7 +1153,7 @@ pub fn parse_gff(input: &genes::GeneInput, contigs: &[RawContig], profile: u8) -
             bail!("line {n}: control character");
         }
         if line == "##FASTA" || line.starts_with(">") {
-            bail!("line {n}: GFF files with a ##FASTA section are not supported yet");
+            bail!("line {n}: sequence outside a ##FASTA section");
         }
         if let Some(rest) = line.strip_prefix("##sequence-region") {
             let f: Vec<&str> = rest.split_whitespace().collect();
@@ -2102,7 +2102,7 @@ impl GffBlob {
         let mut m = Reader::new(&self.raws[C_FIX_MID][c.fix_mid..]);
         let mut prev = 0i64;
         for k in c.fix..c.fix + n_fix {
-            let record = prev + genes::unzigzag(self.ints[C_FIX_REC][k]);
+            let record = prev.checked_add(genes::unzigzag(self.ints[C_FIX_REC][k])).context("corrupt gene blob: corrections")?;
             prev = record;
             g.fixes.push(Fix {
                 record: u32::try_from(record).map_err(|_| anyhow::anyhow!("corrupt gene blob: correction"))?,

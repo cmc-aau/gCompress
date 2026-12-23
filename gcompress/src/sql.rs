@@ -368,6 +368,8 @@ unsafe impl VTabCursor for Cursor {
         if idx_num == BY_ACCESSION {
             // the column is TEXT: a number compares as its text, NULL matches nothing
             let acc = match args.get::<rusqlite::types::Value>(0)? {
+                // SQLite's text of a real is its own: every row is read, and SQLite compares
+                rusqlite::types::Value::Real(_) => return Ok(()),
                 rusqlite::types::Value::Text(t) => Some(t),
                 rusqlite::types::Value::Integer(i) => Some(i.to_string()),
                 _ => None,

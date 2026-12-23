@@ -2008,3 +2008,53 @@ Half of the CPU time went to the kernel, for the new memory. Now:
 
 Archives are written as before: the packs of a build and of an append are identical byte for byte. What remains is decoding: a
 new genome needs its reference pack decoded first, and a rebuild avoids that.
+
+## 27. Match choice by the real cost of a literal (2026-12-23)
+
+The encoder weighs each candidate match against coding its bases as literals. It priced a literal at 2 bits everywhere, but
+the literal model predicts most bases from the most recent alignment, and a well-predicted base costs a small fraction of a
+bit. Matches on other alignments therefore looked better than they were, and the encoder changed alignment too often. A
+literal is now priced by how many of the last 16 bases the alignment predicted (`LITERAL_COST` in `gseq/matcher.rs`): from 2
+bits at three or fewer down to 1/16 bit at all 16. A match that goes on along the same alignment is still priced at 2 bits per base.
+The idea came from an outside review (its item C2). **The format is unchanged**: earlier builds read the new archives.
+
+Ten sets of prices were compared on 15 packs of R232. The chosen one has the best mean for both kinds of pack:
+
+| Prices, by hits among the last 16 | Pooled packs (10), mean | Species packs (5), mean |
+|---|---|---|
+| close to the model's own cost (0.25 bits at 16 hits) | −0.75% | −2.91% |
+| lower from 8 hits on (0.125 bits at 16) | −0.83% | −3.85% |
+| **the same, 1/16 bit at 16 hits** | **−0.85%** | **−4.22%** |
+| lower still from 3 hits on (0.125 bits at 15 and 16) | −0.77% | −3.60% |
+| the same prices for the current alignment's matches too | −0.27% | −3.95% |
+
+Shorter matches mean more positions to search, and the 16 positions after a match were looked up without prefetching. Their
+buckets are now asked for when the match is chosen, and the sequence at the first eight positions' candidates once the match is
+indexed. The output is the same. Seconds to encode one pack, median of five runs, the variants rotated over fixed cores:
+
+| Pack | Before | New prices | New prices, prefetching |
+|---|---|---|---|
+| 300 *Helicobacter pylori_C* genomes | 14.3 | 25.7 | 21.1 |
+| 55 genomes, pooled | 23.9 | 25.1 | 23.3 |
+| 89 *Aquipseudomonas chlororaphis* genomes | 11.0 | 13.2 | 12.6 |
+
+Searching only some positions where the alignment does well was tried as well: it is faster, but gives
+back up to 10 points on species packs, some of which then end up larger than before.
+
+Whole archives, 64 threads, other programs running:
+
+| | Before | Now |
+|---|---|---|
+| Every 45th pack of R232 (19,001 genomes) | 2,934.3 MB | 2,894.2 MB (−1.37%) |
+| – its 156 pooled packs | 2,691.6 MB | 2,662.6 MB (−1.08%) |
+| – its 38 species packs | 242.2 MB | 231.1 MB (−4.58%) |
+| – build | 5,027 CPU-seconds | 4,897 CPU-seconds |
+| – extract, no output (3 runs) | 9.3–9.8 s | 8.7–9.2 s |
+| Campylobacterales (14,392 genomes) | 728.1 MB | 682.2 MB (−6.30%) |
+| – build (2 runs) | 51–54 s, 1,170 CPU-seconds | 73–84 s, 1,280 CPU-seconds |
+| Append of 1,500 genomes to 3,000 | 14.60 MB added | 13.45 MB added (−7.9%) |
+
+No pack of the sample grew. By these shares R232 would become about 1.8 GB smaller (132.9 to 131.1 GB); it has not been rebuilt.
+A build whose longest pack is a large, varied species takes longer, as the Campylobacterales do: the packs of *H. pylori_C* and
+*H. pylori* (1.2 and 1.0 Gbp, each encoded on one thread) shrink by a quarter. The sample verifies with the new build and with the one before, and so does
+the append; an archive with anchors verifies with the new build.

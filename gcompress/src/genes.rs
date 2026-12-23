@@ -979,6 +979,9 @@ pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> 
             if gene.start == 0 || gene.start > gene.end || gene.end > contig.seq.len() as u64 {
                 bail!("gene {}_{k} lies outside its contig", c + 1);
             }
+            if gene.end - gene.start < 2 && !five_edge(gene) {
+                bail!("gene {}_{k} is shorter than its start codon", c + 1);
+            }
             let st = start_key(&contig.seq, gene);
             let (motif, spacer) = g.rbs.get(gene.rbs as usize).and_then(|r| r.split_once('\t')).context("RBS index out of range")?;
             let partial = match gene.partial {
@@ -1466,7 +1469,7 @@ impl Blob {
                 let start = prev_end.checked_add(unzigzag(c[C_GAP][gi])).context("corrupt gene blob: gene position")?;
                 let sp = c[C_SP][gi];
                 let (minus, partial) = (sp & 1 != 0, (sp >> 1) as u8);
-                if start < 1 || start > len || partial > 3 {
+                if start < 1 || start > len || sp > 7 {
                     bail!("corrupt gene blob: gene outside its contig");
                 }
                 let k = if minus && partial & RIGHT == 0 {
@@ -1954,6 +1957,28 @@ mod tests {
         assert_eq!(c[0].name(), b"a");
         assert_eq!(c[0].seq, b"ACGTNNACGT");
         assert_eq!(c[1].seq, b"");
+    }
+
+    /// A gene too short for a start codon, which only a caller of the library can ask for.
+    #[test]
+    fn a_gene_without_a_start_codon() {
+        let contigs = [contig("c1", "ATGAAATAG")];
+        for (start, end, minus, partial, ok) in [(9, 9, false, 0, false), (1, 2, true, 0, false), (1, 2, true, RIGHT, true), (7, 9, false, 0, true)] {
+            let g = GenomeGenes {
+                version_line: "##gff-version  3".into(),
+                source: "Prodigal_v2.6.3".into(),
+                models: vec!["# Model Data: version=Prodigal.v2.6.3;transl_table=11".into()],
+                contig_model: vec![0],
+                contig_genes: vec![1],
+                rbs: vec!["None\tNone".into()],
+                genes: vec![Gene { start, end, minus, partial, rbs: 0 }],
+                ..Default::default()
+            };
+            match render(&g, &contigs, Want::ALL) {
+                Ok(_) => assert!(ok, "{start}..{end}"),
+                Err(e) => assert!(!ok && e.to_string().contains("shorter than its start codon"), "{start}..{end}: {e:#}"),
+            }
+        }
     }
 
     /// A small genome with genes on both strands, partial at both ends, rebuilt exactly.

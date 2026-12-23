@@ -511,14 +511,20 @@ fn mutation_fuzz() {
 fn catalogue_pack_outside_archive() {
     use gcompress::archive::Archive;
     let dir = tempfile::tempdir().unwrap();
-    for (name, offset, len, opens) in [("inside", 16u64, 4u64, true), ("long", 16, 1 << 50, false), ("wraps", u64::MAX - 1, 8, false), ("superblock", 8, 4, false), ("catalogue", 18, 4, false)] {
+    let places = [("inside", 16u64, 4u64, true), ("long", 16, 1 << 50, false), ("wraps", u64::MAX - 1, 8, false), ("superblock", 8, 4, false), ("catalogue", 18, 4, false)];
+    for ((name, offset, len, opens), genes) in places.into_iter().flat_map(|p| [(p, false), (p, true)]) {
+        // the same for the genes of a pack that is inside
+        let blob = gcompress::genes::BlobRef { offset, len, slots: 1, live: vec![gcompress::genes::Live::default()], ..Default::default() };
+        let gene_sets = if genes { vec![gcompress::genes::GeneSet { name: "g".into(), profile: gcompress::genes::PROFILE_PRODIGAL, blobs: vec![blob], ..Default::default() }] } else { vec![] };
+        let (offset, len) = if genes { (16, 4) } else { (offset, len) };
         let catalog = Catalog {
+            gene_sets,
             taxa: vec!["d__X".into()],
             packs: vec![PackEntry { offset, len, n_genomes: 1, raw_bytes: 10, xxh3: 0, ref_pack: None }],
             genomes: vec![GenomeEntry { accession: "GCF_1.1".into(), ..Default::default() }],
             ..Default::default()
         };
-        let cat = zstd::bulk::compress(&catalog.serialize(), 3).unwrap();
+        let cat = if genes { catalog.to_stored().unwrap() } else { zstd::bulk::compress(&catalog.serialize(), 3).unwrap() };
         let mut file = b"GCZARCH1".to_vec();
         file.extend_from_slice(&gcompress::archive::FORMAT_VERSION.to_le_bytes());
         file.extend_from_slice(&0u32.to_le_bytes());
@@ -534,8 +540,8 @@ fn catalogue_pack_outside_archive() {
         let path = dir.path().join(format!("{name}.gcz"));
         std::fs::write(&path, file).unwrap();
         match Archive::open(&path) {
-            Ok(_) => assert!(opens, "{name}: opened"),
-            Err(e) => assert!(!opens && e.to_string().contains("outside the archive"), "{name}: {e:#}"),
+            Ok(_) => assert!(opens, "{name}, genes {genes}: opened"),
+            Err(e) => assert!(!opens && e.to_string().contains("outside the archive"), "{name}, genes {genes}: {e:#}"),
         }
     }
 }

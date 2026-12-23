@@ -158,7 +158,7 @@ fn info_tar_and_tagged_headers() {
     assert!(line(&info, "Append").starts_with("Append         20"), "{info}");
     assert!(line(&info, "Unused").contains("`gcompress compact` reclaims"), "{info}");
     assert!(line(&info, "removed").contains("1 genome:"), "{info}");
-    assert!(line(&info, "catalogues").contains("from 1 append"), "{info}");
+    assert!(line(&info, "catalogues").contains("from 1 change"), "{info}");
     assert_eq!(untar(&ok(&["extract", archive, "--all", "--tar"])).len(), 14);
 
     // a stream cut short by an error must fail in the reader as well
@@ -2130,6 +2130,98 @@ fn representatives_are_marked_and_selected() {
     assert_eq!(listed(&p("b.gcz"), reps), [0, 1, 2]);
     ok(&["verify", &p("b.gcz"), "-q"]);
     ok(&["verify", &a, "-q"]);
+}
+
+/// Bugs found by an outside review: what the archive says of a genome that is no
+/// representative, representatives first in packs with a reference, merged tables and their
+/// types, genomes without genes under --skip-existing, a ##FASTA section that starts with a
+/// short contig, quoted trees, unreadable gene files, and the history of gene sets in `info`.
+#[test]
+fn outside_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let genomes = write_genomes(d, 0..6, "g.tsv");
+    let a = p("a.gcz");
+    let acc = |i: usize| format!("GCF_{i:09}.1");
+    std::fs::write(p("r.txt"), format!("{}\n", acc(0))).unwrap();
+    ok(&["build", "-g", &p("g.tsv"), "-o", &a, "--representatives", &p("r.txt"), "-q"]);
+    let column = |i: usize| text_of(&["list", &a, "--genome", &acc(i), "--columns", "species_representative", "--no-header", "-q"]);
+    assert_eq!((column(0), column(3)), ("yes\n".into(), "no\n".into()));
+
+    // new genomes in packs with a reference: the representatives lead
+    write_genomes(d, 0..18, "g2.tsv");
+    let reps: Vec<String> = [0, 13, 14, 15].iter().map(|&i| acc(i)).collect();
+    std::fs::write(p("r2.txt"), reps.join("\n")).unwrap();
+    ok(&["append", &a, "-g", &p("g2.tsv"), "--representatives", &p("r2.txt"), "--verify", "-q"]);
+    let mut packs: BTreeMap<String, Vec<(usize, bool)>> = BTreeMap::new();
+    for l in text_of(&["list", &a, "--all", "--columns", "pack,index,species_representative", "--no-header", "-q"]).lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        packs.entry(f[0].into()).or_default().push((f[1].parse().unwrap(), f[2] == "yes"));
+    }
+    let referencing = text_of(&["stats", &a, "--packs"]).lines().skip(1).filter(|l| !l.ends_with("\t-")).count();
+    assert!(referencing > 0);
+    for v in packs.values_mut() {
+        v.sort();
+        assert!(v.windows(2).all(|w| w[0].1 >= w[1].1), "{v:?}");
+    }
+
+    // a merge without --types keeps the types given before
+    std::fs::write(p("m.tsv"), format!("accession\tversion\n{}\t1.10\n", acc(1))).unwrap();
+    ok(&["table", "add", &a, "m", &p("m.tsv"), "--types", "version=text", "-q"]);
+    std::fs::write(p("m2.tsv"), format!("accession\tversion\n{}\t2.0\n", acc(2))).unwrap();
+    ok(&["table", "add", &a, "m", &p("m2.tsv"), "--merge", "-q"]);
+    assert_eq!(text_of(&["sql", &a, "SELECT version FROM m ORDER BY 1", "--no-header", "-q"]), "1.10\n2.0\n");
+
+    // genes of two of the genomes; one file is missing at first
+    let mut rows = String::new();
+    for i in [0, 3] {
+        // with the genome, whose first contig is shorter than the lines of the second
+        std::fs::write(p(&format!("{i}.gff")), orf_gff(&genomes[&acc(i)])).unwrap();
+        rows += &format!("{}\t{}\n", acc(i), p(&format!("{i}.gff")));
+    }
+    std::fs::write(p("genes.tsv"), &rows).unwrap();
+    std::fs::write(p("missing.tsv"), format!("{rows}{}\t{}\n", acc(4), p("none.gff"))).unwrap();
+    fails(&["build", "-g", &p("g.tsv"), "-o", &p("b.gcz"), "--genes", &format!("x={}", p("missing.tsv")), "-q"], "1 input file(s) cannot be read");
+    assert!(!d.join("b.gcz").exists());
+    ok(&["genes", "add", &a, "x", &p("genes.tsv"), "--profile", "gff", "-q"]);
+    let info = text_of(&["info", &a]);
+    assert!(line(&info, "Gene set").contains("add x 20") && !line(&info, "Build").contains('|'), "{info}");
+    assert!(line(&info, "catalogues").contains("from 4 changes"), "{info}");
+    // --skip-existing: a genome without genes has no files that could be there already
+    let extract = || gcompress(&["extract", &a, "--genome", &format!("{},{}", acc(3), acc(4)), "--files", "proteins", "-O", &p("out"), "--skip-existing"]);
+    let (first, second) = (extract(), extract());
+    let (first, second) = (String::from_utf8_lossy(&first.stderr), String::from_utf8_lossy(&second.stderr));
+    assert!(!first.contains("Skipping") && first.contains("no genes"), "{first}");
+    assert!(second.contains("Skipping 1 genomes") && second.contains("no genes"), "{second}");
+
+    // a GFF with its genome, the first contig shorter than the lines
+    let (short, long) = ("ACGTTGCATT", "GATTACA".repeat(30));
+    let wrapped = |w: usize| long.as_bytes().chunks(w).map(|c| format!("{}\n", std::str::from_utf8(c).unwrap())).collect::<String>();
+    std::fs::write(p("s.fna"), format!(">s1\n{short}\n>s2\n{}", wrapped(80))).unwrap();
+    std::fs::write(p("s.tsv"), format!("GCF_1.5\t{}\t{}\n1.5\t{}\t{}\n", p("s.fna"), TAXA[0], p("s.fna"), TAXA[0])).unwrap();
+    ok(&["build", "-g", &p("s.tsv"), "-o", &p("s.gcz"), "-q"]);
+    let gff = format!("##gff-version 3\ns2\tX\trRNA\t3\t60\t.\t+\t.\tID=r\n##FASTA\n>s1\n{short}\n>s2\n{}", wrapped(60));
+    std::fs::write(p("s.gff"), &gff).unwrap();
+    std::fs::write(p("sg.tsv"), format!("GCF_1.5\t{}\n", p("s.gff"))).unwrap();
+    ok(&["genes", "add", &p("s.gcz"), "x", &p("sg.tsv"), "--profile", "gff", "-q"]);
+    assert_eq!(text_of(&["extract", &p("s.gcz"), "--genome", "GCF_1.5", "--files", "gff", "-c", "-q"]), gff);
+    // a number for an accession compares as SQLite does everywhere else
+    for w in ["accession = 1.5", "accession || '' = '1.5'"] {
+        assert_eq!(text_of(&["list", &p("s.gcz"), "--where", w, "-q"]), "1.5\n", "{w}");
+    }
+
+    // a tree with quoted leaves places as many species as the same tree without quotes
+    let order = |tree: &str| {
+        std::fs::write(p("t.nwk"), tree).unwrap();
+        let o = gcompress(&["order", "-g", &p("g.tsv"), "--tree", &p("t.nwk"), "-o", &p("order.txt")]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        std::fs::read_to_string(p("order.txt")).unwrap()
+    };
+    let plain = format!("((RS_{}:1,RS_{}:1):1,RS_{}:1);", acc(2), acc(1), acc(0));
+    let quoted = plain.replace("RS_", "'RS_").replace(".1:", ".1':");
+    assert_eq!(order(&plain), order(&quoted));
+    assert_ne!(order(&plain), order("(x:1,y:1);"));
 }
 
 /// Third review, U19 and U20: hints where nothing is found, one exit status for it, ranks by

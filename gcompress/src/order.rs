@@ -311,6 +311,13 @@ fn cluster(ids: &[usize], sk: &[Vec<u64>], p: &OrderParams) -> Vec<usize> {
     out
 }
 
+/// A leaf's label as an accession: without GTDB's `RS_` or `GB_` prefix.
+fn leaf_name(label: &[u8]) -> String {
+    let lab = String::from_utf8_lossy(label);
+    let lab = lab.trim();
+    lab.strip_prefix("RS_").or_else(|| lab.strip_prefix("GB_")).unwrap_or(lab).to_string()
+}
+
 /// Leaf labels of a Newick tree in left-to-right order, with GTDB's `RS_`/`GB_` prefixes removed.
 pub fn newick_leaves(nwk: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
@@ -319,12 +326,23 @@ pub fn newick_leaves(nwk: &[u8]) -> Vec<String> {
     while i < nwk.len() {
         let c = nwk[i];
         if c == b'\'' {
-            // quoted internal label
+            // a quoted label, in which '' is a quote: a leaf's, or an internal node's
+            let mut lab = Vec::new();
             i += 1;
-            while i < nwk.len() && nwk[i] != b'\'' {
+            while i < nwk.len() {
+                if nwk[i] == b'\'' {
+                    if nwk.get(i + 1) != Some(&b'\'') {
+                        break;
+                    }
+                    i += 1;
+                }
+                lab.push(nwk[i]);
                 i += 1;
             }
             i += 1;
+            if prev == b'(' || prev == b',' {
+                out.push(leaf_name(&lab));
+            }
             prev = b'x';
             continue;
         }
@@ -349,11 +367,7 @@ pub fn newick_leaves(nwk: &[u8]) -> Vec<String> {
             i += 1;
         }
         if prev == b'(' || prev == b',' {
-            let mut lab = String::from_utf8_lossy(&nwk[st..i]).trim().to_string();
-            if lab.starts_with("RS_") || lab.starts_with("GB_") {
-                lab = lab[3..].to_string();
-            }
-            out.push(lab);
+            out.push(leaf_name(&nwk[st..i]));
         }
         prev = b'x';
     }
@@ -428,6 +442,10 @@ mod tests {
     fn newick() {
         let t = b"((GB_GCA_1.1:0.4,(RS_GCF_2.1:0.3,GB_GCA_3.1:0.2)100.0:0.1)'100.0:g__X; s__Y':0.2,GCA_4.1)root;";
         assert_eq!(newick_leaves(t), vec!["GCA_1.1", "GCF_2.1", "GCA_3.1", "GCA_4.1"]);
+        // quoted leaves, with a quote, a bracket and a comma in the label
+        let t = b"(('GB_GCA_1.1':0.4,( 'RS_GCF_2.1':0.3,GB_GCA_3.1)'100.0:g__X''s':0.1)'x':0.2,\n'a ''(b),':1)'root';";
+        assert_eq!(newick_leaves(t), vec!["GCA_1.1", "GCF_2.1", "GCA_3.1", "a '(b),"]);
+        assert_eq!(newick_leaves(b"('open"), vec!["open"]);
     }
 
     #[test]
