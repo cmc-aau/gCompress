@@ -597,8 +597,11 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
                     return;
                 }
                 // going on along the same diagonal keeps the full price: a long match is cheaper
-                // than a run of literals, however well they are predicted
-                let per_base = if kind == Kind::Rep(0) || cache.n == 0 { 32 } else { LITERAL_COST[(phits & 0xFFFF).count_ones() as usize] };
+                // than a run of literals, however well they are predicted. So does every match
+                // of a pack with anchors: a genome that may copy from a few anchors only is a
+                // patchwork of them, and a match that moves to the anchor that fits better is
+                // worth more than the bases it covers (REVIEW.md §14, B79)
+                let per_base = if kind == Kind::Rep(0) || cache.n == 0 || anchored { 32 } else { LITERAL_COST[(phits & 0xFFFF).count_ones() as usize] };
                 let score = per_base * m.len as i64 / 16 - kind_cost(kind, cs as u64, &m);
                 if score > 0 && best.is_none_or(|b| score > b.score) {
                     *best = Some(Found { score, start: cs, m, kind });
@@ -845,6 +848,46 @@ mod tests {
         assert_eq!(c.classify(&m, 1000), Kind::Far);
         assert_eq!(Diag { rc: true, d: 20 }.ref_at(15), Some(5));
         assert_eq!(Diag { rc: true, d: 20 }.ref_at(9), None);
+    }
+
+    /// In a pack with anchors a match is priced in full (REVIEW.md §14, B79). A genome follows
+    /// one anchor, and every other stretch of 64 bases is the same in a second anchor, where
+    /// the first one differs in every 16th base: with anchors the stretch is copied from the
+    /// second anchor; without them the first is followed on, since the bases it predicts
+    /// wrongly cost less than a match elsewhere.
+    #[test]
+    fn matches_in_a_pack_with_anchors_keep_the_full_price() {
+        const PIECE: usize = 64;
+        const N: usize = 96 * PIECE;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rng = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let first: Vec<u8> = (0..N).map(|_| (rng() % 4) as u8).collect();
+        let changed: Vec<u8> = first.iter().enumerate().map(|(i, &b)| if i % 16 == 7 { (b + 1) % 4 } else { b }).collect();
+        // the second anchor: the changed pieces in another order, so that each has a place of its own
+        let order: Vec<usize> = (0..N / PIECE).map(|j| (j * 37 + 11) % (N / PIECE)).collect();
+        let mut s = first.clone();
+        for &j in &order {
+            s.extend_from_slice(&changed[j * PIECE..(j + 1) * PIECE]);
+        }
+        let anchors = s.len();
+        for j in 0..N / PIECE {
+            let from = if j % 2 == 0 { &first } else { &changed };
+            s.extend_from_slice(&from[j * PIECE..(j + 1) * PIECE]);
+        }
+        let p = MatchParams::default();
+        // matches that leave the alignments in use: far ones, and near ones beside them
+        let moves = |blocks: &Blocks| {
+            let (_, st) = parse(&s, &p, blocks);
+            st.matches - st.rep_matches
+        };
+        let with = moves(&Blocks { starts: vec![0, anchors], anchor_end: anchors });
+        let without = moves(&Blocks::single());
+        assert!(with >= (N / PIECE / 2 - 4) as u64 && without <= 4, "matches elsewhere: {with} with anchors, {without} without");
     }
 
     #[test]

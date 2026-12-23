@@ -40,6 +40,7 @@ No version has been released yet. Until one is, the archive format may change wi
 - Archives are smaller: about 1.9% on a sample of R232, and more for species with many varied genomes (8% for
   the Campylobacterales). The format is the same. Building takes about 5 to 15% more CPU time, and a pack of a large, varied
   species takes up to three quarters longer.
+- Archives built with `--anchors` are smaller: 1.6% with 3 anchors and 2.8% with 8, on 20 species.
 - `table add --merge` keeps the type of every column stored, so `--types` need not be repeated. A new value that
   does not fit the type is refused, with its file and line; `--types COLUMN=text` makes the column text. With several
   files, each changes only the columns it has.

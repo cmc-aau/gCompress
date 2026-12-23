@@ -2166,6 +2166,23 @@ bytes and its copy of the reference's symbols. R226 updated to R232 (`update.gcz
 
 A group within the budget is decoded as before.
 
+**Matches in a pack with anchors.** Since §27 a match is worth what the literals in its place would cost, and literals that
+the current alignment predicts well cost little. That price was chosen on packs in which a genome may copy from every genome
+before it. With `--anchors N` it may copy from N genomes only, and a match that moves to the anchor that fits better was then
+often passed over. In a pack with anchors every match is now priced in full, 2 bits a base, as before §27; matches are still
+held back (§28). 20 species of R232, 120 genomes each, sizes against the build before §27 (ffd37fd):
+
+| Anchors | §27 and §28 | Full price with anchors | Largest gain and loss before | Now |
+|---|---|---|---|---|
+| 1 | −0.09% | −0.24% | −1.2% to +0.2% | −1.5% to −0.1% |
+| 3 | −0.37% | −1.57% | −3.7% to +4.5% | −3.9% to −0.4% |
+| 8 | −1.57% | −2.75% | −7.0% to +2.2% | −8.0% to −0.8% |
+
+The loss was that of *Helicobacter pylori*, whose genomes differ most from one another: 4.5% larger with 3 anchors, now 2.3%
+smaller. Clonal species (*M. tuberculosis*, *B. pertussis*) are the same either way. Other prices are worse: 1.75 bits a base
+by 0.06%, 2.5 bits by 0.6%, 3 bits by 1.1%, and every table between the one of §27 and the full price lies between the two.
+Building and extracting take the same time, and a pack without anchors has the same bytes as before.
+
 **Genes checked before the build.** `build --genes` and `append --genes` check that no genome is listed twice, in any
 spelling, and read the genes of the first genome with the profile, before a genome is encoded and in `--dry-run`. The wrong
 profile fails for every genome, so for the first; it used to be found once all genomes were encoded.
