@@ -130,8 +130,8 @@ literal model of §19.4 replaced the mixing model; container version 3 marks arc
 A pack may name one **reference pack**. Its sequence stream then matches against that pack's 2-bit symbols, which form a
 prefix that is indexed but never coded (gseq `GSQ6`, formerly `GSQ4`, stores the prefix length and its xxh3). A reference pack never has a
 reference itself (depth 1, checked when the catalogue is read). Decoding a pack decodes its reference first. Full
-extraction runs one task per reference root, decoding the root once and its dependants in parallel. `build` makes no
-references; `append` uses them so that new genomes are coded against their old relatives (§13.3).
+extraction runs one task per reference root, decoding the root once and its dependants in parallel. `append` uses them so
+that new genomes are coded against their old relatives (§13.3), and `build` with `--shared-reference` (§34).
 
 ## 5. CLI sketch
 
@@ -2330,3 +2330,53 @@ representatives move to the front of that pack.
 | Rhodobacterales, packs of 250 Mbp | 2,754.4 MB | 2,235.9 MB | 2,233.6 MB |
 
 With a taxonomy the two sets keep their size (668.9 and 2,204.7 MB). The archives verify.
+
+## 34. Shared reference packs in `build` (2026-12-25)
+
+Matches do not reach beyond a pack, so what the genomes of a species have in common is stored in every pack of that species.
+One pack for a whole species would avoid that, but it is decoded by one thread from its start: with a test program without the
+32-bit limit, 7,759 *E. coli* genomes in one pack took 81.9 MB instead of 176.0 MB, and one genome took 20 s to read on
+average instead of 0.8 s. A reference pack (§4.5) gives most of that saving and leaves the other packs to be decoded in parallel.
+
+`build --shared-reference [BASES]` (500 Mbp if no number is given) applies to each taxonomy larger than `--max-pack-bases`.
+Genomes for the reference pack are taken out of the order; the rest is split as before, at most 4 Gbp less the reference. The
+packs without a reference are encoded first. The others follow, and read their reference back from the file being written.
+Nothing changes in the format, and `append` finds the shared reference as the home of new genomes without being told: 1,940
+genomes added to 1,939 made 21 packs that all refer to it.
+
+**Which genomes.** Three ways were compared, with the reference built by `build` and the rest added by `append`:
+
+| 7,759 *E. coli*, 176.0 MB without | 50 genomes | 100 | 200 | 400 |
+|---|---|---|---|---|
+| evenly spaced in the order | 120.1 MB | 113.6 MB | 104.2 MB | 98.6 MB |
+| each the farthest from those taken | | 109.3 MB | 100.3 MB | |
+| covering the most shared k-mers | 111.0 MB | 102.9 MB | 95.4 MB | 89.4 MB |
+| the same, k-mers taken once worth half | | 104.0 MB | 96.7 MB | |
+
+`order::covering` does the third, greedily, on the sketches of `order`. It considers up to 10,000 genomes of a group, evenly
+spaced in the order, which bounds the reading and holds 400 MB of sketches for a genome of 5 Mbp. Representatives are taken
+first, and lead their pack: they need no other pack to be decoded. Genomes larger than the reference pack are left aside.
+
+**Sizes and times**, 48 threads; one genome on 8 threads, the mean of 24:
+
+| 7,759 *E. coli* | Archive | Build | Build memory | Read all | Memory | Read one |
+|---|---|---|---|---|---|---|
+| without | 176.0 MB | 71 s | 78 GB | 6.3 s | 35 GB | 0.8 s |
+| 500 Mbp | 104.1 MB | 96 s | 97 GB | 10.3 s | 44 GB | 1.8 s |
+| 1 Gbp | 96.1 MB | 132 s | 115 GB | 13.6 s | 47 GB | 2.4 s |
+| 2 Gbp | 89.9 MB | 199 s | 151 GB | 17.3 s | 66 GB | 3.6 s |
+| 500 Mbp, packs of 500 Mbp | 112.3 MB | | | 9.5 s | 40 GB | 1.3 s |
+| 1 Gbp, packs of 1 Gbp | 98.3 MB | | | 14.0 s | 65 GB | 2.2 s |
+
+| Other sets | Without | 500 Mbp | 1 Gbp |
+|---|---|---|---|
+| 484 *E. coli*, two packs | 19.5 MB | 16.1 MB | 15.8 MB |
+| 969 *E. coli*, three packs | 31.6 MB | 23.8 MB | 23.0 MB |
+| 1,939 *E. coli* | 58.1 MB | 38.2 MB | |
+| 36,408 *E. coli* | 629.8 MB | 339.9 MB | 312.7 MB |
+| 7,759 *M. tuberculosis* | 40.6 MB | 23.1 MB | |
+| 14,392 Campylobacterales with taxonomy | 668.9 MB | 665.1 MB | |
+
+It gains from the second pack on, so there is no other threshold. It is off by default: in R232 the 105 species with two packs or
+more take 4.9 GB of 135.9 GB, so little is gained there, reading their genomes takes twice as long, and a damaged reference
+pack loses a whole group instead of one pack.

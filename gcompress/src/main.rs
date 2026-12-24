@@ -4,7 +4,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use log::{error, info, warn};
 use gcompress::archive::{build_archive, Archive, BuildOptions};
 use gcompress::pack::{CodecOptions, SeqCodec, STREAM_NAMES};
-use gcompress::plan::{check_inputs, check_pack_sizes, plan_packs, read_accessions, read_genomes_tsv, read_order, PlanOptions};
+use gcompress::plan::{check_inputs, check_pack_sizes, plan_build, plan_packs, read_accessions, read_genomes_tsv, read_order, PlanOptions};
 use gcompress::table::{CatColumn, ColType, GenomeView, NewTable, RawTable, ViewColumn, FIXED_COLUMNS};
 use gcompress::{tar, timestamp};
 use gcompress::progress::commas;
@@ -495,6 +495,12 @@ struct BuildArgs {
     /// Split packs larger than this many bases (at most 4,000,000,000)
     #[arg(long, default_value_t = 2_000_000_000, value_parser = clap::value_parser!(u64).range(1..=MAX_PACK_BASES))]
     max_pack_bases: u64,
+    /// Give each group of genomes with the same taxonomy that is larger than one pack a shared
+    /// reference pack of about this many bases (500000000 if no number is given), which its other
+    /// packs copy from: for collections with very many genomes of a species. The archive is then
+    /// smaller, and reading one genome of such a group takes longer
+    #[arg(long, value_name = "BASES", num_args = 0..=1, default_missing_value = "500000000", conflicts_with = "anchors", value_parser = clap::value_parser!(u64).range(1..=MAX_SHARED_REFERENCE))]
+    shared_reference: Option<u64>,
     /// Sequence codec: gseq (reference matching + adaptive range coding) or zstd (fast, larger)
     #[arg(long, default_value = "gseq", value_parser = ["gseq", "zstd"])]
     seq_codec: String,
@@ -837,6 +843,8 @@ struct VerifyArgs {
 /// Upper limit of `--max-pack-bases`. A pack's sequence is one gseq stream of fewer than 2^32
 /// residues; this leaves 7% for genome sizes that are estimates.
 const MAX_PACK_BASES: u64 = 4_000_000_000;
+/// The largest `--shared-reference`: the packs that copy from it share its position space.
+const MAX_SHARED_REFERENCE: u64 = MAX_PACK_BASES / 2;
 
 /// clap parser for a count with a lower bound.
 fn at_least<const MIN: usize>(s: &str) -> std::result::Result<usize, String> {
@@ -1013,11 +1021,24 @@ fn cmd_build(mut a: BuildArgs) -> Result<()> {
         warn!("No genome has a taxonomy and no order is given: genomes are packed in the order of their accessions, which may leave similar genomes far apart. `gcompress order` writes an order by similarity for --order, and the archive is then smaller. Smaller packs (--max-pack-bases 250000000) make an archive of mixed genomes quicker to build and to read single genomes from.");
     }
     check_pack_options(a.min_pack_bases, a.max_pack_bases)?;
-    let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases, representatives: representatives.clone(), ..Default::default() };
-    let packs = plan_packs(&genomes, order.as_ref(), &popts);
+    if a.shared_reference.is_some() && a.seq_codec != "gseq" {
+        bail!("--shared-reference needs the gseq codec");
+    }
+    let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases, shared_reference: a.shared_reference, representatives: representatives.clone(), ..Default::default() };
+    if a.shared_reference.is_some() {
+        info!("Choosing the genomes of shared reference packs, for groups with the same taxonomy that are larger than one pack.");
+    }
+    let (packs, references) = plan_build(&genomes, order.as_ref(), &popts)?;
     info!("Planned {} packs (min {} / max {} bases).", commas(packs.len() as u64), a.min_pack_bases, a.max_pack_bases);
+    if a.shared_reference.is_some() {
+        let shared: std::collections::BTreeSet<u32> = references.iter().flatten().copied().collect();
+        match shared.len() {
+            0 => info!(" - No group needs one, or its genomes are larger than a reference pack: --shared-reference changes nothing."),
+            n => info!(" - {} copy from {}.", plural(references.iter().flatten().count() as u64, "pack", "packs"), plural(n as u64, "shared reference pack", "shared reference packs")),
+        }
+    }
     if a.dry_run {
-        return build_dry_run(&a, &genomes, &packs);
+        return build_dry_run(&a, &genomes, &packs, &references);
     }
     if a.output.exists() && !a.force {
         bail!("{} already exists; use --force to replace it", a.output.display());
@@ -1033,7 +1054,7 @@ fn cmd_build(mut a: BuildArgs) -> Result<()> {
     };
     let seq_codec = if a.seq_codec == "zstd" { SeqCodec::Zstd } else { SeqCodec::Gseq };
     if seq_codec == SeqCodec::Gseq {
-        check_pack_sizes(&genomes, &packs, &[])?;
+        check_pack_sizes(&genomes, &packs, &reference_bases(&genomes, &packs, &references))?;
     }
     let codec = CodecOptions { seq_level: a.level, max_window_log: a.window_log, seq_codec, anchors: a.anchors, ..Default::default() };
     let seq_desc = match seq_codec {
@@ -1041,15 +1062,16 @@ fn cmd_build(mut a: BuildArgs) -> Result<()> {
         SeqCodec::Gseq => format!("gseq anchors={} {:?}", codec.anchors, codec.gseq),
     };
     let params = format!(
-        "min_pack_bases={} max_pack_bases={} seq_codec={} order={}{}",
+        "min_pack_bases={} max_pack_bases={}{} seq_codec={} order={}{}",
         a.min_pack_bases,
         a.max_pack_bases,
+        a.shared_reference.map(|b| format!(" shared_reference={b}")).unwrap_or_default(),
         seq_desc,
         a.order.as_ref().map(|p| file_name(p)).unwrap_or_else(|| "taxonomy+accession".into()),
         if a.representatives.is_some() { " representatives=first" } else { "" }
     );
     info!("Encoding {} packs{}.", commas(packs.len() as u64), if a.verify { ", checking each against its input" } else { "" });
-    let built = build_archive(&genomes, &packs, &a.output, &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables, force: a.force, keep_going: a.keep_going, representatives, genes });
+    let built = build_archive(&genomes, &packs, &a.output, &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables, force: a.force, keep_going: a.keep_going, representatives, references, genes });
     // an archive whose genes were refused is kept under another name, and is reported like any
     let (s, written, failure) = match built {
         Ok(s) => (s, a.output.clone(), None),
@@ -1142,9 +1164,15 @@ fn build_tables_and_genes(a: &BuildArgs, genomes: &[gcompress::plan::InputGenome
     Ok((tables, gene_rows))
 }
 
+/// The size of the pack that each pack copies from; 0 without one.
+fn reference_bases(genomes: &[gcompress::plan::InputGenome], packs: &[Vec<usize>], references: &[Option<u32>]) -> Vec<u64> {
+    references.iter().map(|r| r.map_or(0, |r| packs[r as usize].iter().map(|&g| genomes[g].est_bases).sum())).collect()
+}
+
 /// `build --dry-run` (review U8): every check a build makes before it writes, each reported,
-/// then the packing plan on stdout: pack, genomes, bases, first and last taxon.
-fn build_dry_run(a: &BuildArgs, genomes: &[gcompress::plan::InputGenome], packs: &[Vec<usize>]) -> Result<()> {
+/// then the packing plan on stdout: pack, genomes, bases, first and last taxon, and the pack it
+/// copies from.
+fn build_dry_run(a: &BuildArgs, genomes: &[gcompress::plan::InputGenome], packs: &[Vec<usize>], references: &[Option<u32>]) -> Result<()> {
     let mut problems = 0;
     let mut check = |what: &str, r: Result<()>| {
         if let Err(e) = r {
@@ -1158,7 +1186,7 @@ fn build_dry_run(a: &BuildArgs, genomes: &[gcompress::plan::InputGenome], packs:
     }
     check("tables and genes", build_tables_and_genes(a, genomes, packs).map(|_| ()));
     if a.seq_codec != "zstd" {
-        check("pack sizes", check_pack_sizes(genomes, packs, &[]));
+        check("pack sizes", check_pack_sizes(genomes, packs, &reference_bases(genomes, packs, references)));
     }
     check("input files", check_inputs(genomes));
     let mut out = std::io::stdout().lock();
@@ -1166,7 +1194,8 @@ fn build_dry_run(a: &BuildArgs, genomes: &[gcompress::plan::InputGenome], packs:
         let b: u64 = p.iter().map(|&g| genomes[g].est_bases).sum();
         let first = &genomes[p[0]].taxonomy;
         let last = &genomes[*p.last().unwrap()].taxonomy;
-        writeln!(out, "{i}\t{}\t{b}\t{}\t{}", p.len(), first.rsplit(';').next().unwrap_or(""), last.rsplit(';').next().unwrap_or(""))?;
+        let reference = references[i].map_or_else(|| "-".to_string(), |r| r.to_string());
+        writeln!(out, "{i}\t{}\t{b}\t{}\t{}\t{reference}", p.len(), first.rsplit(';').next().unwrap_or(""), last.rsplit(';').next().unwrap_or(""))?;
     }
     out.flush()?;
     if problems > 0 {
@@ -3550,7 +3579,7 @@ fn cmd_append(mut a: AppendArgs) -> Result<()> {
     }
     let max_pack_bases = a.max_pack_bases.unwrap_or(PlanOptions::default().max_pack_bases);
     check_pack_options(a.min_pack_bases, max_pack_bases)?;
-    let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases, ref_pack_bases: a.max_pack_bases, representatives: representatives.clone() };
+    let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases, ref_pack_bases: a.max_pack_bases, shared_reference: None, representatives: representatives.clone() };
     let (packs, mut refs) = if a.no_reference || a.anchors > 0 {
         let p = plan_packs(&fresh, order.as_ref(), &popts);
         let n = p.len();
@@ -3673,7 +3702,7 @@ fn cmd_append(mut a: AppendArgs) -> Result<()> {
         &fresh,
         &packs,
         &refs,
-        &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables: Vec::new(), genes: None, force: false, keep_going: false, representatives: Default::default() },
+        &BuildOptions { codec, params, verbose: true, verify: a.verify, meta: a.meta.clone(), max_memory: max_memory(), tables: Vec::new(), genes: None, force: false, keep_going: false, representatives: Default::default(), references: Vec::new() },
         &aopts,
     )?;
     warn_not_found(&s);

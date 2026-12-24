@@ -21,6 +21,10 @@ No version has been released yet. Until one is, the archive format may change wi
 - Tables of per-genome metadata in the archive, selection with `--where`, and SQL queries with `sql`.
 - Genes stored as coordinates, from Prodigal, NCBI, PGAP and other callers. The GFF, gene and protein
   files are written from them on request; `--gene-scores` also keeps Prodigal's scores.
+- `build --shared-reference [BASES]`: a species larger than one pack gets a reference pack that its other packs copy from,
+  so that what its genomes have in common is stored once. For collections with very many genomes of a species: 7,759
+  *E. coli* genomes take 104 MB instead of 176 MB, and one of them takes 1.8 s to read instead of 0.8 s. The plan that
+  `build --dry-run` prints has a new last column, the pack that each copies from (`-`: none).
 - `--representatives`: put species representatives at the front of their packs, and select them.
 - `build --genes` and `append --genes` take genes of any supported caller with `--gene-profile`. A build
   whose genes are refused leaves an archive at the output path alone, and keeps the new one, without

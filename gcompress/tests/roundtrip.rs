@@ -304,6 +304,61 @@ fn anchors_with_genomes_lacking_acgt() {
     }
 }
 
+/// `BuildOptions::references`: packs copy from another of the same build. A reference pack that is
+/// lost with `keep_going` leaves its packs without one, and those after it are renumbered; a plan
+/// that cannot be written is refused.
+#[test]
+fn a_build_with_reference_packs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = 11u64;
+    let bases = [random_seq(20_000, &mut seed), random_seq(20_000, &mut seed)];
+    let names: Vec<String> = (0..8).map(|i| format!("G_{i}.1")).collect();
+    // genomes 0-3 of one lineage, 4-7 of another; 6 is stored verbatim
+    let files: Vec<(&str, Vec<u8>)> = names
+        .iter()
+        .enumerate()
+        .map(|(i, acc)| {
+            let mut s = bases[i / 4].clone();
+            s[i * 100] = b'N';
+            (&acc[..], if i == 6 { b"not fasta".to_vec() } else { fasta(&[("c", &s)], 70) })
+        })
+        .collect();
+    let genomes = write_inputs(dir.path(), &files);
+    let packs = [vec![0, 1], vec![4], vec![2], vec![5, 6], vec![3], vec![7]];
+    let refs = [None, None, Some(0), Some(1), Some(0), Some(1)];
+    let opts = |refs: &[Option<u32>]| BuildOptions { references: refs.to_vec(), ..test_opts(0) };
+    let out = dir.path().join("r.gcz");
+    build_archive(&genomes, &packs, &out, &opts(&refs)).unwrap();
+    verify_all(&out, &files);
+    let of = |out: &std::path::Path| Archive::open(out).unwrap().catalog.packs.iter().map(|p| p.ref_pack).collect::<Vec<_>>();
+    assert_eq!(of(&out), refs);
+    let small: u64 = Archive::open(&out).unwrap().catalog.packs[2..].iter().map(|p| p.len).max().unwrap();
+    assert!(small < 1000, "a pack that copies from its reference takes {small} bytes");
+
+    let refused = |packs: &[Vec<usize>], o: BuildOptions, why: &str| {
+        let e = build_archive(&genomes, packs, &dir.path().join("x.gcz"), &o).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    };
+    refused(&packs, opts(&refs[..5]), "one reference entry per pack");
+    refused(&packs, opts(&[None, Some(0), None, None, None, None]), "must come after");
+    refused(&packs, opts(&[None, None, None, None, Some(4), None]), "must come after");
+    refused(&packs, opts(&[None, None, None, None, Some(9), Some(0)]), "copy from one of them");
+    refused(&packs, BuildOptions { codec: CodecOptions { anchors: 1, ..Default::default() }, ..opts(&refs) }, "without anchors");
+
+    // the first reference pack is lost, and one genome of a pack that copies from the second
+    for i in [0, 1, 5] {
+        std::fs::remove_file(&genomes[i].path).unwrap();
+    }
+    let e = build_archive(&genomes, &packs, &dir.path().join("x.gcz"), &opts(&refs)).unwrap_err().to_string();
+    assert!(e.contains("3 input file(s) cannot be read"), "{e}");
+    let left = dir.path().join("left.gcz");
+    let s = build_archive(&genomes, &packs, &left, &BuildOptions { keep_going: true, ..opts(&refs) }).unwrap();
+    assert_eq!((s.failed.iter().map(|f| f.0).collect::<Vec<_>>(), s.n_genomes, s.n_packs), (vec![0, 1, 5], 5, 5));
+    assert_eq!(of(&left), [None, None, Some(0), None, Some(0)]);
+    let kept: Vec<_> = files.iter().enumerate().filter(|(i, _)| ![0, 1, 5].contains(i)).map(|(_, f)| f.clone()).collect();
+    verify_all(&left, &kept);
+}
+
 /// A killed append leaves bytes after the footer: the archive must still open, `repair` must
 /// restore it exactly, and a later append must work over the stale tail.
 #[test]

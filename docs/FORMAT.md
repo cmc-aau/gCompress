@@ -50,7 +50,8 @@ over a single record stream, are still parsed.)
 
 A **pack** holds the genomes of one species, or of several small, taxonomically adjacent species
 (pooled until `--min-pack-bases`; large species are split at `--max-pack-bases`; a pack that `append` adds with a reference pack is
-split at the size of that pack, or at 250 Mbp if it is smaller, unless `--max-pack-bases` is given). Each pack stores
+split at the size of that pack, or at 250 Mbp if it is smaller, unless `--max-pack-bases` is given; with `build --shared-reference`,
+large species also have a pack that their others refer to, and these come after all packs without a reference). Each pack stores
 five separately compressed streams:
 
 | stream | contents |

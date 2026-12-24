@@ -1419,6 +1419,101 @@ fn keep_going_and_a_dry_run_that_checks() {
     fails(&["build", "-g", &p("genomes.tsv"), "-o", &p("x.gcz"), "--keep-going", "--dry-run"], "--keep-going applies to a build that writes");
 }
 
+/// `build --shared-reference`: a taxonomy larger than one pack gets a reference pack that its other
+/// packs copy from. The archive is smaller and reads, verifies, appends and copies like any other;
+/// inputs that cannot be read are reported or left out in both kinds of pack.
+#[test]
+fn a_shared_reference_pack() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let err = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
+    // 20 genomes of 40 kb of each of three species, each species related to the others
+    let expected = write_genomes(d, 0..60, "genomes.tsv");
+    let acc = |i: usize| format!("GCF_{i:09}.1");
+    std::fs::write(d.join("reps.txt"), format!("{}\n{}\n", acc(30), acc(31))).unwrap();
+    let packs_of = |archive: &str| -> Vec<Vec<String>> { text_of(&["stats", "--packs", archive]).lines().skip(1).map(|l| l.split('\t').map(String::from).collect()).collect() };
+    let table: Vec<String> = std::fs::read_to_string(p("genomes.tsv")).unwrap().lines().map(String::from).collect();
+    std::fs::write(d.join("half.tsv"), table[..48].join("\n")).unwrap();
+    let sizes = ["--min-pack-bases", "100000", "--max-pack-bases", "200000"];
+    let build = |table: &str, archive: &str, more: &[&str]| gcompress(&[&["build", "-g", &p(table), "-o", archive][..], &sizes, more].concat());
+
+    let (plain, shared) = (p("plain.gcz"), p("shared.gcz"));
+    assert!(build("genomes.tsv", &plain, &["-q"]).status.success());
+    let args = ["--shared-reference", "120000", "--representatives", &p("reps.txt"), "--verify"];
+    // the plan names the pack each copies from
+    let dry = build("genomes.tsv", &shared, &[&args[..4], &["--dry-run"]].concat());
+    assert!(dry.status.success(), "{}", err(&dry));
+    let plan = String::from_utf8(dry.stdout).unwrap();
+    let planned: Vec<&str> = plan.lines().map(|l| l.rsplit('\t').next().unwrap()).collect();
+    let o = build("genomes.tsv", &shared, &args);
+    assert!(o.status.success() && err(&o).contains("12 packs copy from 3 shared reference packs"), "{}", err(&o));
+    let packs = packs_of(&shared);
+    assert_eq!(packs.iter().map(|r| &r[4][..]).collect::<Vec<_>>(), planned);
+    assert_eq!(planned[..3], ["-"; 3]);
+    assert!(planned.len() == 15 && planned[3..].iter().all(|r| ["0", "1", "2"].contains(r)), "{planned:?}");
+    assert!(std::fs::metadata(&shared).unwrap().len() < std::fs::metadata(&plain).unwrap().len());
+    assert!(text_of(&["info", &shared]).contains("shared_reference=120000"));
+    // the representatives are the first genomes of their reference packs
+    let at = text_of(&["list", &shared, "--representatives", "--columns", "pack,index", "--no-header"]);
+    assert!(at.lines().all(|l| ["0\t0", "1\t0", "2\t0"].contains(&l)) && at.lines().count() == 2, "{at}");
+
+    let check = |archive: &str, n: usize| {
+        ok(&["verify", archive, "-q"]);
+        let all = untar(&ok(&["extract", archive, "--all", "--tar", "-q"]));
+        assert_eq!(all.len(), n);
+        for (name, data) in &all {
+            assert_eq!(&expected[name.trim_end_matches(".fna")], data, "{name}");
+        }
+    };
+    check(&shared, 60);
+    for i in [0, 17, 30, 59] {
+        assert_eq!(ok(&["extract", &shared, "--genome", &acc(i), "-c", "-q"]), expected[&acc(i)]);
+    }
+    // a part of it takes the reference pack along
+    ok(&["subset", &shared, "--genome", &acc(59), "-o", &p("one.gcz"), "-q"]);
+    assert_eq!(ok(&["extract", &p("one.gcz"), "--genome", &acc(59), "-c", "-q"]), expected[&acc(59)]);
+
+    // genomes appended later copy from the shared reference pack of their species
+    let grown = p("grown.gcz");
+    assert!(build("half.tsv", &grown, &["--shared-reference", "120000", "-q"]).status.success());
+    let before = packs_of(&grown).len();
+    ok(&["append", &grown, "-g", &p("genomes.tsv"), "-q"]);
+    let packs = packs_of(&grown);
+    assert!(packs.len() > before && packs[before..].iter().all(|r| ["0", "1", "2"].contains(&&r[4][..])), "{packs:?}");
+    check(&grown, 60);
+
+    // nothing to share: said, and the archive is the usual one
+    let o = gcompress(&["build", "-g", &p("genomes.tsv"), "-o", &p("small.gcz"), "--shared-reference"]);
+    assert!(o.status.success() && err(&o).contains("--shared-reference changes nothing"), "{}", err(&o));
+    assert!(packs_of(&p("small.gcz")).iter().all(|r| r[4] == "-"));
+    fails(&["build", "-g", &p("genomes.tsv"), "-o", &p("x.gcz"), "--shared-reference", "--seq-codec", "zstd"], "needs the gseq codec");
+    assert!(!build("genomes.tsv", &p("x.gcz"), &["--shared-reference", "--anchors", "2"]).status.success());
+    assert!(!build("genomes.tsv", &p("x.gcz"), &["--shared-reference", "2000000001"]).status.success());
+
+    // every genome of one reference pack, one of another, and one that copies cannot be read
+    let members = |pack: &str| -> Vec<String> { text_of(&["list", &shared, "--columns", "pack,accession", "--no-header"]).lines().filter_map(|l| l.split_once('\t')).filter(|l| l.0 == pack).map(|l| l.1.to_string()).collect() };
+    let mut bad = members("0");
+    bad.push(members("1")[1].clone());
+    bad.push(members("14")[0].clone());
+    bad.sort();
+    for a in &bad {
+        std::fs::remove_file(p(&format!("{a}.fna"))).unwrap();
+    }
+    let o = build("genomes.tsv", &p("x.gcz"), &args);
+    assert!(!o.status.success() && err(&o).contains(&format!("{} input file(s) cannot be read", bad.len())), "{}", err(&o));
+    assert!(!d.join("x.gcz").exists());
+    let left = p("left.gcz");
+    let o = build("genomes.tsv", &left, &[&args[..], &["--keep-going"]].concat());
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    let failed: Vec<String> = std::fs::read_to_string(format!("{left}.failed.tsv")).unwrap().lines().map(|l| l.split('\t').next().unwrap().to_string()).collect();
+    assert_eq!(failed, bad);
+    // the reference packs are made of genomes that can be read
+    let packs = packs_of(&left);
+    assert!(packs[..3].iter().all(|r| r[4] == "-") && packs[3..].iter().all(|r| ["0", "1", "2"].contains(&&r[4][..])), "{packs:?}");
+    check(&left, 60 - bad.len());
+}
+
 /// Review E6: an in-place change leaves no side file when it finishes; one left by a change
 /// that was killed names the footer in use, and a wrong one is not trusted.
 #[test]

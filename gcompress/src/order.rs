@@ -288,6 +288,50 @@ pub fn distance(a: &Sketch, b: &Sketch) -> f32 {
     jaccard(shared, a.len(), b.len())
 }
 
+/// Genomes that together hold the most sequence that others have too, of about `size` bases: indices
+/// into `sketches`, of genomes of `bases` each. The first `n_first` are taken before any other.
+///
+/// Greedy: every k-mer hash is worth the number of other genomes that have it, and the genome whose
+/// hashes are worth the most is taken, after which these are worth nothing. Ends early when nothing
+/// is worth anything any more.
+pub fn covering(sketches: &[Sketch], bases: &[u64], n_first: usize, size: u64) -> Vec<usize> {
+    let scaled = sketches.iter().map(|s| s.scaled).max().unwrap_or(1);
+    let mut all: Vec<(u64, u32)> = sketches.iter().enumerate().flat_map(|(i, s)| s.at(scaled).iter().map(move |&h| (h, i as u32))).collect();
+    all.par_sort_unstable();
+    let mut worth: Vec<u64> = Vec::new();
+    let mut hashes_of: Vec<Vec<u32>> = vec![Vec::new(); sketches.len()];
+    for x in all.chunk_by(|x, y| x.0 == y.0).filter(|x| x.len() > 1) {
+        for &(_, i) in x {
+            hashes_of[i as usize].push(worth.len() as u32);
+        }
+        worth.push(x.len() as u64 - 1);
+    }
+    drop(all);
+    let mut taken = Vec::new();
+    let mut left = size;
+    for from in [0..n_first, n_first..sketches.len()] {
+        let gain = |worth: &[u64], i: usize| hashes_of[i].iter().map(|&h| worth[h as usize]).sum::<u64>();
+        // a genome is never worth more than when it was last looked at, so only the first of the
+        // heap needs another look; ties go to the earlier genome
+        let mut heap: std::collections::BinaryHeap<(u64, std::cmp::Reverse<usize>)> = from.map(|i| (gain(&worth, i), std::cmp::Reverse(i))).collect();
+        while let Some((_, std::cmp::Reverse(i))) = heap.pop() {
+            let now = (gain(&worth, i), std::cmp::Reverse(i));
+            if heap.peek().is_some_and(|next| *next > now) {
+                heap.push(now);
+                continue;
+            }
+            // to the nearest genome
+            if (now.0 == 0 && taken.len() >= n_first) || left < bases[i].div_ceil(2) {
+                break;
+            }
+            left = left.saturating_sub(bases[i]);
+            hashes_of[i].iter().for_each(|&h| worth[h as usize] = 0);
+            taken.push(i);
+        }
+    }
+    taken
+}
+
 /// Number of ones in both of two bit sets.
 fn common_ones(a: &[u64], b: &[u64]) -> usize {
     a.iter().zip(b).map(|(x, y)| (x & y).count_ones() as usize).sum()
@@ -717,6 +761,23 @@ mod tests {
 
     /// Both ways of counting shared hashes give the distance of each pair: bit sets for relatives,
     /// the index for strangers.
+    #[test]
+    fn covering_genomes() {
+        let s = |h: &[u64]| Sketch { hashes: h.to_vec(), scaled: 1 };
+        // 1-4 are in most genomes, 5 and 6 in two, 7-9 in one alone
+        let sk = [s(&[1, 2, 3]), s(&[1, 2, 3, 4]), s(&[2, 3, 4, 7]), s(&[5, 6]), s(&[5, 6, 8, 9]), s(&[])];
+        let sizes = [10; 6];
+        assert_eq!(covering(&sk, &sizes, 0, 10), [1]);
+        // what was taken is worth nothing: the lineage without any so far comes next
+        assert_eq!(covering(&sk, &sizes, 0, 20), [1, 3]);
+        assert_eq!(covering(&sk, &sizes, 0, 4), [0usize; 0], "to the nearest genome");
+        // it ends when nothing new is left, however much would fit
+        assert_eq!(covering(&sk, &sizes, 0, 1000), [1, 3]);
+        // genomes to take first are taken whatever they are worth
+        assert_eq!(covering(&sk[4..].iter().chain(&sk[..4]).cloned().collect::<Vec<_>>(), &sizes, 2, 30), [0, 1, 3]);
+        assert_eq!(covering(&[], &[], 0, 1000), [0usize; 0]);
+    }
+
     #[test]
     fn distances_of_a_group() {
         let mut seed = 23u64;

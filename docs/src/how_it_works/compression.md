@@ -136,6 +136,17 @@ its last name, and then without its last two: for GTDB, of the same species, gen
 To read a new genome, the reference pack is decoded first. A reference pack never has a reference itself, so it is never more
 than that one. An archive of GTDB R226 brought to R232 this way is 0.2% larger than one of R232 built afresh.
 
+## Shared reference packs
+
+`build --shared-reference` uses the same mechanism for groups of genomes that fill more than one pack, such as a species with
+thousands of genomes. One pack is made of genomes chosen from the whole group, and the others copy from it. What the genomes have
+in common is then stored once, and not once in every pack.
+
+The genomes are chosen by their sketches, the ones `order` uses. Each sketched k-mer is worth the number of other genomes that
+have it. The genome whose k-mers are worth the most is taken, its k-mers are worth nothing from then on, and so on until the pack
+is full. Representatives are taken before all others. For *E. coli* this makes archives about 9% smaller than genomes taken at
+even distances from the order do.
+
 (genes)=
 ## Genes
 

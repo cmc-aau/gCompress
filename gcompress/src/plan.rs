@@ -257,6 +257,10 @@ pub struct PlanOptions {
     /// largest one; but each pack indexes its whole reference again, which must not become most
     /// of the work (review P2).
     pub ref_pack_bases: Option<u64>,
+    /// Give each taxonomy that fills more than one pack of its own a *shared reference pack*: one of
+    /// about this many bases, of genomes from all over it, that its other packs copy from. What its
+    /// genomes have in common is then stored once and not once a pack. See [`plan_build`].
+    pub shared_reference: Option<u64>,
     /// The representative genomes. They go to the front of their pack, ahead of every other
     /// genome in it, so that the genomes asked for most often need the least decoding.
     pub representatives: HashSet<String>,
@@ -267,7 +271,7 @@ pub const MIN_REF_PACK_BASES: u64 = 250_000_000;
 
 impl Default for PlanOptions {
     fn default() -> Self {
-        PlanOptions { min_pack_bases: 200_000_000, max_pack_bases: 2_000_000_000, ref_pack_bases: None, representatives: HashSet::new() }
+        PlanOptions { min_pack_bases: 200_000_000, max_pack_bases: 2_000_000_000, ref_pack_bases: None, shared_reference: None, representatives: HashSet::new() }
     }
 }
 
@@ -283,7 +287,27 @@ impl Default for PlanOptions {
 /// species with no listed genome follow in taxonomy order. Species with at least
 /// `min_pack_bases` form their own pack(s), split evenly so none exceeds `max_pack_bases`.
 /// Smaller species are pooled greedily in taxonomy order until `min_pack_bases`.
+///
+/// [`PlanOptions::shared_reference`] is not used: see [`plan_build`].
 pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>>, opts: &PlanOptions) -> Vec<Vec<usize>> {
+    let plan = plan_with(genomes, order, &PlanOptions { shared_reference: None, ..opts.clone() }, &|_, _, _| Ok(Vec::new()));
+    plan.expect("only choosing the genomes of a reference pack can fail").0
+}
+
+/// [`plan_packs`] with shared reference packs, and for each pack the pack it copies from, if any:
+/// what [`crate::archive::BuildOptions::references`] takes. Packs that copy from another come after
+/// all those that do not. Genomes are read to choose those of the reference packs.
+pub fn plan_build(genomes: &[InputGenome], order: Option<&HashMap<String, usize>>, opts: &PlanOptions) -> Result<BuildPlan> {
+    plan_with(genomes, order, opts, &|species, size, is_representative| covering_genomes(genomes, species, size, is_representative))
+}
+
+/// Packs, and for each the pack it copies from.
+pub type BuildPlan = (Vec<Vec<usize>>, Vec<Option<u32>>);
+
+/// [`plan_build`], with the function that chooses the genomes of a reference pack: from the genomes
+/// of a taxonomy, in order, about so many bases, given which genomes are representatives.
+#[allow(clippy::type_complexity)]
+fn plan_with(genomes: &[InputGenome], order: Option<&HashMap<String, usize>>, opts: &PlanOptions, choose: &dyn Fn(&[usize], u64, &[bool]) -> Result<Vec<usize>>) -> Result<BuildPlan> {
     let order = order.map(normalized_order);
     let order = order.as_ref();
     let mut idx: Vec<usize> = (0..genomes.len()).collect();
@@ -309,6 +333,8 @@ pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>
     });
 
     let mut packs: Vec<Vec<usize>> = Vec::new();
+    // packs that copy from another, and which
+    let mut dependants: Vec<(Vec<usize>, u32)> = Vec::new();
     let mut pool: Vec<usize> = Vec::new();
     let mut pool_bases = 0u64;
     let flush = |pool: &mut Vec<usize>, pool_bases: &mut u64, packs: &mut Vec<Vec<usize>>| {
@@ -330,20 +356,20 @@ pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>
         let species = &idx[i..j];
         if bases >= opts.min_pack_bases {
             flush(&mut pool, &mut pool_bases, &mut packs);
-            // Split into n roughly equal chunks: a genome goes to the chunk containing the
-            // midpoint of its span in the cumulative base count.
-            // no more chunks than genomes, whatever --max-pack-bases is
-            let n_chunks = bases.div_ceil(opts.max_pack_bases.max(1)).clamp(1, species.len() as u64);
-            let mut chunks: Vec<Vec<usize>> = vec![Vec::new(); n_chunks as usize];
-            let mut cum = 0u64;
-            for &g in species {
-                let e = genomes[g].est_bases;
-                let mid = cum as u128 + e as u128 / 2;
-                let k = ((mid * n_chunks as u128) / bases.max(1) as u128).min(n_chunks as u128 - 1) as usize;
-                chunks[k].push(g);
-                cum += e;
+            let chosen: HashSet<usize> = match opts.shared_reference {
+                Some(size) if bases > opts.max_pack_bases => choose(species, size, &is_representative)?.into_iter().collect(),
+                _ => HashSet::new(),
+            };
+            let (reference, rest): (Vec<usize>, Vec<usize>) = species.iter().partition(|g| chosen.contains(g));
+            if !reference.is_empty() && !rest.is_empty() {
+                let size: u64 = reference.iter().map(|&g| genomes[g].est_bases).sum();
+                // a pack and its reference share one position space
+                let room = MAX_PACK_WITH_REFERENCE.saturating_sub(size).min(opts.max_pack_bases);
+                dependants.extend(split_evenly(&rest, genomes, room).into_iter().map(|p| (p, packs.len() as u32)));
+                packs.push(reference);
+            } else {
+                packs.extend(split_evenly(species, genomes, opts.max_pack_bases));
             }
-            packs.extend(chunks.into_iter().filter(|c| !c.is_empty()));
         } else {
             if pool_bases + bases > opts.max_pack_bases {
                 flush(&mut pool, &mut pool_bases, &mut packs);
@@ -357,10 +383,70 @@ pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>
         i = j;
     }
     flush(&mut pool, &mut pool_bases, &mut packs);
+    let mut refs = vec![None; packs.len()];
+    for (p, reference) in dependants {
+        packs.push(p);
+        refs.push(Some(reference));
+    }
     for p in &mut packs {
         representatives_first(p, |g| is_representative[g]);
     }
-    packs
+    Ok((packs, refs))
+}
+
+/// The bases a pack and its reference pack may have together: a little less than
+/// [`crate::gseq::MAX_RESIDUES`], since sizes are estimates.
+pub const MAX_PACK_WITH_REFERENCE: u64 = 4_000_000_000;
+
+/// Split `species` into as few packs of at most `max` bases as it needs, of roughly equal size: a
+/// genome goes to the one containing the midpoint of its span in the cumulative base count.
+fn split_evenly(species: &[usize], genomes: &[InputGenome], max: u64) -> Vec<Vec<usize>> {
+    let bases: u64 = species.iter().map(|&g| genomes[g].est_bases).sum();
+    // no more chunks than genomes, whatever --max-pack-bases is
+    let n_chunks = bases.div_ceil(max.max(1)).clamp(1, species.len().max(1) as u64);
+    let mut chunks: Vec<Vec<usize>> = vec![Vec::new(); n_chunks as usize];
+    let mut cum = 0u64;
+    for &g in species {
+        let e = genomes[g].est_bases;
+        let mid = cum as u128 + e as u128 / 2;
+        let k = ((mid * n_chunks as u128) / bases.max(1) as u128).min(n_chunks as u128 - 1) as usize;
+        chunks[k].push(g);
+        cum += e;
+    }
+    chunks.retain(|c| !c.is_empty());
+    chunks
+}
+
+/// The genomes of `species` (in order) for a shared reference pack of about `size` bases: those that
+/// together hold the most sequence that others have too ([`crate::order::covering`]),
+/// representatives before all others. Reads and sketches up to [`REFERENCE_CANDIDATES`] of them,
+/// none larger than `size`. A file that cannot be read is passed over: the build itself reports it.
+fn covering_genomes(genomes: &[InputGenome], species: &[usize], size: u64, is_representative: &[bool]) -> Result<Vec<usize>> {
+    let (first, others): (Vec<usize>, Vec<usize>) = species.iter().filter(|&&g| genomes[g].est_bases <= size).partition(|&&g| is_representative[g]);
+    let first = spread(&first, REFERENCE_CANDIDATES);
+    let others = spread(&others, REFERENCE_CANDIDATES - first.len());
+    let params = crate::order::OrderParams::default();
+    let sketched: Vec<Option<(usize, crate::order::Sketch)>> = first
+        .par_iter()
+        .chain(&others)
+        .map(|&g| match crate::archive::read_genome_file(&genomes[g].path) {
+            Ok(fasta) => Ok(Some((g, crate::order::sketch_fasta(&fasta, &params)?))),
+            Err(_) => Ok(None),
+        })
+        .collect::<Result<_>>()?;
+    let (candidates, sketches): (Vec<usize>, Vec<crate::order::Sketch>) = sketched.into_iter().flatten().unzip();
+    let n_first = candidates.iter().take_while(|&&g| is_representative[g]).count();
+    let sizes: Vec<u64> = candidates.iter().map(|&g| genomes[g].est_bases).collect();
+    Ok(crate::order::covering(&sketches, &sizes, n_first, size).into_iter().map(|c| candidates[c]).collect())
+}
+
+/// How many genomes of a taxonomy are considered for its shared reference pack: 400 MB of sketches.
+const REFERENCE_CANDIDATES: usize = 10_000;
+
+/// Up to `n` of `ids`, evenly spaced.
+fn spread(ids: &[usize], n: usize) -> Vec<usize> {
+    let n = n.min(ids.len());
+    (0..n).map(|k| ids[(2 * k + 1) * ids.len() / (2 * n)]).collect()
 }
 
 /// An order with its accessions as archives store them (without spaces around them); of two
@@ -384,6 +470,56 @@ mod tests {
 
     fn g(acc: &str, tax: &str, bases: u64) -> InputGenome {
         InputGenome { accession: acc.into(), path: String::new(), taxonomy: tax.into(), est_bases: bases }
+    }
+
+    #[test]
+    fn shared_reference_packs() {
+        // 40 genomes of A in accession order, 3 of B in one pack, C pooled
+        let mut gs: Vec<InputGenome> = (0..40).map(|i| g(&format!("A{i:02}"), "s__A", 100)).collect();
+        gs.extend((0..3).map(|i| g(&format!("B{i}"), "s__B", 100)));
+        gs.push(g("C0", "s__C", 10));
+        // every eighth genome, after the representatives
+        let choose = |species: &[usize], size: u64, first: &[bool]| -> Result<Vec<usize>> {
+            let (mut c, others): (Vec<usize>, Vec<usize>) = species.iter().partition(|&&g| first[g]);
+            c.extend(others.into_iter().step_by(8));
+            c.truncate(size as usize / 100);
+            Ok(c)
+        };
+        let plan = |opts: &PlanOptions| plan_with(&gs, None, opts, &choose).unwrap();
+        let base = PlanOptions { min_pack_bases: 200, max_pack_bases: 1000, representatives: ["A07".to_string()].into(), ..Default::default() };
+        let (packs, refs) = plan(&base);
+        assert_eq!(packs, plan_packs(&gs, None, &base));
+        assert!(refs.iter().all(|r| r.is_none()) && refs.len() == packs.len());
+
+        let shared = PlanOptions { shared_reference: Some(500), ..base.clone() };
+        let (packs, refs) = plan(&shared);
+        // the reference, B, C, then the 35 genomes left of A in four packs
+        assert_eq!(refs, [None, None, None, Some(0), Some(0), Some(0), Some(0)]);
+        assert_eq!(packs[0], [7, 0, 9, 17, 25], "the representative first");
+        assert_eq!(packs[1], [40, 41, 42]);
+        let mut all: Vec<usize> = packs.iter().flatten().copied().collect();
+        all.sort_unstable();
+        assert_eq!(all, (0..gs.len()).collect::<Vec<_>>());
+        for p in &packs[3..] {
+            assert!(p.is_sorted() && (8..=10).contains(&p.len()), "{p:?}");
+        }
+        assert_eq!(plan_packs(&gs, None, &shared), plan_packs(&gs, None, &base), "plan_packs has no reference packs");
+
+        // a reference that is the whole group, or none of it: the usual packs
+        for size in [0, 4000] {
+            let all = |species: &[usize], size: u64, _: &[bool]| Ok(species[..size as usize / 100].to_vec());
+            let (p, refs) = plan_with(&gs, None, &PlanOptions { shared_reference: Some(size), ..base.clone() }, &all).unwrap();
+            assert!(refs.iter().all(|r| r.is_none()) && p == plan_packs(&gs, None, &base), "{p:?}");
+        }
+        // files that cannot be read are for the build to report
+        assert_eq!(plan_build(&gs, None, &shared).unwrap().0, plan_packs(&gs, None, &base));
+        assert_eq!(plan_build(&[], None, &shared).unwrap(), (vec![], vec![]));
+
+        // a pack and its reference stay within one position space
+        let big: Vec<InputGenome> = (0..100).map(|i| g(&format!("A{i:02}"), "s__A", 100_000_000)).collect();
+        let (packs, refs) = plan_with(&big, None, &PlanOptions { max_pack_bases: 4_000_000_000, shared_reference: Some(2_000_000_000), ..Default::default() }, &|s, _, _| Ok(s[..20].to_vec())).unwrap();
+        assert_eq!((packs[0].len(), packs.len()), (20, 5));
+        assert!(refs[1..].iter().all(|&r| r == Some(0)) && packs[1..].iter().all(|p| p.len() == 20));
     }
 
     #[test]

@@ -18,6 +18,7 @@ xz are not supported.
 | `--dry-run` | checks everything and prints the packing plan, and writes nothing |
 | `--keep-going` | leaves out genomes whose files cannot be read, instead of stopping |
 | `--order FILE` | the order of the genomes, from `order` or your own; one name per line |
+| `--shared-reference` | stores what the genomes of a very large species have in common [only once](shared-reference) |
 | `--representatives FILE` | genomes to put at the front of their packs, and to mark |
 | `--ranks NAME,NAME,...` | names the ranks of the taxonomy |
 | `--meta KEY=VALUE` | records a value, such as `release=R232`, that `info` shows |
@@ -46,6 +47,36 @@ neighbours in the tree are pooled. `--tree` may be repeated.
 On 14,392 genomes of the Campylobacterales, the order of the trees and of the sketches together made the archive 3.7%
 smaller than taxonomy alone. On 2,000 *E. coli* genomes in packs of 400, sketches alone made it 26% smaller than the
 order of the accessions.
+
+(shared-reference)=
+## Species with very many genomes
+
+A pack holds about 400 genomes of a species like *E. coli*. A species with thousands of genomes takes many packs, and what
+all its genomes have in common is stored again in each. `--shared-reference` stores it once:
+
+```bash
+gcompress order -g genomes.tsv -o order.txt --leaf-max 20000
+gcompress build -g genomes.tsv --order order.txt --shared-reference -o collection.gcz
+```
+
+Every group of genomes with the same taxonomy that is larger than one pack then gets a *shared reference pack*: genomes
+that together hold as much as possible of the sequence that many of them have. The other packs of the group copy from it. `build`
+reads up to 10,000 genomes of each such group once more to choose them.
+
+| 7,759 *E. coli* genomes | Archive | Build, 48 threads | Read all, 48 threads | Read one, 8 threads |
+|---|---|---|---|---|
+| without | 176.0 MB | 71 s | 6.3 s | 0.8 s |
+| `--shared-reference` | 104.1 MB | 96 s | 10 s | 1.8 s |
+| `--shared-reference 1000000000` | 96.1 MB | 132 s | 14 s | 2.4 s |
+| `--shared-reference 2000000000` | 89.9 MB | 199 s | 17 s | 3.6 s |
+
+The number is the size of the reference pack in bases, 500 million if none is given. A larger one makes the archive
+smaller and slower to read, because it is decoded before any other pack of the group. The more genomes a species has, the
+more is saved: all 36,408 *E. coli* genomes of GTDB R232 take 340 MB instead of 630 MB.
+
+This is for collections in which a few species have very many genomes, such as AllTheBacteria. In a collection of many species,
+such as GTDB, most of the space goes to the small ones, and little is gained: 0.6% for the Campylobacterales. If a
+reference pack is damaged, all genomes of its group are lost, and not only those of one pack.
 
 ## All of GTDB
 
@@ -83,6 +114,7 @@ The defaults suit large collections with a taxonomy. These options trade size fo
 |---|---|---|
 | `--max-pack-bases` | 2,000,000,000 | Smaller packs make single genomes faster to read, need less memory to build, and give a larger archive |
 | `--min-pack-bases` | 200,000,000 | Groups smaller than this are pooled with their neighbours. A smaller value reads single genomes faster and compresses less |
+| `--shared-reference` | off | [Large species](shared-reference) become much smaller, and take longer to read |
 | `--anchors N` | 0 (off) | Genomes refer only to the first N genomes of their pack, so one is read without the genomes in between. Packs of one species become much larger |
 | `--seq-codec zstd` | `gseq` | Compresses sequence with zstd: faster, and about 45% larger |
 

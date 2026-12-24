@@ -126,6 +126,10 @@ pub struct BuildOptions {
     /// Accessions of the representative genomes, which the catalogue then marks. `append`
     /// takes them in [`AppendOptions`].
     pub representatives: std::collections::HashSet<String>,
+    /// The pack that each pack copies from, if any (`build` only; empty: none does), as
+    /// [`crate::plan::plan_build`] gives them: packs that copy from another come after all those
+    /// that do not.
+    pub references: Vec<Option<u32>>,
     /// Genes to store with the genomes (`build` only; [`add_genes`] adds them to an archive).
     pub genes: Option<BuildGenes>,
 }
@@ -588,6 +592,7 @@ pub fn build_archive(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, 
             Some(p) => *p = true,
         }
     }
+    check_references(packs.len(), opts)?;
     let names = crate::table::ViewNames::from_meta(&opts.meta)?;
     crate::table::check_view_width(&opts.tables.iter().map(|t| t.entry.clone()).collect::<Vec<_>>(), &[], &names)?;
     if let Some(genes) = &opts.genes {
@@ -627,6 +632,25 @@ pub fn build_archive(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, 
             Err(e) => Err(e),
         }
     })
+}
+
+/// Check [`BuildOptions::references`] for a build of `n` packs.
+fn check_references(n: usize, opts: &BuildOptions) -> Result<()> {
+    let refs = &opts.references;
+    if refs.iter().all(|r| r.is_none()) {
+        return Ok(());
+    }
+    if refs.len() != n {
+        bail!("one reference entry per pack expected: {} for {n} packs", refs.len());
+    }
+    let first = refs.iter().take_while(|r| r.is_none()).count();
+    if let Some(i) = (first..n).find(|&i| refs[i].is_none_or(|r| r as usize >= first)) {
+        bail!("pack {i}: a pack that copies from another must come after all those that do not, and copy from one of them");
+    }
+    if opts.codec.anchors > 0 || opts.codec.seq_codec != pack::SeqCodec::Gseq {
+        bail!("reference packs need the gseq codec without anchors");
+    }
+    Ok(())
 }
 
 /// `genomes` with their accessions as archives store them (without spaces around them),
@@ -737,7 +761,28 @@ fn build_archive_at(genomes: &[InputGenome], packs: &[Vec<usize>], out: &Path, o
         intern_taxon(&mut taxa, &mut taxon_id, &g.taxonomy);
     }
     let mut summary = BuildSummary { n_packs: packs.len(), ..Default::default() };
-    let (pack_entries, mut genome_entries, pos) = write_packs(&mut w, 16, genomes, packs, 0, &taxon_id, opts, &mut summary, None)?;
+    // the packs that copy from others are encoded once those are in the file
+    let first = opts.references.iter().position(|r| r.is_some()).unwrap_or(packs.len());
+    let (free, dependants) = packs.split_at(first);
+    let check = InputCheck::new(packs);
+    let check = (!opts.keep_going).then_some(&check);
+    let (mut pack_entries, mut genome_entries, mut pos) = write_packs(&mut w, 16, genomes, free, 0, &taxon_id, opts, &mut summary, None, check)?;
+    if !dependants.is_empty() {
+        // with keep_going, a pack is not written if none of its genomes could be read
+        let left_out = |g: &usize| summary.failed.binary_search_by_key(g, |f| f.0).is_ok();
+        let mut written = 0..;
+        let place: Vec<Option<u32>> = free.iter().map(|p| if p.iter().all(left_out) { None } else { written.next() }).collect();
+        let refs: Vec<Option<u32>> = opts.references[first..].iter().map(|r| r.and_then(|r| place[r as usize])).collect();
+        w.flush()?;
+        let so_far = Archive::of_packs(File::open(out)?, pack_entries.clone());
+        if opts.verbose {
+            log::info!("Encoding the {} packs that copy from a reference pack.", dependants.len());
+        }
+        let (p, g, end) = write_packs(&mut w, pos, genomes, dependants, pack_entries.len(), &taxon_id, opts, &mut summary, Some((&refs, &so_far)), check)?;
+        pack_entries.extend(p);
+        genome_entries.extend(g);
+        pos = end;
+    }
     if !summary.failed.is_empty() {
         if genome_entries.is_empty() {
             bail!("none of the {} input files could be read (the first: {})", genomes.len(), summary.failed[0].1);
@@ -838,7 +883,46 @@ fn write_stored_catalog<W: Write>(w: &mut W, pos: u64, cat: &[u8]) -> Result<u64
 /// from 8 threads as fast as from 512 (review E4).
 const INPUT_CHECK_THREADS: usize = 8;
 
-/// Encode `packs` in parallel and write them (in completion order) from offset `pos`.
+/// The input check (review E4): every input file is looked up, opened and its first bytes read, in
+/// pack order, by threads of its own that run ahead of the encoders. The file server's lookups are
+/// what take the time, and the encoders then find them cached. A file that cannot be read stops the
+/// encoding; the others are still checked, so that the error lists them all.
+struct InputCheck {
+    order: Vec<usize>,
+    next: std::sync::atomic::AtomicUsize,
+    bad: std::sync::Mutex<Vec<(usize, String)>>,
+}
+
+impl InputCheck {
+    fn new(packs: &[Vec<usize>]) -> InputCheck {
+        InputCheck { order: packs.iter().flatten().copied().collect(), next: Default::default(), bad: Default::default() }
+    }
+
+    /// Check files until none is left, or until `stop`.
+    fn run(&self, genomes: &[InputGenome], abort: &AtomicBool, stop: &AtomicBool) {
+        loop {
+            let found = !self.bad.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            // a failed encoder ends the check, unless the check has found a bad file
+            if stop.load(Ordering::Relaxed) || (abort.load(Ordering::Relaxed) && !found) {
+                return;
+            }
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some(&gi) = self.order.get(i) else { return };
+            if let Some(why) = crate::plan::check_input(&genomes[gi]) {
+                let mut b = self.bad.lock().unwrap_or_else(|e| e.into_inner());
+                if b.is_empty() {
+                    log::warn!("{why}. Encoding stops; the other input files are still checked.");
+                }
+                b.push((gi, why));
+                abort.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Encode `packs` in parallel and write them (in completion order) from offset `pos`. `check` runs
+/// beside the encoding; it may hold the files of packs to be written later too. Without it, as with
+/// [`BuildOptions::keep_going`], each pack checks its own files and leaves out those that fail.
 /// Pack ids in the returned entries start at `pack_base`. Returns pack entries (indexed by
 /// pack id - pack_base), genome entries, and the end offset.
 #[allow(clippy::too_many_arguments)]
@@ -852,23 +936,15 @@ fn write_packs<W: Write>(
     opts: &BuildOptions,
     summary: &mut BuildSummary,
     refs: Option<(&[Option<u32>], &Archive)>,
+    check: Option<&InputCheck>,
 ) -> Result<(Vec<PackEntry>, Vec<GenomeEntry>, u64)> {
     let representatives = normalized(&opts.representatives);
     let start = Instant::now();
     let abort = AtomicBool::new(false);
     let done_bases = AtomicU64::new(0);
-    // the input check (review E4): every input file is looked up, opened and its first bytes
-    // read, in pack order, by threads of its own that run ahead of the encoders. The file
-    // server's lookups are what take the time, and the encoders then find them cached. A file
-    // that cannot be read stops the encoding; the others are still checked, so that the error
-    // lists them all.
-    // with keep_going, each pack checks its own inputs and leaves out those that fail
-    let keep_going = opts.keep_going && refs.is_none();
+    let keep_going = check.is_none();
     let failed: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(Vec::new());
-    let check_order: Vec<usize> = if keep_going { Vec::new() } else { packs.iter().flatten().copied().collect() };
-    let check_next = std::sync::atomic::AtomicUsize::new(0);
     let check_stop = AtomicBool::new(false);
-    let check_bad: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(Vec::new());
     let threads = rayon::current_num_threads();
     let (tx, rx) = sync_channel::<Result<PackResult>>(threads.max(1));
     let mut pack_entries: Vec<Option<PackEntry>> = vec![None; packs.len()];
@@ -878,27 +954,12 @@ fn write_packs<W: Write>(
     let encoded = std::thread::scope(|s| -> Result<()> {
         let abort = &abort;
         let done_bases = &done_bases;
-        for _ in 0..INPUT_CHECK_THREADS {
-            let (order, next, stop, bad) = (&check_order, &check_next, &check_stop, &check_bad);
-            s.spawn(move || loop {
-                let found = !bad.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-                // a failed encoder ends the check, unless the check has found a bad file
-                if stop.load(Ordering::Relaxed) || (abort.load(Ordering::Relaxed) && !found) {
-                    return;
-                }
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&gi) = order.get(i) else { return };
-                if let Some(why) = crate::plan::check_input(&genomes[gi]) {
-                    let mut b = bad.lock().unwrap_or_else(|e| e.into_inner());
-                    if b.is_empty() {
-                        log::warn!("{why}. Encoding stops; the other input files are still checked.");
-                    }
-                    b.push((gi, why));
-                    abort.store(true, Ordering::Relaxed);
-                }
-            });
-        }
         let check_stop = &check_stop;
+        for _ in 0..INPUT_CHECK_THREADS {
+            if let Some(check) = check {
+                s.spawn(move || check.run(genomes, abort, check_stop));
+            }
+        }
         let failed = &failed;
         s.spawn(move || {
             let items: Vec<(usize, &Vec<usize>)> = packs.iter().enumerate().collect();
@@ -990,7 +1051,7 @@ fn write_packs<W: Write>(
                 let _ = tx.send(r);
                 Ok(())
             });
-            // every file has been read by now, unless the encoding stopped
+            // every file of these packs has been read by now, unless the encoding stopped
             if !abort.load(Ordering::Relaxed) {
                 check_stop.store(true, Ordering::Relaxed);
             }
@@ -1065,14 +1126,14 @@ fn write_packs<W: Write>(
         guard.1 = true;
         Ok(())
     });
-    let mut bad = check_bad.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut bad = check.map(|c| std::mem::take(&mut *c.bad.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default();
     if !bad.is_empty() {
         bad.sort_unstable();
         crate::plan::unreadable_inputs(&bad.into_iter().map(|(_, why)| why).collect::<Vec<_>>())?;
     }
     encoded?;
-    if opts.verbose && check_next.load(Ordering::Relaxed) >= check_order.len() {
-        log::debug!("All {} input files were checked beside the encoding.", check_order.len());
+    if let Some(c) = check.filter(|c| opts.verbose && c.next.load(Ordering::Relaxed) >= c.order.len()) {
+        log::debug!("All {} input files were checked beside the encoding.", c.order.len());
     }
 
     let mut failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -1095,7 +1156,8 @@ fn write_packs<W: Write>(
             g.pack = new_id[g.pack as usize - pack_base];
         }
     }
-    summary.failed = failed;
+    summary.failed.extend(failed);
+    summary.failed.sort_unstable();
     Ok((packs_final, genome_entries, pos))
 }
 
@@ -1592,7 +1654,7 @@ pub fn append_archive(path: &Path, genomes: &[InputGenome], packs: &[Vec<usize>]
         let none = vec![None; packs.len()];
         let refs = if opts.codec.anchors == 0 { refs } else { &none[..] };
         sum.with_reference = refs.iter().filter(|r| r.is_some()).count();
-        let (pe, mut ge, pos) = write_packs(&mut w, old_len, genomes, packs, cat.packs.len(), &taxon_id, opts, &mut sum.build, Some((refs, &ar)))?;
+        let (pe, mut ge, pos) = write_packs(&mut w, old_len, genomes, packs, cat.packs.len(), &taxon_id, opts, &mut sum.build, Some((refs, &ar)), Some(&InputCheck::new(packs)))?;
         ge.sort_by_key(|g| (g.pack, g.index));
         if let Some(reps) = aopts.representatives.as_ref().map(normalized) {
             ge.iter_mut().for_each(|g| g.representative = reps.contains(g.accession.as_str()));
@@ -2030,6 +2092,23 @@ impl Archive {
         let state = ArchiveState { end: foot + FOOTER_LEN, catalog_xxh3: xxh3_64(&cat) };
         let format_version = u32::from_le_bytes(ver);
         Ok(Archive { file, catalog, file_len, trailing_bytes: real_len - file_len, catalog_bytes: cat.len() as u64, format_version, max_memory: None, lookups: AtomicU64::new(0), accession_index: Default::default(), partial: only.is_some(), state })
+    }
+
+    /// The packs written so far of an archive that has no catalogue yet: only for reading packs.
+    fn of_packs(file: File, packs: Vec<PackEntry>) -> Archive {
+        Archive {
+            file,
+            catalog: Catalog { packs, ..Default::default() },
+            file_len: 0,
+            trailing_bytes: 0,
+            catalog_bytes: 0,
+            format_version: FORMAT_VERSION,
+            max_memory: None,
+            lookups: AtomicU64::new(0),
+            accession_index: Default::default(),
+            partial: true,
+            state: ArchiveState { end: 0, catalog_xxh3: 0 },
+        }
     }
 
     /// The catalogue as it is stored.

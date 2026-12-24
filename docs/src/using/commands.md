@@ -47,6 +47,9 @@ gcompress build [OPTIONS] --genomes <GENOMES> --output <OUTPUT>
 `--max-pack-bases <MAX_PACK_BASES>`
 : Split packs larger than this many bases (at most 4,000,000,000) \[default: 2000000000\]
 
+`--shared-reference [<BASES>]`
+: Give each group of genomes with the same taxonomy that is larger than one pack a shared reference pack of about this many bases (500000000 if no number is given), which its other packs copy from: for collections with very many genomes of a species. The archive is then smaller, and reading one genome of such a group takes longer
+
 `--seq-codec <SEQ_CODEC>`
 : Sequence codec: gseq (reference matching + adaptive range coding) or zstd (fast, larger) \[default: gseq\] \[possible values: gseq, zstd\]
 
