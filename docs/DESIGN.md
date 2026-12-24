@@ -436,7 +436,7 @@ Logs are in `bench/m5/`. The input is the R232 genome table with GTDB genome siz
   The planner places each species at its first listed genome, so pooled packs hold phylogenetic neighbours rather than
   alphabetical genera.
 * **Genomes within a species** are written in leaf order of an average-linkage tree on MinHash distances
-  (k = 21, 1,000-hash bottom sketches, canonical k-mers). Species with more than 1,500 genomes are first split by recursive
+  (k = 21, 1,000-hash bottom sketches, canonical k-mers; FracMinHash since §32). Species with more than 1,500 genomes are first split by recursive
   bisection around two distant pivots. At each merge the two subtrees are flipped so the closest leaves meet.
   `--min-group-bases` (`--min-species-bases` until §31) limits sketching to species that will be split across packs, where ordering matters.
 
@@ -875,9 +875,9 @@ subsets of a 7-genome pack on the same three kinds of stream).
 
 `build --representatives FILE` and `append --representatives FILE` take a list of accessions
 (`PlanOptions::representatives`). The rule is the same for every pack: its representatives come first, in their
-order, and the other genomes follow in theirs. The planner sorts each species with its representative ahead of
-the `--order` rank, so the representative of a species with packs of its own is the first genome of the species'
-first pack, and once the packs are formed it moves the representatives of each pack to the front, which in a
+order, and the other genomes follow in theirs. Until §33 the planner sorted each species with its representative ahead of
+the `--order` rank, so the representative of a species with packs of its own was the first genome of the species'
+first pack. Once the packs are formed it moves the representatives of each pack to the front, which in a
 pooled pack is one per species.
 
 Where the representatives are in the R232 archive as built (from `r232_list.tsv` and GTDB's list), as the sequence
@@ -1344,8 +1344,8 @@ version.
 
 §19.1, §19.3 and §19.4 brought `unsafe` into gCompress: raw pointers and unchecked indexing in the literal
 decoder, uninitialised memory in the catalogue reader, and pointer loads in the AVX2 MD5. Each was replaced by
-safe code, and the crate now has `#![deny(unsafe_code)]` (the binary `#![forbid(unsafe_code)]`) with two
-exceptions, one line each, marked with `#[allow(unsafe_code)]`:
+safe code, and the crate now has `#![deny(unsafe_code)]` (the binary `#![forbid(unsafe_code)]`) with
+few exceptions, one line each, marked with `#[allow(unsafe_code)]`:
 
 - **`hint::prefetch`**, which asks the CPU to load a table entry before it is needed. Stable Rust has no safe
   prefetch. A prefetch cannot fault, whatever the address, and changes nothing the program sees, so the helper
@@ -1353,7 +1353,7 @@ exceptions, one line each, marked with `#[allow(unsafe_code)]`:
 - **The call into the AVX2 MD5 after the CPU is found to have AVX2.** Rust requires `unsafe` to call code
   compiled for a CPU feature the build does not assume. The code it calls is safe: since Rust 1.87 the AVX2
   intrinsics that take no pointer are safe inside a function compiled for AVX2, and the message words are read
-  from slices.
+  from slices. The AVX2 k-mer hashing of `order` (§32) starts in the same way.
 
 A third place came with the metadata tables (§23): **`src/sql.rs`**, which has `#![allow(unsafe_code)]` for the
 whole file. `rusqlite`'s virtual-table interface declares two of its traits `unsafe` (`VTab` and
@@ -2279,3 +2279,54 @@ without prefixes, with other prefixes and with none, and goes through `list`, `e
 `--representative-column`, `append`, tables, trees and the hints. On `r232_reps.gcz`, `list --long`, `taxa` at each of
 the seven ranks, and a set of `--where` and SQL queries print what they printed before, byte for byte; `info` and the
 schema differ only in the wording of the representatives and in the column's name.
+
+## 32. FracMinHash sketches in `order` (2026-12-24)
+
+`order` sketched each genome as the 1,000 smallest hashes of its 21-mers (§13.1). It now keeps every hash up to a cutoff
+that is the same for all genomes compared: a FracMinHash sketch (Irber *et al.* 2022), one in 1,000 of the k-mers by
+default (`--scaled`). The estimate then has no size to choose that suits only one genome length, two sketches are compared
+by plain set operations, and a finer sketch holds every coarser one, so that a cutoff can be chosen for each group.
+
+**Small genomes.** At one in 1,000 the smallest genome of R232 (142 kbp) would keep about 140 hashes, and a virus a handful.
+A genome is therefore sketched at `min(scaled, bases / 1000)`, and a group is compared at the coarsest factor among its
+genomes: that of its largest genome. In a group of very different sizes, the small genomes are still compared by few hashes.
+
+**Hashing.** Without a size to keep, a hash is compared with the cutoff and dropped, with no heap and no hash set. Eight parts
+of a sequence are hashed side by side with AVX2 (skani does this with four): 11 ms for an *E. coli* genome instead of 22 ms,
+to which reading and decompressing add 14 to 15 ms. Other processors run the plain loop, which finds the same hashes.
+
+**Distances.** Hashes of one genome alone are shared by no pair and are left out. The rest are counted in one of two ways,
+whichever touches less memory: relatives have few different hashes between them, and each genome is a set of bits (0.7 us a
+pair for *E. coli*, 0.1 us for *M. tuberculosis*); among distant genomes each hash is in few of them, and an index from
+hash to genomes is quicker, as in skani. Both run on all threads.
+
+**Memory.** A sketch is about 5,000 hashes for *E. coli*, 40 KB. Groups are sketched and ordered in batches of about 2 GB of
+sketches, or one group, instead of all being held.
+
+| Archive, same groups and codec | 1,000 smallest hashes | FracMinHash 1/1,000 | FracMinHash 1/5,000 |
+|---|---|---|---|
+| 7,759 *E. coli*, one tree | 176.4 MB | 176.0 MB | 176.2 MB |
+| 7,759 *E. coli*, split at 1,500 (default) | 184.6 MB | 187.0 MB | |
+| 7,759 *M. tuberculosis*, one tree | 40.9 MB | 40.6 MB | 40.9 MB |
+| 7,759 *M. tuberculosis*, split at 1,500 (default) | 41.40 MB | 41.38 MB | |
+| 14,392 Campylobacterales, one tree per species, species by the GTDB tree | 669.0 MB | 668.9 MB | 669.2 MB |
+| 7,811 Rhodobacterales, the same | 2,204.7 MB | 2,204.7 MB | 2,204.6 MB |
+
+Containment (shared hashes over the smaller sketch) in place of Jaccard was not better throughout: 176.0 and 40.9 MB for the
+two species, 668.8 and 2,204.8 MB for the two orders. What decides the size is the split at 1,500 genomes, not the sketch.
+
+## 33. Representatives stay with their relatives (2026-12-24)
+
+The planner sorted the representatives of each taxon ahead of its other genomes, then cut the taxon into packs. That was
+meant for a species with one representative. Without a taxonomy the whole collection is one taxon, so all representatives
+went into the first packs and their relatives into later ones. Now the order alone decides which pack a genome is in, and
+representatives move to the front of that pack.
+
+| No taxonomy, one FracMinHash tree over all genomes | Before | Now | Without `--representatives` |
+|---|---|---|---|
+| Campylobacterales, packs of 2 Gbp | 769.4 MB | 637.7 MB | 636.2 MB |
+| Campylobacterales, packs of 250 Mbp | 832.1 MB | 703.5 MB | 702.3 MB |
+| Rhodobacterales, packs of 2 Gbp | 2,637.2 MB | 2,118.6 MB | 2,115.4 MB |
+| Rhodobacterales, packs of 250 Mbp | 2,754.4 MB | 2,235.9 MB | 2,233.6 MB |
+
+With a taxonomy the two sets keep their size (668.9 and 2,204.7 MB). The archives verify.

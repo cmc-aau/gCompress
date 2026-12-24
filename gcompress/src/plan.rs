@@ -274,9 +274,10 @@ impl Default for PlanOptions {
 /// Group genomes into packs.
 ///
 /// Genomes are sorted by taxonomy string (so ranks nest: genus members are adjacent,
-/// then family, ...), then representatives first, then by the optional order, then by accession.
+/// then family, ...), then by the optional order, then by accession.
 /// Once the packs are formed, the representatives of each pack move to its front, keeping
-/// their order: one genome in a pack of a single species, one per species in a pooled pack.
+/// their order. Which pack a genome is in does not depend on whether it is a representative:
+/// without a taxonomy, or in a taxon with many of them, representatives stay with their relatives.
 /// With an order, a species is
 /// instead placed at its first listed genome (e.g. tree order of the representatives), and
 /// species with no listed genome follow in taxonomy order. Species with at least
@@ -300,10 +301,10 @@ pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>
         srank[t as usize] = srank[t as usize].min(rank[i]);
     }
     let representatives: HashSet<&str> = opts.representatives.iter().map(|a| crate::catalog::normalize_accession(a)).collect();
-    let later: Vec<bool> = genomes.iter().map(|g| !representatives.contains(crate::catalog::normalize_accession(&g.accession))).collect();
+    let is_representative: Vec<bool> = genomes.iter().map(|g| representatives.contains(crate::catalog::normalize_accession(&g.accession))).collect();
     idx.sort_by(|&a, &b| {
-        (srank[tid[a] as usize], tid[a], later[a], rank[a])
-            .cmp(&(srank[tid[b] as usize], tid[b], later[b], rank[b]))
+        (srank[tid[a] as usize], tid[a], rank[a])
+            .cmp(&(srank[tid[b] as usize], tid[b], rank[b]))
             .then_with(|| genomes[a].accession.cmp(&genomes[b].accession))
     });
 
@@ -357,7 +358,7 @@ pub fn plan_packs(genomes: &[InputGenome], order: Option<&HashMap<String, usize>
     }
     flush(&mut pool, &mut pool_bases, &mut packs);
     for p in &mut packs {
-        representatives_first(p, |g| !later[g]);
+        representatives_first(p, |g| is_representative[g]);
     }
     packs
 }
@@ -474,16 +475,31 @@ mod tests {
         let names = |opts: &PlanOptions| -> Vec<Vec<&str>> { plan_packs(&gs, Some(&o), opts).iter().map(|p| p.iter().map(|&i| gs[i].accession.as_str()).collect()).collect() };
         let mut opts = PlanOptions { min_pack_bases: 25, max_pack_bases: 100, ..Default::default() };
         assert_eq!(names(&opts), vec![vec!["A2"], vec!["A1", "GB_A3"], vec!["B1", "B2", "C1"]]);
-        // a representative leads its pack: the first pack of a split species, and, together
-        // with the other representatives, a pooled pack; the other genomes keep their order
+        // a representative leads the pack it is in anyway, together with the other
+        // representatives of that pack; the other genomes keep their order
         opts.representatives = ["GB_A3", "B2", "C1", "Z9"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(names(&opts), vec![vec!["GB_A3"], vec!["A2", "A1"], vec!["B2", "C1", "B1"]]);
+        assert_eq!(names(&opts), vec![vec!["A2"], vec!["GB_A3", "A1"], vec!["B2", "C1", "B1"]]);
         // an accession is its whole name: A3 is not GB_A3
         opts.representatives = ["A3", "B2", "C1"].iter().map(|s| s.to_string()).collect();
         assert_eq!(names(&opts), vec![vec!["A2"], vec!["A1", "GB_A3"], vec!["B2", "C1", "B1"]]);
         // a species without a representative in the list stays where it was
         opts.representatives = ["C1"].iter().map(|s| s.to_string()).collect();
         assert_eq!(names(&opts), vec![vec!["A2"], vec!["A1", "GB_A3"], vec!["C1", "B1", "B2"]]);
+    }
+
+    /// Without a taxonomy all genomes are one group: its representatives stay in the packs of
+    /// their relatives, and lead them, instead of filling the first packs.
+    #[test]
+    fn representatives_without_taxonomy() {
+        let names = ["R1", "a", "b", "c", "R2", "d", "e", "R3", "R4"];
+        let gs: Vec<InputGenome> = names.iter().map(|n| g(n, "", 10)).collect();
+        let order: HashMap<String, usize> = names.iter().enumerate().map(|(i, n)| (n.to_string(), i)).collect();
+        let packs = |representatives: &[&str]| -> Vec<Vec<&str>> {
+            let opts = PlanOptions { min_pack_bases: 5, max_pack_bases: 30, representatives: representatives.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+            plan_packs(&gs, Some(&order), &opts).iter().map(|p| p.iter().map(|&i| gs[i].accession.as_str()).collect()).collect()
+        };
+        assert_eq!(packs(&[]), vec![vec!["R1", "a", "b"], vec!["c", "R2", "d"], vec!["e", "R3", "R4"]]);
+        assert_eq!(packs(&["R1", "R2", "R3", "R4"]), vec![vec!["R1", "a", "b"], vec!["R2", "c", "d"], vec!["R3", "R4", "e"]]);
     }
 
     #[test]

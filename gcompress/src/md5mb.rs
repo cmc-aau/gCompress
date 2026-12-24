@@ -11,7 +11,7 @@ pub fn md5_many(bufs: &[&[u8]]) -> Vec<[u8; 16]> {
     #[cfg(target_arch = "x86_64")]
     {
         if bufs.len() >= 2 && std::arch::is_x86_feature_detected!("avx2") {
-            // The one other `unsafe` in gCompress (see `crate::hint`): Rust requires it to call
+            // Rust requires `unsafe` (see `crate::hint` for where else it is used) to call
             // code compiled for a CPU feature that the build does not assume.
             #[allow(unsafe_code)]
             // SAFETY: AVX2 was just detected. Everything in `avx2` is safe code.

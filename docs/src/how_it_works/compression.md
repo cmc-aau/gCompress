@@ -44,12 +44,14 @@ The limits are the options `--min-pack-bases` and `--max-pack-bases`.
 An order made by [`gcompress order`](../using/building.md#ordering-genomes) improves on the taxonomy in two places:
 
 * **Between species**, the leaves of a phylogenetic tree put close species in the same pool, where the alphabet would not.
-* **Within a species** that is split, genomes that resemble each other should share a part. `order` makes a MinHash sketch
-  of each genome (the 1,000 smallest hashes of its 21-mers), builds an average-linkage tree from the distances between
-  sketches, and writes its leaves in order. Species of more than 1,500 genomes are first divided around pairs of distant
+* **Within a species** that is split, genomes that resemble each other should share a part. `order` makes a
+  FracMinHash sketch of each genome: the hashes of its 21-mers that lie below a fixed limit, one in 1,000 of them, or more
+  where a genome is too small to have about 1,000 that way. It builds an average-linkage tree from the Jaccard distances
+  between sketches, and writes its leaves in order. Species of more than 1,500 genomes are first divided around pairs of distant
   genomes.
 
-Representatives, if there are any, go to the front of their pack, where they are quickest to read.
+Representatives, if there are any, go to the front of the pack they are in, where they are quickest to read. The order
+decides which pack that is, so they stay with their relatives.
 
 ## Taking FASTA apart
 

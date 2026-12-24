@@ -440,7 +440,7 @@ gcompress repair [OPTIONS] <ARCHIVE>
 
 ## order 
 
-Order genomes with the same taxonomy by MinHash similarity (for `build --order`) 
+Order genomes with the same taxonomy by similarity (for `build --order`) 
 
 ```text
 gcompress order [OPTIONS] --genomes <GENOMES> --output <OUTPUT>
@@ -464,8 +464,8 @@ gcompress order [OPTIONS] --genomes <GENOMES> --output <OUTPUT>
 `-k, --k <K>`
 : k-mer length (1-31) \[default: 21\]
 
-`--sketch <SKETCH>`
-: MinHash sketch size (at least 1) \[default: 1000\]
+`--scaled <SCALED>`
+: Keep one in this many different k-mers of each genome in its FracMinHash sketch (at least 1). Where all genomes of a group are too small to keep about 1,000, more are kept \[default: 1000\]
 
 `--leaf-max <LEAF_MAX>`
 : Exact UPGMA up to this many genomes (at least 2); larger groups are bisected first \[default: 1500\]

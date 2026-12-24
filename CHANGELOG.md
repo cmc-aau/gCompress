@@ -50,6 +50,12 @@ No version has been released yet. Until one is, the archive format may change wi
   the genomes without a taxonomy.
 - `order --min-species` and `--min-species-bases` are now `--min-group` and `--min-group-bases`. The old names are
   gone.
+- `order` compares genomes by FracMinHash sketches, which keep one in 1,000 of a genome's k-mers, instead of the 1,000
+  smallest hashes of each. `--scaled` sets the share and replaces `--sketch`. The order it writes is another one, and large
+  species are ordered many times faster. Archives keep about the same size: up to 0.8% smaller where a species has one
+  tree (`--leaf-max` above its number of genomes), and between 0.1% smaller and 1.3% larger where it is split.
+- `build --representatives` puts each representative at the front of the pack its relatives are in. Without a taxonomy,
+  all of them went into the first packs, away from their relatives, and archives were 18 to 25% larger for it.
 - A table's column that shares its name with one of the archive (`genus`, `representative`) or of another table is
   called `TABLE_COLUMN` in `--where`, `list --columns` and SQL's `genomes`. `table add`, `build`, `append` and
   `genes add` now say so, and a query that finds nothing because of it gives the name to use.

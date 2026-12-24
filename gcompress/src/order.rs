@@ -1,34 +1,35 @@
-//! Genome ordering within species from MinHash sketches.
+//! Genome ordering within species from FracMinHash sketches.
 //!
-//! Each genome is sketched as the bottom-`s` hashes of its canonical k-mers. Inside a species,
-//! genomes are ordered by the leaf order of an average-linkage (UPGMA) tree; species larger than
-//! `leaf_max` are first split by recursive bisection around two distant pivots. Consecutive
-//! genomes are then close relatives, which helps the pack's reference matcher, and when the
-//! planner cuts a big species into packs it cuts along clusters.
+//! Each genome is sketched as the hashes of its canonical k-mers under a cutoff that all genomes
+//! of its species share. Inside a species, genomes are ordered by the leaf order of an
+//! average-linkage (UPGMA) tree; species larger than `leaf_max` are first split by recursive
+//! bisection around two distant pivots. Consecutive genomes are then close relatives, which helps
+//! the pack's reference matcher, and when the planner cuts a big species into packs it cuts along
+//! clusters.
 
 use anyhow::{bail, Result};
 use rayon::prelude::*;
-use std::collections::{BinaryHeap, HashSet};
 
 #[derive(Clone, Debug)]
 pub struct OrderParams {
     /// k-mer length (<= 31).
     pub k: u32,
-    /// Sketch size (bottom-s hashes).
-    pub sketch: usize,
+    /// One in this many different k-mers is kept in a sketch (FracMinHash's scaled factor). A
+    /// genome too small to keep about [`MIN_HASHES`] that way keeps a larger share.
+    pub scaled: u64,
     /// Clusters up to this size get an exact UPGMA tree; larger ones are bisected first.
     pub leaf_max: usize,
 }
 
 impl OrderParams {
-    /// Check the parameters: k from 1 to 31, a sketch of at least one hash, and clusters of at
+    /// Check the parameters: k from 1 to 31, a scaled factor of at least one, and clusters of at
     /// least one genome before bisection.
     pub fn check(&self) -> Result<()> {
         if !(1..=31).contains(&self.k) {
             bail!("k-mer length {} is not from 1 to 31", self.k);
         }
-        if self.sketch == 0 {
-            bail!("the sketch size must be at least 1");
+        if self.scaled == 0 {
+            bail!("the scaled factor must be at least 1");
         }
         if self.leaf_max == 0 {
             bail!("leaf_max must be at least 1");
@@ -39,18 +40,55 @@ impl OrderParams {
 
 impl Default for OrderParams {
     fn default() -> Self {
-        OrderParams { k: 21, sketch: 1000, leaf_max: 1500 }
+        OrderParams { k: 21, scaled: 1000, leaf_max: 1500 }
     }
 }
 
-#[inline]
+/// About how many hashes a genome keeps at least, if it has that many k-mers: with fewer, close
+/// relatives cannot be told apart.
+pub const MIN_HASHES: u64 = 1000;
+
+/// A FracMinHash sketch: every hash of a genome's k-mers up to a cutoff that depends on nothing
+/// but `scaled`. Two sketches are compared under the lower of their cutoffs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sketch {
+    /// The hashes, ascending and different.
+    hashes: Vec<u64>,
+    scaled: u64,
+}
+
+fn cutoff(scaled: u64) -> u64 {
+    u64::MAX / scaled
+}
+
+impl Sketch {
+    /// The hashes, ascending.
+    pub fn hashes(&self) -> &[u64] {
+        &self.hashes
+    }
+
+    /// One in this many different k-mers is kept.
+    pub fn scaled(&self) -> u64 {
+        self.scaled
+    }
+
+    /// The hashes this genome keeps with a larger scaled factor: exactly those a sketch made with
+    /// it has.
+    fn at(&self, scaled: u64) -> &[u64] {
+        &self.hashes[..self.hashes.partition_point(|&h| h <= cutoff(scaled))]
+    }
+}
+
+#[inline(always)]
 fn mix64(mut x: u64) -> u64 {
     x ^= x >> 33;
-    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x = x.wrapping_mul(MIX.0);
     x ^= x >> 33;
-    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x = x.wrapping_mul(MIX.1);
     x ^ (x >> 33)
 }
+
+const MIX: (u64, u64) = (0xff51_afd7_ed55_8ccd, 0xc4ce_b9fe_1a85_ec53);
 
 const CODE: [u8; 256] = {
     let mut t = [4u8; 256];
@@ -65,109 +103,273 @@ const CODE: [u8; 256] = {
     t
 };
 
-/// Bottom-`s` MinHash sketch (sorted ascending) of the canonical k-mers of a FASTA file's
-/// sequences. Header lines are skipped; k-mers do not span records or non-ACGT bases. Fails if
-/// the parameters do not pass [`OrderParams::check`].
-pub fn sketch_fasta(fasta: &[u8], p: &OrderParams) -> Result<Vec<u64>> {
+/// FracMinHash sketch of the canonical k-mers of a FASTA file's sequences. Header lines are
+/// skipped; k-mers do not span records or non-ACGT bases. Fails if the parameters do not pass
+/// [`OrderParams::check`].
+pub fn sketch_fasta(fasta: &[u8], p: &OrderParams) -> Result<Sketch> {
     p.check()?;
-    Ok(sketch(fasta, p))
+    let (seq, ends) = codes(fasta);
+    let scaled = p.scaled.min(seq.len() as u64 / MIN_HASHES).max(1);
+    let mut hashes = Vec::with_capacity(seq.len() / scaled as usize * 5 / 4 + 64);
+    let mut from = 0;
+    for end in ends {
+        scan(&seq[from..end], p.k as usize, cutoff(scaled), &mut hashes);
+        from = end;
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes.shrink_to_fit();
+    Ok(Sketch { hashes, scaled })
 }
 
-fn sketch(fasta: &[u8], p: &OrderParams) -> Vec<u64> {
-    let k = p.k as usize;
+/// The sequences of a FASTA file as base codes (0-3; 4 for anything else) without line breaks, one
+/// after the other, and where each ends.
+fn codes(fasta: &[u8]) -> (Vec<u8>, Vec<usize>) {
+    let mut seq = Vec::with_capacity(fasta.len());
+    let mut ends = Vec::new();
+    let mut at = 0;
+    while at < fasta.len() {
+        let eol = memchr::memchr(b'\n', &fasta[at..]).map_or(fasta.len(), |x| at + x);
+        let line = &fasta[at..eol];
+        if line.first() == Some(&b'>') {
+            ends.push(seq.len());
+        } else {
+            seq.extend(line.strip_suffix(b"\r").unwrap_or(line).iter().map(|&b| CODE[b as usize]));
+        }
+        at = eol + 1;
+    }
+    ends.push(seq.len());
+    (seq, ends)
+}
+
+/// Add to `out` the hash of every canonical k-mer of `seq` that is at most `cut`.
+fn scan(seq: &[u8], k: usize, cut: u64, out: &mut Vec<u64>) {
+    #[cfg(target_arch = "x86_64")]
+    if seq.len() >= avx2::MIN_LEN && is_x86_feature_detected!("avx2") {
+        // Rust requires `unsafe` to call code compiled for a CPU feature that the build does not
+        // assume, as in `crate::md5mb`.
+        #[allow(unsafe_code)]
+        // SAFETY: AVX2 was just detected. Everything in `avx2` is safe code.
+        return unsafe { avx2::scan(seq, k, cut, out) };
+    }
+    scan_plain(seq, k, cut, out);
+}
+
+fn scan_plain(seq: &[u8], k: usize, cut: u64, out: &mut Vec<u64>) {
     let mask = (1u64 << (2 * k)) - 1;
     let shift = 2 * (k as u32 - 1);
-    let mut heap: BinaryHeap<u64> = BinaryHeap::with_capacity(p.sketch + 1);
-    let mut members: HashSet<u64> = HashSet::with_capacity(p.sketch * 2);
     let (mut fwd, mut rev, mut len) = (0u64, 0u64, 0usize);
-    let mut in_header = false;
-    let mut at_line_start = true;
-    for &b in fasta {
-        if at_line_start && b == b'>' {
-            in_header = true;
-            len = 0;
-        }
-        at_line_start = b == b'\n';
-        if in_header {
-            if b == b'\n' {
-                in_header = false;
-            }
-            continue;
-        }
-        if b == b'\n' || b == b'\r' {
-            continue;
-        }
-        let c = CODE[b as usize];
-        if c > 3 {
-            len = 0;
-            continue;
-        }
-        fwd = ((fwd << 2) | c as u64) & mask;
-        rev = (rev >> 2) | ((3 - c as u64) << shift);
-        len += 1;
-        if len >= k {
-            let h = mix64(fwd.min(rev));
-            if heap.len() < p.sketch {
-                if members.insert(h) {
-                    heap.push(h);
-                }
-            } else if h < *heap.peek().unwrap() && !members.contains(&h) {
-                let old = heap.pop().unwrap();
-                members.remove(&old);
-                members.insert(h);
-                heap.push(h);
-            }
+    for &c in seq {
+        len = if c > 3 { 0 } else { len + 1 };
+        let c = (c & 3) as u64;
+        fwd = ((fwd << 2) | c) & mask;
+        rev = (rev >> 2) | ((3 - c) << shift);
+        let h = mix64(fwd.min(rev));
+        if h <= cut && len >= k {
+            out.push(h);
         }
     }
-    let mut v = heap.into_vec();
-    v.sort_unstable();
-    v
 }
 
-/// Mash-style Jaccard distance (1 - J) between two sorted bottom sketches.
-pub fn distance(a: &[u64], b: &[u64], s: usize) -> f32 {
-    if a.is_empty() || b.is_empty() {
+/// Eight parts of a sequence hashed side by side on one core. skani does this with four.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{scan_plain, MIX};
+    use std::arch::x86_64::*;
+
+    /// Shorter sequences are not worth dividing.
+    pub const MIN_LEN: usize = 400;
+
+    #[target_feature(enable = "avx2")]
+    fn mul(a: __m256i, b: u64) -> __m256i {
+        let (lo, hi) = (_mm256_set1_epi64x((b & 0xffff_ffff) as i64), _mm256_set1_epi64x((b >> 32) as i64));
+        let cross = _mm256_add_epi64(_mm256_mul_epu32(_mm256_srli_epi64(a, 32), lo), _mm256_mul_epu32(a, hi));
+        _mm256_add_epi64(_mm256_mul_epu32(a, lo), _mm256_slli_epi64(cross, 32))
+    }
+
+    /// `mix64` of four values
+    #[target_feature(enable = "avx2")]
+    fn mix(mut x: __m256i) -> __m256i {
+        x = _mm256_xor_si256(x, _mm256_srli_epi64(x, 33));
+        x = mul(x, MIX.0);
+        x = _mm256_xor_si256(x, _mm256_srli_epi64(x, 33));
+        x = mul(x, MIX.1);
+        _mm256_xor_si256(x, _mm256_srli_epi64(x, 33))
+    }
+
+    /// The eight codes from `at`, the first in the lowest byte; 4 past the end
+    #[inline(always)]
+    fn eight(seq: &[u8], at: usize) -> i64 {
+        match seq.get(at..at + 8) {
+            Some(b) => i64::from_le_bytes(b.try_into().unwrap()),
+            None => {
+                let mut b = [4u8; 8];
+                let rest = &seq[at.min(seq.len())..];
+                b[..rest.len()].copy_from_slice(rest);
+                i64::from_le_bytes(b)
+            }
+        }
+    }
+
+    /// Does what `scan_plain` does, in another order.
+    #[target_feature(enable = "avx2")]
+    pub fn scan(seq: &[u8], k: usize, cut: u64, out: &mut Vec<u64>) {
+        // k-mers of each part; a part reaches k - 1 bases into the next
+        let part = (seq.len() + 1).saturating_sub(k) / 8;
+        let sign = _mm256_set1_epi64x(i64::MIN); // turns the signed comparison into an unsigned one
+        let cut4 = _mm256_xor_si256(_mm256_set1_epi64x(cut as i64), sign);
+        let mask = _mm256_set1_epi64x(((1u64 << (2 * k)) - 1) as i64);
+        let (one, three, byte) = (_mm256_set1_epi64x(1), _mm256_set1_epi64x(3), _mm256_set1_epi64x(255));
+        let shift = _mm_cvtsi32_si128(2 * (k as i32 - 1));
+        let short = _mm256_set1_epi64x(k as i64 - 1);
+        // for parts 0-3 and 4-7: the k-mer, its reverse complement, and the bases since the last
+        // that is not A, C, G or T
+        let mut state = [[_mm256_setzero_si256(); 3]; 2];
+        let steps = if part == 0 { 0 } else { part + k - 1 };
+        for at in (0..steps).step_by(8) {
+            let next = |l: usize| eight(seq, l * part + at);
+            let mut bases = [
+                _mm256_set_epi64x(next(3), next(2), next(1), next(0)),
+                _mm256_set_epi64x(next(7), next(6), next(5), next(4)),
+            ];
+            for _ in 0..(steps - at).min(8) {
+                for (b, s) in bases.iter_mut().zip(&mut state) {
+                    let code = _mm256_and_si256(*b, byte);
+                    *b = _mm256_srli_epi64(*b, 8);
+                    let c = _mm256_and_si256(code, three);
+                    let [fwd, rev, len] = *s;
+                    let fwd = _mm256_and_si256(_mm256_or_si256(_mm256_slli_epi64(fwd, 2), c), mask);
+                    let rev = _mm256_or_si256(_mm256_srli_epi64(rev, 2), _mm256_sll_epi64(_mm256_xor_si256(c, three), shift));
+                    let len = _mm256_andnot_si256(_mm256_cmpgt_epi64(code, three), _mm256_add_epi64(len, one));
+                    *s = [fwd, rev, len];
+                    let h = mix(_mm256_blendv_epi8(fwd, rev, _mm256_cmpgt_epi64(fwd, rev)));
+                    let above = _mm256_cmpgt_epi64(_mm256_xor_si256(h, sign), cut4);
+                    let keep = _mm256_andnot_si256(above, _mm256_cmpgt_epi64(len, short));
+                    let mut keep = _mm256_movemask_pd(_mm256_castsi256_pd(keep));
+                    if keep != 0 {
+                        let a = [
+                            _mm256_extract_epi64::<0>(h),
+                            _mm256_extract_epi64::<1>(h),
+                            _mm256_extract_epi64::<2>(h),
+                            _mm256_extract_epi64::<3>(h),
+                        ];
+                        while keep != 0 {
+                            out.push(a[keep.trailing_zeros() as usize] as u64);
+                            keep &= keep - 1;
+                        }
+                    }
+                }
+            }
+        }
+        // the k-mers that eight equal parts leave over
+        scan_plain(&seq[8 * part..], k, cut, out);
+    }
+}
+
+/// Jaccard distance (1 - J) of two genomes by the hashes they share, of so many each.
+fn jaccard(shared: usize, a: usize, b: usize) -> f32 {
+    if a == 0 || b == 0 {
         return 1.0;
     }
-    let (mut i, mut j, mut n, mut shared) = (0usize, 0usize, 0usize, 0usize);
-    while n < s && i < a.len() && j < b.len() {
-        if a[i] == b[j] {
-            shared += 1;
-            i += 1;
-            j += 1;
-        } else if a[i] < b[j] {
-            i += 1;
-        } else {
-            j += 1;
-        }
-        n += 1;
+    1.0 - shared as f32 / (a + b - shared) as f32
+}
+
+/// Jaccard distance (1 - J) between two genomes by their sketches.
+pub fn distance(a: &Sketch, b: &Sketch) -> f32 {
+    let scaled = a.scaled.max(b.scaled);
+    let (a, b) = (a.at(scaled), b.at(scaled));
+    let (mut i, mut j, mut shared) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        shared += (a[i] == b[j]) as usize;
+        let (x, y) = (a[i] <= b[j], b[j] <= a[i]);
+        i += x as usize;
+        j += y as usize;
     }
-    while n < s && (i < a.len() || j < b.len()) {
-        if i < a.len() {
-            i += 1;
-        } else {
-            j += 1;
+    jaccard(shared, a.len(), b.len())
+}
+
+/// Number of ones in both of two bit sets.
+fn common_ones(a: &[u64], b: &[u64]) -> usize {
+    a.iter().zip(b).map(|(x, y)| (x & y).count_ones() as usize).sum()
+}
+
+/// All distances between the genomes `ids`, as a square matrix. The result is that of
+/// [`distance`] for each pair, but for the cutoff, which is the lowest of the whole group.
+fn distances(ids: &[usize], sk: &[Sketch]) -> Vec<f32> {
+    let n = ids.len();
+    let scaled = ids.iter().map(|&i| sk[i].scaled).max().unwrap_or(1);
+    let of: Vec<&[u64]> = ids.iter().map(|&i| sk[i].at(scaled)).collect();
+    // the genomes that have each hash; a hash of one genome alone is shared by no pair
+    let mut all: Vec<(u64, u32)> = of.iter().enumerate().flat_map(|(i, s)| s.iter().map(move |&h| (h, i as u32))).collect();
+    all.par_sort_unstable();
+    let mut lists: Vec<(usize, usize)> = Vec::new();
+    let mut from = 0;
+    for x in all.chunk_by(|x, y| x.0 == y.0) {
+        if x.len() > 1 {
+            lists.push((from, from + x.len()));
         }
-        n += 1;
+        from += x.len();
     }
-    1.0 - shared as f32 / n.max(1) as f32
+    let mut d = vec![0f32; n * n];
+    // Two ways to count what the pairs share. Close relatives have most hashes in common, so there
+    // are few different ones, and each genome is a small set of bits over them. Among distant
+    // genomes there are many hashes, each in few genomes: going through the genomes that have
+    // each of a genome's hashes, as skani does, then touches little.
+    let words = lists.len().div_ceil(64);
+    let touched: u64 = lists.iter().map(|l| ((l.1 - l.0) as u64).pow(2)).sum();
+    if words as u64 * (n as u64).pow(2) <= touched {
+        let mut bits = vec![0u64; words * n];
+        for (h, l) in lists.iter().enumerate() {
+            for x in &all[l.0..l.1] {
+                bits[x.1 as usize * words + h / 64] |= 1 << (h % 64);
+            }
+        }
+        drop(all);
+        let of_bits = |i: usize| &bits[i * words..(i + 1) * words];
+        d.par_chunks_mut(n).enumerate().for_each(|(i, row)| {
+            for j in i + 1..n {
+                row[j] = jaccard(common_ones(of_bits(i), of_bits(j)), of[i].len(), of[j].len());
+            }
+        });
+    } else {
+        let mut lists_of: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for (h, l) in lists.iter().enumerate() {
+            for x in &all[l.0..l.1] {
+                lists_of[x.1 as usize].push(h as u32);
+            }
+        }
+        d.par_chunks_mut(n).enumerate().for_each_init(
+            || vec![0u32; n],
+            |shared, (i, row)| {
+                shared.fill(0);
+                for &h in &lists_of[i] {
+                    let l = lists[h as usize];
+                    for x in &all[l.0..l.1] {
+                        shared[x.1 as usize] += 1;
+                    }
+                }
+                for j in i + 1..n {
+                    row[j] = jaccard(shared[j] as usize, of[i].len(), of[j].len());
+                }
+            },
+        );
+    }
+    for i in 0..n {
+        for j in i + 1..n {
+            d[j * n + i] = d[i * n + j];
+        }
+    }
+    d
 }
 
 /// Leaf order of an average-linkage tree over `ids` (indices into `sk`), via the
 /// nearest-neighbour-chain algorithm on a full distance matrix.
-fn upgma_order(ids: &[usize], sk: &[Vec<u64>], s: usize) -> Vec<usize> {
+fn upgma_order(ids: &[usize], sk: &[Sketch]) -> Vec<usize> {
     let n = ids.len();
     if n <= 2 {
         return ids.to_vec();
     }
-    let mut d = vec![0f32; n * n];
-    for i in 0..n {
-        for j in i + 1..n {
-            let x = distance(&sk[ids[i]], &sk[ids[j]], s);
-            d[i * n + j] = x;
-            d[j * n + i] = x;
-        }
-    }
+    let mut d = distances(ids, sk);
     let d0 = d.clone(); // leaf-to-leaf distances (d is overwritten by the linkage updates)
     // tree nodes: 0..n leaves, n.. internal: (left, right, flip left, flip right)
     let mut children: Vec<(usize, usize, bool, bool)> = Vec::with_capacity(n - 1);
@@ -247,7 +449,7 @@ fn upgma_order(ids: &[usize], sk: &[Vec<u64>], s: usize) -> Vec<usize> {
 
 /// Order `ids` (indices into `sk`) so that close relatives are adjacent. Fails if an id is not
 /// one of `sk`, or the parameters do not pass [`OrderParams::check`].
-pub fn order_cluster(ids: &[usize], sk: &[Vec<u64>], p: &OrderParams) -> Result<Vec<usize>> {
+pub fn order_cluster(ids: &[usize], sk: &[Sketch], p: &OrderParams) -> Result<Vec<usize>> {
     p.check()?;
     if let Some(&i) = ids.iter().find(|&&i| i >= sk.len()) {
         bail!("genome {i} has no sketch ({} sketches)", sk.len());
@@ -258,8 +460,7 @@ pub fn order_cluster(ids: &[usize], sk: &[Vec<u64>], p: &OrderParams) -> Result<
 /// How often one call may set a small group aside before it splits in the middle.
 const MAX_PEELS: usize = 32;
 
-fn cluster(ids: &[usize], sk: &[Vec<u64>], p: &OrderParams) -> Vec<usize> {
-    let s = p.sketch;
+fn cluster(ids: &[usize], sk: &[Sketch], p: &OrderParams) -> Vec<usize> {
     // Groups set aside on either side of `rest`, outermost first. Genomes far from all others
     // split off a few at a time: a call each would make the recursion as deep as the species is
     // large, so they are peeled in this loop, and after MAX_PEELS of them the rest is halved.
@@ -267,10 +468,10 @@ fn cluster(ids: &[usize], sk: &[Vec<u64>], p: &OrderParams) -> Vec<usize> {
     let mut rest = ids.to_vec();
     let middle = loop {
         if rest.len() <= p.leaf_max.max(1) {
-            break upgma_order(&rest, sk, s);
+            break upgma_order(&rest, sk);
         }
         // bisection around two distant pivots
-        let from = |g: usize| -> Vec<f32> { rest.par_iter().with_min_len(256).map(|&x| distance(&sk[g], &sk[x], s)).collect() };
+        let from = |g: usize| -> Vec<f32> { rest.par_iter().with_min_len(256).map(|&x| distance(&sk[g], &sk[x])).collect() };
         let far = |d: &[f32]| -> usize { rest[(0..d.len()).max_by(|&x, &y| d[x].total_cmp(&d[y])).unwrap()] };
         let b = far(&from(rest[0]));
         let db = from(b);
@@ -374,7 +575,7 @@ pub fn newick_leaves(nwk: &[u8]) -> Vec<String> {
 
 /// Order the genomes of each group (e.g. species). `groups` lists indices into `sk`; returns
 /// the ordered indices of each group.
-pub fn order_groups(groups: &[Vec<usize>], sk: &[Vec<u64>], p: &OrderParams) -> Result<Vec<Vec<usize>>> {
+pub fn order_groups(groups: &[Vec<usize>], sk: &[Sketch], p: &OrderParams) -> Result<Vec<Vec<usize>>> {
     groups.par_iter().map(|g| if g.len() < 3 { Ok(g.clone()) } else { order_cluster(g, sk, p) }).collect()
 }
 
@@ -403,15 +604,15 @@ mod tests {
     #[test]
     fn unrelated_genomes_do_not_recurse_deeply() {
         let mut seed = 11u64;
-        let sk: Vec<Vec<u64>> = (0..20_000)
+        let sk: Vec<Sketch> = (0..20_000)
             .map(|_| {
                 let mut s: Vec<u64> = (0..5).map(|_| rng(&mut seed)).collect();
                 s.sort_unstable();
-                s
+                Sketch { hashes: s, scaled: 1 }
             })
             .collect();
         let ids: Vec<usize> = (0..sk.len()).collect();
-        let mut order = order_cluster(&ids, &sk, &OrderParams { k: 21, sketch: 5, leaf_max: 2 }).unwrap();
+        let mut order = order_cluster(&ids, &sk, &OrderParams { leaf_max: 2, ..Default::default() }).unwrap();
         order.sort_unstable();
         assert!(order == ids);
     }
@@ -419,7 +620,7 @@ mod tests {
     #[test]
     fn sketch_and_distance() {
         let mut seed = 3u64;
-        let p = OrderParams { k: 21, sketch: 500, leaf_max: 4 };
+        let p = OrderParams { k: 21, scaled: 200, leaf_max: 4 };
         let a: Vec<u8> = (0..200_000).map(|_| b"ACGT"[(rng(&mut seed) % 4) as usize]).collect();
         let mut b = a.clone();
         for _ in 0..2000 {
@@ -428,12 +629,113 @@ mod tests {
         }
         let rc: Vec<u8> = a.iter().rev().map(|&x| match x { b'A' => b'T', b'C' => b'G', b'G' => b'C', _ => b'A' }).collect();
         let c: Vec<u8> = (0..200_000).map(|_| b"ACGT"[(rng(&mut seed) % 4) as usize]).collect();
-        let (sa, sb, src, sc) = (sketch(&fasta_of(&a), &p), sketch(&fasta_of(&b), &p), sketch(&fasta_of(&rc), &p), sketch(&fasta_of(&c), &p));
-        assert_eq!(sa.len(), 500);
-        assert_eq!(distance(&sa, &src, 500), 0.0, "canonical k-mers: reverse complement is identical");
-        let dab = distance(&sa, &sb, 500);
+        let sk = |x: &[u8]| sketch_fasta(&fasta_of(x), &p).unwrap();
+        let (sa, sb, src, sc) = (sk(&a), sk(&b), sk(&rc), sk(&c));
+        assert!((800..1200).contains(&sa.hashes().len()), "about one in 200 of 200,000 k-mers: {}", sa.hashes().len());
+        assert_eq!(distance(&sa, &src), 0.0, "canonical k-mers: reverse complement is identical");
+        let dab = distance(&sa, &sb);
         assert!(dab > 0.05 && dab < 0.4, "{dab}");
-        assert!(distance(&sa, &sc, 500) > 0.99);
+        assert!(distance(&sa, &sc) > 0.99);
+    }
+
+    /// The hashes of a FASTA by the definition: each k-mer of each record, read from both strands.
+    fn by_definition(records: &[&[u8]], k: usize, scaled: u64) -> Vec<u64> {
+        let mut v = std::collections::BTreeSet::new();
+        for w in records.iter().flat_map(|r| r.windows(k)) {
+            let code = |b: u8| b"ACGT".iter().position(|&x| x == b.to_ascii_uppercase()).map(|x| x as u64);
+            let Some(c) = w.iter().map(|&b| code(b)).collect::<Option<Vec<u64>>>() else { continue };
+            let fwd = c.iter().fold(0, |x, &b| x << 2 | b);
+            let rev = c.iter().rev().fold(0, |x, &b| x << 2 | (3 - b));
+            let h = mix64(fwd.min(rev));
+            if h <= u64::MAX / scaled {
+                v.insert(h);
+            }
+        }
+        v.into_iter().collect()
+    }
+
+    /// Hashing eight parts side by side, or not, finds what the definition says, whatever the
+    /// lengths, with lowercase, other letters and Windows line ends.
+    #[test]
+    fn sketches_follow_the_definition() {
+        let mut seed = 17u64;
+        for k in [1usize, 2, 11, 21, 31] {
+            for len in [0usize, 1, 20, 31, 399, 400, 401, 415, 463, 464, 465, 1000, 5003] {
+                let mut seq: Vec<u8> = (0..len).map(|_| b"ACGTacgt"[(rng(&mut seed) % 8) as usize]).collect();
+                for _ in 0..len / 150 {
+                    let i = (rng(&mut seed) % len as u64) as usize;
+                    seq[i] = b"NnRY-"[(rng(&mut seed) % 5) as usize];
+                }
+                let (first, second) = seq.split_at(len / 5);
+                let mut fasta = Vec::new();
+                for (r, eol) in [(first, &b"\r\n"[..]), (second, b"\n")] {
+                    fasta.extend_from_slice(b">contig ACGTACGTACGTACGTACGTACGTACGTACGTACGT");
+                    fasta.extend_from_slice(eol);
+                    for l in r.chunks(70) {
+                        fasta.extend_from_slice(l);
+                        fasta.extend_from_slice(eol);
+                    }
+                }
+                // scaled is 1 for so small a genome, or what its length allows
+                let s = sketch_fasta(&fasta, &OrderParams { k: k as u32, ..Default::default() }).unwrap();
+                assert_eq!(s.scaled(), (len as u64 / MIN_HASHES).max(1));
+                assert_eq!(s.hashes(), by_definition(&[first, second], k, s.scaled()), "k={k} len={len}");
+                // the two ways of hashing, at other cutoffs
+                let code: Vec<u8> = seq.iter().map(|&b| CODE[b as usize]).collect();
+                for scaled in [1, 3, 50] {
+                    let (mut a, mut b) = (Vec::new(), Vec::new());
+                    scan(&code, k, cutoff(scaled), &mut a);
+                    scan_plain(&code, k, cutoff(scaled), &mut b);
+                    a.sort_unstable();
+                    b.sort_unstable();
+                    assert_eq!(a, b, "k={k} len={len} scaled={scaled}");
+                }
+            }
+        }
+    }
+
+    /// A small genome keeps a larger share of its k-mers, and is compared with a large one under
+    /// the cutoff of the large one.
+    #[test]
+    fn small_genomes_have_finer_sketches() {
+        let mut seed = 5u64;
+        let big: Vec<u8> = (0..1_200_000).map(|_| b"ACGT"[(rng(&mut seed) % 4) as usize]).collect();
+        let p = OrderParams::default();
+        let (all, part) = (sketch_fasta(&fasta_of(&big), &p).unwrap(), sketch_fasta(&fasta_of(&big[..50_000]), &p).unwrap());
+        assert_eq!((all.scaled(), part.scaled()), (1000, 50));
+        assert!((800..1200).contains(&part.hashes().len()), "{}", part.hashes().len());
+        // what is left of the finer sketch is the coarser one
+        let coarse = Sketch { hashes: by_definition(&[&big[..50_000]], 21, 1000), scaled: 1000 };
+        assert_eq!(part.at(1000), coarse.hashes());
+        assert_eq!(distance(&all, &part), distance(&all, &coarse));
+        let d = distances(&[0, 1], &[all.clone(), part.clone()]);
+        assert_eq!(d, [0.0, distance(&all, &part), distance(&all, &part), 0.0]);
+        // nothing to compare
+        let none = sketch_fasta(b">x\nNNNN\n", &p).unwrap();
+        assert_eq!((distance(&all, &none), distance(&none, &none)), (1.0, 1.0));
+    }
+
+    /// Both ways of counting shared hashes give the distance of each pair: bit sets for relatives,
+    /// the index for strangers.
+    #[test]
+    fn distances_of_a_group() {
+        let mut seed = 23u64;
+        for (n, pool, take) in [(60u64, 300u64, 200u64), (60, 1_000_000, 200), (3, 40, 0), (5, 1, 1), (2, 64, 64)] {
+            let sk: Vec<Sketch> = (0..n)
+                .map(|_| {
+                    let h: std::collections::BTreeSet<u64> = (0..take).map(|_| rng(&mut seed) % pool).collect();
+                    Sketch { hashes: h.into_iter().collect(), scaled: 1 }
+                })
+                .collect();
+            let ids: Vec<usize> = (0..n as usize).rev().collect();
+            let d = distances(&ids, &sk);
+            for (i, &a) in ids.iter().enumerate() {
+                for (j, &b) in ids.iter().enumerate() {
+                    let want = if i == j { 0.0 } else { distance(&sk[a], &sk[b]) };
+                    assert_eq!(d[i * ids.len() + j], want, "{a} {b} of {n} genomes, {pool} hashes");
+                }
+            }
+        }
     }
 
     #[test]
@@ -451,7 +753,7 @@ mod tests {
     fn ordering_groups_relatives() {
         // two clades of 6 genomes each, interleaved in input order
         let mut seed = 11u64;
-        let p = OrderParams { k: 21, sketch: 400, leaf_max: 5 };
+        let p = OrderParams { k: 21, scaled: 250, leaf_max: 5 };
         let roots: Vec<Vec<u8>> = (0..2).map(|_| (0..100_000).map(|_| b"ACGT"[(rng(&mut seed) % 4) as usize]).collect()).collect();
         let mut sk = Vec::new();
         for i in 0..12 {

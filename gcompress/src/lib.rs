@@ -60,8 +60,8 @@
 //! The API is not yet stable: it may change between 0.x releases. A Python module built on
 //! it is in `python/`. A guide to both is at <https://cmc-aau.github.io/gCompress/library/overview.html>.
 
-// Unsafe code is allowed in marked places only: `hint::prefetch`, the AVX2 dispatch in `md5mb`,
-// and SQLite's virtual tables and heap limit in `sql` (docs/DESIGN.md §19.8).
+// Unsafe code is allowed in marked places only: `hint::prefetch`, the AVX2 dispatch in `md5mb`
+// and `order`, and SQLite's virtual tables and heap limit in `sql` (docs/DESIGN.md §19.8).
 #![deny(unsafe_code)]
 
 pub mod archive;

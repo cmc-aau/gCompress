@@ -545,10 +545,10 @@ fn library_rejects_bad_arguments() {
     let lt = LoadedTable::load(&ar, &ar.catalog.tables[0]).unwrap();
     assert!(lt.column(1).is_ok() && lt.column(99).is_err());
     let fa = b">a\nACGTACGTACGTACGTACGTACGTACGTACGT\n";
-    for (k, sketch, leaf_max) in [(0, 10, 10), (32, 10, 10), (21, 0, 10), (21, 10, 0)] {
-        assert!(sketch_fasta(fa, &OrderParams { k, sketch, leaf_max }).is_err(), "k={k} sketch={sketch} leaf_max={leaf_max}");
+    for (k, scaled, leaf_max) in [(0, 10, 10), (32, 10, 10), (21, 0, 10), (21, 10, 0)] {
+        assert!(sketch_fasta(fa, &OrderParams { k, scaled, leaf_max }).is_err(), "k={k} scaled={scaled} leaf_max={leaf_max}");
     }
-    let p = OrderParams { k: 21, sketch: 3, leaf_max: 2 };
+    let p = OrderParams { k: 21, scaled: 3, leaf_max: 2 };
     let sk = vec![sketch_fasta(fa, &p).unwrap(); 2];
     assert!(order_cluster(&[0, 1, 2], &sk, &p).is_err());
     assert!(order_cluster(&[0, 1], &sk, &OrderParams { leaf_max: 0, ..p.clone() }).is_err());

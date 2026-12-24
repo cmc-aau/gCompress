@@ -38,7 +38,7 @@ gcompress order -g genomes.tsv -o order.txt
 gcompress build -g genomes.tsv --order order.txt -o collection.gcz
 ```
 
-Genomes with the same taxonomy are ordered by their similarity, from MinHash sketches. That means reading them, so
+Genomes with the same taxonomy are ordered by their similarity, from FracMinHash sketches. That means reading them, so
 `--min-group-bases 2000000000` limits it to the groups that will be cut into several packs, where it matters most.
 With `--tree`, groups themselves are written in the order of a phylogenetic tree whose leaves are genome names, so that
 neighbours in the tree are pooled. `--tree` may be repeated.

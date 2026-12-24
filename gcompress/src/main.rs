@@ -61,7 +61,7 @@ enum Cmd {
     Append(AppendArgs),
     /// Remove the unfinished tail an interrupted `append` left behind
     Repair(RepairArgs),
-    /// Order genomes with the same taxonomy by MinHash similarity (for `build --order`)
+    /// Order genomes with the same taxonomy by similarity (for `build --order`)
     Order(OrderArgs),
     /// Add, drop, export or describe tables of per-genome metadata
     Table(TableArgs),
@@ -418,9 +418,10 @@ struct OrderArgs {
     /// k-mer length (1-31)
     #[arg(short, long, default_value_t = 21, value_parser = clap::value_parser!(u32).range(1..=31))]
     k: u32,
-    /// MinHash sketch size (at least 1)
-    #[arg(long, default_value_t = 1000, value_parser = at_least::<1>)]
-    sketch: usize,
+    /// Keep one in this many different k-mers of each genome in its FracMinHash sketch (at least
+    /// 1). Where all genomes of a group are too small to keep about 1,000, more are kept
+    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
+    scaled: u64,
     /// Exact UPGMA up to this many genomes (at least 2); larger groups are bisected first
     #[arg(long, default_value_t = 1500, value_parser = at_least::<2>)]
     leaf_max: usize,
@@ -3312,7 +3313,7 @@ fn cmd_order(a: OrderArgs) -> Result<()> {
     }
     info!("Reading genome table from file.");
     let genomes = gcompress::plan::read_genomes_tsv(&a.genomes)?;
-    let p = OrderParams { k: a.k, sketch: a.sketch, leaf_max: a.leaf_max };
+    let p = OrderParams { k: a.k, scaled: a.scaled, leaf_max: a.leaf_max };
     p.check()?;
     // a group = the genomes with one taxonomy string (a species, where lineages end with one)
     let mut by_group: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -3332,29 +3333,54 @@ fn cmd_order(a: OrderArgs) -> Result<()> {
         a.min_group
     );
     let bytes = AtomicU64::new(0);
-    let progress = gcompress::progress::Progress::new("Sketching genomes", need.len() as u64, gcompress::progress::Unit::Items);
-    let sk_list: Vec<(usize, Vec<u64>)> = need
-        .par_iter()
-        .map(|&i| -> Result<(usize, Vec<u64>)> {
-            let d = gcompress::archive::read_genome_file(&genomes[i].path)?;
-            let s = sketch_fasta(&d, &p)?;
-            let b = bytes.fetch_add(d.len() as u64, AO::Relaxed) + d.len() as u64;
-            progress.set_detail(format!("{:.1} Gbp, {:.0} MB/s", b as f64 / 1e9, b as f64 / 1e6 / t0.elapsed().as_secs_f64()));
-            progress.inc(1);
-            Ok((i, s))
-        })
-        .collect::<Result<_>>()?;
-    drop(progress);
-    info!("Ordering genomes within groups.");
-    let mut sk: Vec<Vec<u64>> = vec![Vec::new(); genomes.len()];
-    for (i, s) in sk_list {
-        sk[i] = s;
+    let progress = gcompress::progress::Progress::new("Sketching and ordering genomes", need.len() as u64, gcompress::progress::Unit::Items);
+    // Groups in batches, so that the sketches of a large collection (8 bytes a hash) need not all
+    // be in memory: about 2 GB of them, or one group.
+    const BATCH: u64 = 2_000_000_000;
+    let sketch_bytes = |v: &Vec<usize>| 8 * v.iter().map(|&i| (genomes[i].est_bases / p.scaled).max(gcompress::order::MIN_HASHES)).sum::<u64>();
+    let (mut sketching, mut ordering) = (0f64, 0f64);
+    // groups not selected keep accession order (their genomes are not read)
+    let mut ordered: Vec<Vec<usize>> = by_group.values().cloned().collect();
+    let selected: Vec<usize> = (0..ordered.len()).filter(|&k| big(&ordered[k])).collect();
+    let mut done = 0;
+    while done < selected.len() {
+        let (mut end, mut size) = (done, 0);
+        while end < selected.len() && (end == done || size + sketch_bytes(&ordered[selected[end]]) <= BATCH) {
+            size += sketch_bytes(&ordered[selected[end]]);
+            end += 1;
+        }
+        let batch = &selected[done..end];
+        done = end;
+        let t = Instant::now();
+        let members: Vec<usize> = batch.iter().flat_map(|&k| &ordered[k]).copied().collect();
+        let sk: Vec<gcompress::order::Sketch> = members
+            .par_iter()
+            .map(|&i| {
+                let d = gcompress::archive::read_genome_file(&genomes[i].path)?;
+                let s = sketch_fasta(&d, &p)?;
+                let b = bytes.fetch_add(d.len() as u64, AO::Relaxed) + d.len() as u64;
+                progress.set_detail(format!("{:.1} Gbp, {:.0} MB/s", b as f64 / 1e9, b as f64 / 1e6 / t0.elapsed().as_secs_f64()));
+                progress.inc(1);
+                Ok(s)
+            })
+            .collect::<Result<_>>()?;
+        sketching += t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        // the groups as places in `members`
+        let mut at = 0;
+        let groups: Vec<Vec<usize>> = batch
+            .iter()
+            .map(|&k| {
+                at += ordered[k].len();
+                (at - ordered[k].len()..at).collect()
+            })
+            .collect();
+        for (&k, g) in batch.iter().zip(order_groups(&groups, &sk, &p)?) {
+            ordered[k] = g.into_iter().map(|x| members[x]).collect();
+        }
+        ordering += t.elapsed().as_secs_f64();
     }
-    let t1 = Instant::now();
-    // groups not selected keep accession order (their sketches were not computed)
-    let selected: Vec<Vec<usize>> = by_group.values().filter(|v| big(v)).cloned().collect();
-    let mut ordered_sel = order_groups(&selected, &sk, &p)?.into_iter();
-    let ordered: Vec<Vec<usize>> = by_group.values().map(|v| if big(v) { ordered_sel.next().unwrap() } else { v.clone() }).collect();
+    drop(progress);
     // order of the groups: tree leaf order of their first genome in a tree, then taxonomy
     let mut sp: Vec<(usize, usize)> = ordered
         .iter()
@@ -3382,8 +3408,8 @@ fn cmd_order(a: OrderArgs) -> Result<()> {
         "Wrote {} ({} genomes); sketching {:.0} s, ordering {:.0} s.",
         a.output.display(),
         commas(genomes.len() as u64),
-        t1.duration_since(t0).as_secs_f64(),
-        t1.elapsed().as_secs_f64()
+        sketching,
+        ordering
     );
     Ok(())
 }

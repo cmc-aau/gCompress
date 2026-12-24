@@ -84,11 +84,14 @@ Headers, lengths and sequence are stored in separate streams, as in NAF and Heca
 >
 > Szewczyk K, Rahmann S (2026). Hecate: A Modular Genomic Compressor. *arXiv* 2603.15390. <https://arxiv.org/abs/2603.15390>
 
-`gcompress order` puts similar genomes of a species next to each other. It estimates their similarity from MinHash sketches, as
-Mash does:
+`gcompress order` puts similar genomes of a species next to each other. It estimates their similarity from FracMinHash
+sketches, and makes and compares them in the way skani does, hashing several parts of a genome side by side on each core:
 
-> Ondov BD, *et al.* (2016). Mash: fast genome and metagenome distance estimation using MinHash. *Genome Biology* 17:132.
-> <https://doi.org/10.1186/s13059-016-0997-x>
+> Irber L, *et al.* (2022). Lightweight compositional analysis of metagenomes with FracMinHash and minimum metagenome covers.
+> *bioRxiv* 2022.01.11.475838. <https://doi.org/10.1101/2022.01.11.475838>
+>
+> Shaw J, Yu YW (2023). Fast and robust metagenomic sequence comparison through sparse chaining with skani. *Nature Methods*
+> 20:1661–1665. <https://doi.org/10.1038/s41592-023-02018-3>
 
 The code is gCompress's own: none was taken from these programs.
 
