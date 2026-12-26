@@ -43,13 +43,18 @@ The limits are the options `--min-pack-bases` and `--max-pack-bases`.
 
 An order made by [`gcompress order`](../using/building.md#ordering-genomes) improves on the taxonomy in two places:
 
-* **Between species**, the leaves of a phylogenetic tree put close species in the same pool, where the alphabet would not.
-* **Within a species** that is split, genomes that resemble each other should share a part. `order` makes a MinHash sketch
-  of each genome (the 1,000 smallest hashes of its 21-mers), builds an average-linkage tree from the distances between
-  sketches, and writes its leaves in order. Species of more than 1,500 genomes are first divided around pairs of distant
-  genomes.
+* **Between species**, close species belong in the same pool, where the alphabet would not put them. `order` compares one genome of
+  each species, and makes an average-linkage tree of the species in each genus, another of the genera in each family by the mean
+  distance between their species, and so on up the lineage. Every taxon stays in one piece. A phylogenetic tree can be given instead.
+* **Within a species** that is split, genomes that resemble each other should share a part. `order` makes a
+  FracMinHash sketch of each genome: the hashes of its 21-mers that lie below a fixed limit, one in 1,000 of them, or more
+  where a genome is too small to have about 1,000 that way. It builds an average-linkage tree from the Jaccard distances
+  between sketches, and writes its leaves in order. The tree of a species of more than 50,000 genomes is one of a backbone: 50,000
+  genomes, each the farthest from those chosen before it. Every other genome goes to the nearest of the backbone, and the genomes around each are ordered
+  by a tree of their own.
 
-Representatives, if there are any, go to the front of their pack, where they are quickest to read.
+Representatives, if there are any, go to the front of the pack they are in, where they are quickest to read. The order
+decides which pack that is, so they stay with their relatives.
 
 ## Taking FASTA apart
 
@@ -133,6 +138,17 @@ its last name, and then without its last two: for GTDB, of the same species, gen
 
 To read a new genome, the reference pack is decoded first. A reference pack never has a reference itself, so it is never more
 than that one. An archive of GTDB R226 brought to R232 this way is 0.2% larger than one of R232 built afresh.
+
+## Shared reference packs
+
+`build --shared-reference` uses the same mechanism for groups of genomes that fill more than one pack, such as a species with
+thousands of genomes. One pack is made of genomes chosen from the whole group, and the others copy from it. What the genomes have
+in common is then stored once, and not once in every pack.
+
+The genomes are chosen by their sketches, the ones `order` uses. Each sketched k-mer is worth the number of other genomes that
+have it. The genome whose k-mers are worth the most is taken, its k-mers are worth nothing from then on, and so on until the pack
+is full. Representatives are taken before all others. For *E. coli* this makes archives about 9% smaller than genomes taken at
+even distances from the order do.
 
 (genes)=
 ## Genes

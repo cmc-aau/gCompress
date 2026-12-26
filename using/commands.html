@@ -149,6 +149,8 @@
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">--max-pack-bases</span> <span class="pre">&lt;MAX_PACK_BASES&gt;</span></code></dt><dd><p>Split packs larger than this many bases (at most 4,000,000,000) [default: 2000000000]</p>
 </dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--shared-reference</span> <span class="pre">[&lt;BASES&gt;]</span></code></dt><dd><p>Give each group of genomes with the same taxonomy that is larger than one pack a shared reference pack of about this many bases (500000000 if no number is given), which its other packs copy from: for collections with very many genomes of a species. The archive is then smaller, and reading one genome of such a group takes longer</p>
+</dd>
 <dt><code class="docutils literal notranslate"><span class="pre">--seq-codec</span> <span class="pre">&lt;SEQ_CODEC&gt;</span></code></dt><dd><p>Sequence codec: gseq (reference matching + adaptive range coding) or zstd (fast, larger) [default: gseq] [possible values: gseq, zstd]</p>
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">--anchors</span> <span class="pre">&lt;ANCHORS&gt;</span></code></dt><dd><p>gseq anchor mode: genomes after the first N of each pack reference only those N anchors and themselves, so a single genome decodes without the rest of its pack (0 = off) [default: 0]</p>
@@ -454,7 +456,7 @@
 </section>
 <section id="order">
 <h2>order<a class="headerlink" href="#order" title="Link to this heading"></a></h2>
-<p>Order genomes with the same taxonomy by MinHash similarity (for <code class="docutils literal notranslate"><span class="pre">build</span> <span class="pre">--order</span></code>)</p>
+<p>Order genomes by similarity within their species, and species within their lineage (for <code class="docutils literal notranslate"><span class="pre">build</span> <span class="pre">--order</span></code>)</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>gcompress order [OPTIONS] --genomes &lt;GENOMES&gt; --output &lt;OUTPUT&gt;
 </pre></div>
 </div>
@@ -463,17 +465,17 @@
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">-o,</span> <span class="pre">--output</span> <span class="pre">&lt;OUTPUT&gt;</span></code></dt><dd><p>Output: one accession per line</p>
 </dd>
-<dt><code class="docutils literal notranslate"><span class="pre">--min-group</span> <span class="pre">&lt;MIN_GROUP&gt;</span></code></dt><dd><p>Genomes are ordered among those with the same taxonomy (a species, where lineages end with one; all of them, where none has a taxonomy). Groups with fewer genomes than this keep accession order (and are not read) [default: 3]</p>
+<dt><code class="docutils literal notranslate"><span class="pre">--min-group</span> <span class="pre">&lt;MIN_GROUP&gt;</span></code></dt><dd><p>Genomes are ordered among those with the same taxonomy (a species, where lineages end with one; all of them, where none has a taxonomy). Groups with fewer genomes than this keep accession order; only one genome of them is read, and with –tree none [default: 3]</p>
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">--min-group-bases</span> <span class="pre">&lt;MIN_GROUP_BASES&gt;</span></code></dt><dd><p>Only order groups with at least this many bases (e.g. the build’s –max-pack-bases: groups that fit in one pack gain little from ordering) [default: 0]</p>
 </dd>
-<dt><code class="docutils literal notranslate"><span class="pre">--tree</span> <span class="pre">&lt;TREE&gt;</span></code></dt><dd><p>Newick trees whose leaves are accessions (e.g. GTDB’s bac120 and ar53 with the RS_ and GB_ taken off their leaves; .gz ok): lineages are written in leaf order of their genomes, and those with no genome in a tree follow in taxonomy order</p>
+<dt><code class="docutils literal notranslate"><span class="pre">--tree</span> <span class="pre">&lt;TREE&gt;</span></code></dt><dd><p>Newick trees whose leaves are accessions (e.g. GTDB’s bac120 and ar53 with the RS_ and GB_ taken off their leaves; .gz ok): lineages are written in leaf order of their genomes, and those with no genome in a tree follow in taxonomy order. Without a tree, species are ordered by similarity within their genus, genera within their family, and so on for whatever levels the lineages have, by one genome of each species</p>
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">-k,</span> <span class="pre">--k</span> <span class="pre">&lt;K&gt;</span></code></dt><dd><p>k-mer length (1-31) [default: 21]</p>
 </dd>
-<dt><code class="docutils literal notranslate"><span class="pre">--sketch</span> <span class="pre">&lt;SKETCH&gt;</span></code></dt><dd><p>MinHash sketch size (at least 1) [default: 1000]</p>
+<dt><code class="docutils literal notranslate"><span class="pre">--scaled</span> <span class="pre">&lt;SCALED&gt;</span></code></dt><dd><p>Keep one in this many different k-mers of each genome in its FracMinHash sketch (at least 1). Where all genomes of a group are too small to keep about 1,000, more are kept [default: 1000]</p>
 </dd>
-<dt><code class="docutils literal notranslate"><span class="pre">--leaf-max</span> <span class="pre">&lt;LEAF_MAX&gt;</span></code></dt><dd><p>Exact UPGMA up to this many genomes (at least 2); larger groups are bisected first [default: 1500]</p>
+<dt><code class="docutils literal notranslate"><span class="pre">--leaf-max</span> <span class="pre">&lt;LEAF_MAX&gt;</span></code></dt><dd><p>The most genomes in one tree of similarity (at least 2). A tree of 50,000 takes 10 GB of memory besides the sketches, and one of half as many a quarter of that. A larger group gets a tree of this many of its genomes, the most different ones, and the others are ordered around the nearest of these [default: 50000]</p>
 </dd>
 </dl>
 </section>

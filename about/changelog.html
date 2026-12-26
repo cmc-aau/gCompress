@@ -132,6 +132,10 @@ drop withdrawn genomes. <code class="docutils literal notranslate"><span class="
 <li><p>Tables of per-genome metadata in the archive, selection with <code class="docutils literal notranslate"><span class="pre">--where</span></code>, and SQL queries with <code class="docutils literal notranslate"><span class="pre">sql</span></code>.</p></li>
 <li><p>Genes stored as coordinates, from Prodigal, NCBI, PGAP and other callers. The GFF, gene and protein
 files are written from them on request; <code class="docutils literal notranslate"><span class="pre">--gene-scores</span></code> also keeps Prodigal’s scores.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">build</span> <span class="pre">--shared-reference</span> <span class="pre">[BASES]</span></code>: a species larger than one pack gets a reference pack that its other packs copy from,
+so that what its genomes have in common is stored once. For collections with very many genomes of a species: 7,759
+<em>E. coli</em> genomes take 104 MB instead of 176 MB, and one of them takes 1.8 s to read instead of 0.8 s. The plan that
+<code class="docutils literal notranslate"><span class="pre">build</span> <span class="pre">--dry-run</span></code> prints has a new last column, the pack that each copies from (<code class="docutils literal notranslate"><span class="pre">-</span></code>: none).</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--representatives</span></code>: put species representatives at the front of their packs, and select them.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">build</span> <span class="pre">--genes</span></code> and <code class="docutils literal notranslate"><span class="pre">append</span> <span class="pre">--genes</span></code> take genes of any supported caller with <code class="docutils literal notranslate"><span class="pre">--gene-profile</span></code>. A build
 whose genes are refused leaves an archive at the output path alone, and keeps the new one, without
@@ -165,6 +169,16 @@ rank is answered with those the archive has. <code class="docutils literal notra
 the genomes without a taxonomy.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">order</span> <span class="pre">--min-species</span></code> and <code class="docutils literal notranslate"><span class="pre">--min-species-bases</span></code> are now <code class="docutils literal notranslate"><span class="pre">--min-group</span></code> and <code class="docutils literal notranslate"><span class="pre">--min-group-bases</span></code>. The old names are
 gone.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">order</span></code> compares genomes by FracMinHash sketches, which keep one in 1,000 of a genome’s k-mers, instead of the 1,000
+smallest hashes of each. <code class="docutils literal notranslate"><span class="pre">--scaled</span></code> sets the share and replaces <code class="docutils literal notranslate"><span class="pre">--sketch</span></code>. The order it writes is another one, and large
+species are ordered many times faster.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">order</span></code> orders species too, not only the genomes within them: the species of each genus by similarity, the genera of each
+family, and so on, from one genome of each species. That takes the place of the alphabet when no <code class="docutils literal notranslate"><span class="pre">--tree</span></code> is given, and
+makes an archive of many species about 4% smaller.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">order</span></code> makes one tree of up to 50,000 genomes of a species (<code class="docutils literal notranslate"><span class="pre">--leaf-max</span></code>), where it divided species of more than 1,500 first: 176 MB
+instead of 187 MB for 7,759 <em>E. coli</em> genomes. Larger species are ordered around their 50,000 most different genomes.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">build</span> <span class="pre">--representatives</span></code> puts each representative at the front of the pack its relatives are in. Without a taxonomy,
+all of them went into the first packs, away from their relatives, and archives were 18 to 25% larger for it.</p></li>
 <li><p>A table’s column that shares its name with one of the archive (<code class="docutils literal notranslate"><span class="pre">genus</span></code>, <code class="docutils literal notranslate"><span class="pre">representative</span></code>) or of another table is
 called <code class="docutils literal notranslate"><span class="pre">TABLE_COLUMN</span></code> in <code class="docutils literal notranslate"><span class="pre">--where</span></code>, <code class="docutils literal notranslate"><span class="pre">list</span> <span class="pre">--columns</span></code> and SQL’s <code class="docutils literal notranslate"><span class="pre">genomes</span></code>. <code class="docutils literal notranslate"><span class="pre">table</span> <span class="pre">add</span></code>, <code class="docutils literal notranslate"><span class="pre">build</span></code>, <code class="docutils literal notranslate"><span class="pre">append</span></code> and
 <code class="docutils literal notranslate"><span class="pre">genes</span> <span class="pre">add</span></code> now say so, and a query that finds nothing because of it gives the name to use.</p></li>
