@@ -43,12 +43,15 @@ The limits are the options `--min-pack-bases` and `--max-pack-bases`.
 
 An order made by [`gcompress order`](../using/building.md#ordering-genomes) improves on the taxonomy in two places:
 
-* **Between species**, the leaves of a phylogenetic tree put close species in the same pool, where the alphabet would not.
+* **Between species**, close species belong in the same pool, where the alphabet would not put them. `order` compares one genome of
+  each species, and makes an average-linkage tree of the species in each genus, another of the genera in each family by the mean
+  distance between their species, and so on up the lineage. Every taxon stays in one piece. A phylogenetic tree can be given instead.
 * **Within a species** that is split, genomes that resemble each other should share a part. `order` makes a
   FracMinHash sketch of each genome: the hashes of its 21-mers that lie below a fixed limit, one in 1,000 of them, or more
   where a genome is too small to have about 1,000 that way. It builds an average-linkage tree from the Jaccard distances
-  between sketches, and writes its leaves in order. Species of more than 1,500 genomes are first divided around pairs of distant
-  genomes.
+  between sketches, and writes its leaves in order. The tree of a species of more than 50,000 genomes is one of a backbone: 50,000
+  genomes, each the farthest from those chosen before it. Every other genome goes to the nearest of the backbone, and the genomes around each are ordered
+  by a tree of their own.
 
 Representatives, if there are any, go to the front of the pack they are in, where they are quickest to read. The order
 decides which pack that is, so they stay with their relatives.

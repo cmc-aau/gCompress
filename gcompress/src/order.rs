@@ -1,11 +1,14 @@
-//! Genome ordering within species from FracMinHash sketches.
+//! Genome ordering from FracMinHash sketches: within species, and of species.
 //!
 //! Each genome is sketched as the hashes of its canonical k-mers under a cutoff that all genomes
 //! of its species share. Inside a species, genomes are ordered by the leaf order of an
-//! average-linkage (UPGMA) tree; species larger than `leaf_max` are first split by recursive
-//! bisection around two distant pivots. Consecutive genomes are then close relatives, which helps
-//! the pack's reference matcher, and when the planner cuts a big species into packs it cuts along
-//! clusters.
+//! average-linkage (UPGMA) tree. Of a species larger than `leaf_max`, the tree is one of its
+//! `leaf_max` most different genomes, and the others are ordered around the nearest of these.
+//! Consecutive genomes are then close relatives, which helps the pack's reference matcher, and
+//! when the planner cuts a big species into packs it cuts along clusters.
+//!
+//! Species, of which many share a pack, are ordered level by level through their lineages
+//! ([`order_lineages`]).
 
 use anyhow::{bail, Result};
 use rayon::prelude::*;
@@ -17,13 +20,14 @@ pub struct OrderParams {
     /// One in this many different k-mers is kept in a sketch (FracMinHash's scaled factor). A
     /// genome too small to keep about [`MIN_HASHES`] that way keeps a larger share.
     pub scaled: u64,
-    /// Clusters up to this size get an exact UPGMA tree; larger ones are bisected first.
+    /// The most genomes in one UPGMA tree, which takes 4 bytes for each pair of them. A larger
+    /// group is ordered around this many of its genomes.
     pub leaf_max: usize,
 }
 
 impl OrderParams {
-    /// Check the parameters: k from 1 to 31, a scaled factor of at least one, and clusters of at
-    /// least one genome before bisection.
+    /// Check the parameters: k from 1 to 31, a scaled factor of at least one, and trees of at
+    /// least one genome.
     pub fn check(&self) -> Result<()> {
         if !(1..=31).contains(&self.k) {
             bail!("k-mer length {} is not from 1 to 31", self.k);
@@ -40,7 +44,7 @@ impl OrderParams {
 
 impl Default for OrderParams {
     fn default() -> Self {
-        OrderParams { k: 21, scaled: 1000, leaf_max: 1500 }
+        OrderParams { k: 21, scaled: 1000, leaf_max: 50_000 }
     }
 }
 
@@ -276,7 +280,15 @@ fn jaccard(shared: usize, a: usize, b: usize) -> f32 {
 
 /// Jaccard distance (1 - J) between two genomes by their sketches.
 pub fn distance(a: &Sketch, b: &Sketch) -> f32 {
-    let scaled = a.scaled.max(b.scaled);
+    distance_at(a, b, a.scaled.max(b.scaled))
+}
+
+/// The scaled factor under which all of `ids` can be compared.
+fn coarsest(ids: &[usize], sk: &[Sketch]) -> u64 {
+    ids.iter().map(|&i| sk[i].scaled).max().unwrap_or(1)
+}
+
+fn distance_at(a: &Sketch, b: &Sketch, scaled: u64) -> f32 {
     let (a, b) = (a.at(scaled), b.at(scaled));
     let (mut i, mut j, mut shared) = (0, 0, 0);
     while i < a.len() && j < b.len() {
@@ -337,94 +349,158 @@ fn common_ones(a: &[u64], b: &[u64]) -> usize {
     a.iter().zip(b).map(|(x, y)| (x & y).count_ones() as usize).sum()
 }
 
+/// What a group of genomes needs to count the hashes that any two of them share, under the lowest
+/// cutoff among them.
+///
+/// There are two ways to count. Hashes that many of the genomes have are a set of bits for each
+/// genome. For the others, of which there can be far more, it touches less to go through the
+/// genomes that have each of a genome's hashes, as skani does.
+struct Shared {
+    /// Hashes of each genome.
+    sizes: Vec<usize>,
+    words: usize,
+    /// `words` for each genome: which of the common hashes it has.
+    bits: Vec<u64>,
+    /// The genomes that have each of the other hashes: where they are in `having`, ascending.
+    lists: Vec<(usize, usize)>,
+    having: Vec<u32>,
+    /// The lists that each genome is in.
+    lists_of: Vec<Vec<u32>>,
+}
+
+impl Shared {
+    fn new(ids: &[usize], sk: &[Sketch]) -> Self {
+        let n = ids.len();
+        let scaled = coarsest(ids, sk);
+        let of: Vec<&[u64]> = ids.iter().map(|&i| sk[i].at(scaled)).collect();
+        let mut all: Vec<(u64, u32)> = of.iter().enumerate().flat_map(|(i, s)| s.iter().map(move |&h| (h, i as u32))).collect();
+        all.par_sort_unstable();
+        const FEW: usize = 16;
+        let (mut lists, mut common) = (Vec::new(), Vec::new());
+        let mut from = 0;
+        for x in all.chunk_by(|x, y| x.0 == y.0) {
+            // a hash of one genome alone is shared by no pair
+            if x.len() > 1 {
+                if x.len() * FEW > n { &mut common } else { &mut lists }.push((from, from + x.len()));
+            }
+            from += x.len();
+        }
+        // the hashes themselves, twice as large, are not needed any more
+        let having: Vec<u32> = all.par_iter().map(|x| x.1).collect();
+        drop(all);
+        let words = common.len().div_ceil(64);
+        let mut bits = vec![0u64; words * n];
+        for (h, l) in common.into_iter().enumerate() {
+            for &g in &having[l.0..l.1] {
+                bits[g as usize * words + h / 64] |= 1 << (h % 64);
+            }
+        }
+        let mut lists_of: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for (h, l) in lists.iter().enumerate() {
+            for &g in &having[l.0..l.1] {
+                lists_of[g as usize].push(h as u32);
+            }
+        }
+        Shared { sizes: of.iter().map(|s| s.len()).collect(), words, bits, lists, having, lists_of }
+    }
+
+    /// Set `counts` to how many of the hashes that are not common genome `i` shares with each
+    /// genome from `first` on.
+    fn count(&self, i: usize, first: usize, counts: &mut [u32]) {
+        counts.fill(0);
+        for &h in &self.lists_of[i] {
+            let l = self.lists[h as usize];
+            let l = &self.having[l.0..l.1];
+            for &g in &l[l.partition_point(|&g| (g as usize) < first)..] {
+                match counts.get_mut(g as usize - first) {
+                    Some(c) => *c += 1,
+                    None => break,
+                }
+            }
+        }
+    }
+
+    /// The distance of two genomes, which share `count` hashes that are not common.
+    #[inline(always)]
+    fn distance(&self, i: usize, j: usize, count: u32) -> f32 {
+        let of = |i: usize| &self.bits[i * self.words..(i + 1) * self.words];
+        jaccard(count as usize + common_ones(of(i), of(j)), self.sizes[i], self.sizes[j])
+    }
+}
+
 /// All distances between the genomes `ids`, as a square matrix. The result is that of
 /// [`distance`] for each pair, but for the cutoff, which is the lowest of the whole group.
 fn distances(ids: &[usize], sk: &[Sketch]) -> Vec<f32> {
     let n = ids.len();
-    let scaled = ids.iter().map(|&i| sk[i].scaled).max().unwrap_or(1);
-    let of: Vec<&[u64]> = ids.iter().map(|&i| sk[i].at(scaled)).collect();
-    // the genomes that have each hash; a hash of one genome alone is shared by no pair
-    let mut all: Vec<(u64, u32)> = of.iter().enumerate().flat_map(|(i, s)| s.iter().map(move |&h| (h, i as u32))).collect();
-    all.par_sort_unstable();
-    let mut lists: Vec<(usize, usize)> = Vec::new();
-    let mut from = 0;
-    for x in all.chunk_by(|x, y| x.0 == y.0) {
-        if x.len() > 1 {
-            lists.push((from, from + x.len()));
-        }
-        from += x.len();
-    }
+    let shared = Shared::new(ids, sk);
     let mut d = vec![0f32; n * n];
-    // Two ways to count what the pairs share. Close relatives have most hashes in common, so there
-    // are few different ones, and each genome is a small set of bits over them. Among distant
-    // genomes there are many hashes, each in few genomes: going through the genomes that have
-    // each of a genome's hashes, as skani does, then touches little.
-    let words = lists.len().div_ceil(64);
-    let touched: u64 = lists.iter().map(|l| ((l.1 - l.0) as u64).pow(2)).sum();
-    if words as u64 * (n as u64).pow(2) <= touched {
-        let mut bits = vec![0u64; words * n];
-        for (h, l) in lists.iter().enumerate() {
-            for x in &all[l.0..l.1] {
-                bits[x.1 as usize * words + h / 64] |= 1 << (h % 64);
+    // the upper half, in tiles whose bits stay in a core's cache
+    const TILE: (usize, usize) = (16, 64);
+    d.par_chunks_mut(n * TILE.0).enumerate().for_each_init(
+        || vec![0u32; n * TILE.0],
+        |counts, (t, rows)| {
+            let top = t * TILE.0;
+            for (i, c) in counts.chunks_mut(n).enumerate().take(rows.len() / n) {
+                shared.count(top + i, top, &mut c[top..]);
             }
-        }
-        drop(all);
-        let of_bits = |i: usize| &bits[i * words..(i + 1) * words];
-        d.par_chunks_mut(n).enumerate().for_each(|(i, row)| {
-            for j in i + 1..n {
-                row[j] = jaccard(common_ones(of_bits(i), of_bits(j)), of[i].len(), of[j].len());
-            }
-        });
-    } else {
-        let mut lists_of: Vec<Vec<u32>> = vec![Vec::new(); n];
-        for (h, l) in lists.iter().enumerate() {
-            for x in &all[l.0..l.1] {
-                lists_of[x.1 as usize].push(h as u32);
-            }
-        }
-        d.par_chunks_mut(n).enumerate().for_each_init(
-            || vec![0u32; n],
-            |shared, (i, row)| {
-                shared.fill(0);
-                for &h in &lists_of[i] {
-                    let l = lists[h as usize];
-                    for x in &all[l.0..l.1] {
-                        shared[x.1 as usize] += 1;
+            for left in (top..n).step_by(TILE.1) {
+                for (i, (row, c)) in rows.chunks_mut(n).zip(counts.chunks(n)).enumerate().map(|(i, x)| (top + i, x)) {
+                    for j in left.max(i + 1)..(left + TILE.1).min(n) {
+                        row[j] = shared.distance(i, j, c[j]);
                     }
                 }
-                for j in i + 1..n {
-                    row[j] = jaccard(shared[j] as usize, of[i].len(), of[j].len());
+            }
+        },
+    );
+    // the lower half
+    const SIDE: usize = 64;
+    for top in (0..n).step_by(SIDE) {
+        for left in (top..n).step_by(SIDE) {
+            for i in top..(top + SIDE).min(n) {
+                for j in left.max(i + 1)..(left + SIDE).min(n) {
+                    d[j * n + i] = d[i * n + j];
                 }
-            },
-        );
-    }
-    for i in 0..n {
-        for j in i + 1..n {
-            d[j * n + i] = d[i * n + j];
+            }
         }
     }
     d
 }
 
-/// Leaf order of an average-linkage tree over `ids` (indices into `sk`), via the
-/// nearest-neighbour-chain algorithm on a full distance matrix.
-fn upgma_order(ids: &[usize], sk: &[Sketch]) -> Vec<usize> {
-    let n = ids.len();
+/// Leaf order of an average-linkage tree over `n` leaves whose distances are the square matrix `d`,
+/// via the nearest-neighbour-chain algorithm. At each merge the two subtrees are turned so that
+/// their closest ends meet, by `between`: the distance of two leaves (`d` is overwritten).
+fn leaf_order(mut d: Vec<f32>, n: usize, between: impl Fn(usize, usize) -> f32) -> Vec<usize> {
     if n <= 2 {
-        return ids.to_vec();
+        return (0..n).collect();
     }
-    let mut d = distances(ids, sk);
-    let d0 = d.clone(); // leaf-to-leaf distances (d is overwritten by the linkage updates)
     // tree nodes: 0..n leaves, n.. internal: (left, right, flip left, flip right)
     let mut children: Vec<(usize, usize, bool, bool)> = Vec::with_capacity(n - 1);
     // first and last leaf of each node's (oriented) leaf sequence
     let mut ends: Vec<(usize, usize)> = (0..n).map(|i| (i, i)).collect();
+    // the matrix has a row for each of `m` clusters, some of which were merged into others
+    let mut m = n;
     let mut node_of: Vec<usize> = (0..n).collect();
     let mut size = vec![1f32; n];
     let mut active = vec![true; n];
     let mut n_active = n;
     let mut chain: Vec<usize> = Vec::new();
     while n_active > 1 {
+        if n_active <= m / 2 && m > 64 {
+            // Close the gaps in the matrix: what is left to read of it is smaller and closer
+            // together. Nothing moves to a place that is yet to be read.
+            let live: Vec<usize> = (0..m).filter(|&i| active[i]).collect();
+            for (r, &i) in live.iter().enumerate() {
+                for (c, &j) in live.iter().enumerate() {
+                    d[r * live.len() + c] = d[i * m + j];
+                }
+            }
+            m = live.len();
+            d.truncate(m * m);
+            chain.iter_mut().for_each(|x| *x = live.binary_search(x).unwrap());
+            node_of = live.iter().map(|&i| node_of[i]).collect();
+            size = live.iter().map(|&i| size[i]).collect();
+            active = vec![true; m];
+        }
         if chain.is_empty() {
             chain.push(active.iter().position(|&x| x).unwrap());
         }
@@ -432,13 +508,10 @@ fn upgma_order(ids: &[usize], sk: &[Sketch]) -> Vec<usize> {
         let prev = if chain.len() >= 2 { Some(chain[chain.len() - 2]) } else { None };
         let mut best = usize::MAX;
         let mut bd = f32::INFINITY;
-        for j in 0..n {
-            if j != a && active[j] {
-                let x = d[a * n + j];
-                if x < bd || (x == bd && Some(j) == prev) {
-                    bd = x;
-                    best = j;
-                }
+        for (j, &x) in d[a * m..(a + 1) * m].iter().enumerate() {
+            if x <= bd && j != a && active[j] && (x < bd || Some(j) == prev) {
+                bd = x;
+                best = j;
             }
         }
         if Some(best) == prev {
@@ -446,21 +519,18 @@ fn upgma_order(ids: &[usize], sk: &[Sketch]) -> Vec<usize> {
             chain.pop();
             let b = best;
             let (sa, sb) = (size[a], size[b]);
-            for j in 0..n {
-                if active[j] && j != a && j != b {
-                    let x = (sa * d[a * n + j] + sb * d[b * n + j]) / (sa + sb);
-                    d[a * n + j] = x;
-                    d[j * n + a] = x;
-                }
-            }
+            let row: Vec<f32> = (0..m).map(|j| (sa * d[a * m + j] + sb * d[b * m + j]) / (sa + sb)).collect();
+            d[a * m..(a + 1) * m].copy_from_slice(&row);
+            // one place in each row, all far apart in memory
+            d.par_chunks_mut(m).zip(&row).with_min_len(2048).for_each(|(r, &x)| r[a] = x);
             active[b] = false;
             n_active -= 1;
             size[a] = sa + sb;
             // orient the two subtrees so that the leaves meeting at the junction are closest
             let (na, nb) = (node_of[a], node_of[b]);
             let ((fa, la), (fb, lb)) = (ends[na], ends[nb]);
-            let opts = [(false, false, la, fb), (true, false, fa, fb), (false, true, la, lb), (true, true, fa, lb)];
-            let &(ra, rb, _, _) = opts.iter().min_by(|x, y| d0[x.2 * n + x.3].total_cmp(&d0[y.2 * n + y.3])).unwrap();
+            let opts = [(false, false, la, fb), (true, false, fa, fb), (false, true, la, lb), (true, true, fa, lb)].map(|(ra, rb, x, y)| (ra, rb, between(x, y)));
+            let &(ra, rb, _) = opts.iter().min_by(|x, y| x.2.total_cmp(&y.2)).unwrap();
             let first = if ra { la } else { fa };
             let last = if rb { fb } else { lb };
             children.push((na, nb, ra, rb));
@@ -476,7 +546,7 @@ fn upgma_order(ids: &[usize], sk: &[Sketch]) -> Vec<usize> {
     let mut stack = vec![(root, false)];
     while let Some((x, rv)) = stack.pop() {
         if x < n {
-            out.push(ids[x]);
+            out.push(x);
         } else {
             let (l, r, ra, rb) = children[x - n];
             if !rv {
@@ -491,6 +561,16 @@ fn upgma_order(ids: &[usize], sk: &[Sketch]) -> Vec<usize> {
     out
 }
 
+/// `ids` (indices into `sk`) in the leaf order of one tree of them all.
+fn one_tree(ids: &[usize], sk: &[Sketch]) -> Vec<usize> {
+    if ids.len() <= 2 {
+        return ids.to_vec();
+    }
+    let scaled = coarsest(ids, sk);
+    let order = leaf_order(distances(ids, sk), ids.len(), |x, y| distance_at(&sk[ids[x]], &sk[ids[y]], scaled));
+    order.into_iter().map(|x| ids[x]).collect()
+}
+
 /// Order `ids` (indices into `sk`) so that close relatives are adjacent. Fails if an id is not
 /// one of `sk`, or the parameters do not pass [`OrderParams::check`].
 pub fn order_cluster(ids: &[usize], sk: &[Sketch], p: &OrderParams) -> Result<Vec<usize>> {
@@ -498,61 +578,121 @@ pub fn order_cluster(ids: &[usize], sk: &[Sketch], p: &OrderParams) -> Result<Ve
     if let Some(&i) = ids.iter().find(|&&i| i >= sk.len()) {
         bail!("genome {i} has no sketch ({} sketches)", sk.len());
     }
-    Ok(cluster(ids, sk, p))
+    Ok(cluster(ids, sk, p.leaf_max, 0))
 }
 
-/// How often one call may set a small group aside before it splits in the middle.
-const MAX_PEELS: usize = 32;
+/// How often a group that stays too large for one tree is divided around another backbone.
+const MAX_DEPTH: usize = 8;
 
-fn cluster(ids: &[usize], sk: &[Sketch], p: &OrderParams) -> Vec<usize> {
-    // Groups set aside on either side of `rest`, outermost first. Genomes far from all others
-    // split off a few at a time: a call each would make the recursion as deep as the species is
-    // large, so they are peeled in this loop, and after MAX_PEELS of them the rest is halved.
-    let (mut front, mut back): (Vec<Vec<usize>>, Vec<Vec<usize>>) = (Vec::new(), Vec::new());
-    let mut rest = ids.to_vec();
-    let middle = loop {
-        if rest.len() <= p.leaf_max.max(1) {
-            break upgma_order(&rest, sk);
+/// One tree of at most `leaf_max` genomes. Of more genomes, a tree of a backbone: those most
+/// different from each other. Every other genome goes to the nearest of the backbone, and the
+/// genomes around each are ordered in the same way.
+fn cluster(ids: &[usize], sk: &[Sketch], leaf_max: usize, depth: usize) -> Vec<usize> {
+    if ids.len() <= leaf_max {
+        return one_tree(ids, sk);
+    }
+    let mut around = backbone(ids, sk, leaf_max.max(2));
+    if around.len() == 1 {
+        return ids.to_vec(); // no differences between any
+    }
+    let middle: Vec<usize> = around.iter().map(|g| g[0].0).collect();
+    let place: std::collections::HashMap<usize, usize> = middle.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for i in one_tree(&middle, sk) {
+        let mut g = std::mem::take(&mut around[place[&i]]);
+        if g.len() > leaf_max && depth == MAX_DEPTH {
+            // genomes far from each other and all others, which split off a few at a time
+            g.sort_by(|x, y| x.1.total_cmp(&y.1));
+            groups.extend(g.chunks(leaf_max).map(|c| c.iter().map(|x| x.0).collect()));
+        } else {
+            groups.push(g.into_iter().map(|x| x.0).collect());
         }
-        // bisection around two distant pivots
-        let from = |g: usize| -> Vec<f32> { rest.par_iter().with_min_len(256).map(|&x| distance(&sk[g], &sk[x])).collect() };
-        let far = |d: &[f32]| -> usize { rest[(0..d.len()).max_by(|&x, &y| d[x].total_cmp(&d[y])).unwrap()] };
-        let b = far(&from(rest[0]));
-        let db = from(b);
-        let c = far(&db);
-        let dc = from(c);
-        let (mut left, mut right): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
-        for (i, &x) in rest.iter().enumerate() {
-            if db[i] <= dc[i] {
-                left.push(x);
-            } else {
-                right.push(x);
+    }
+    join(in_rounds(&groups, leaf_max, |g| cluster(g, sk, leaf_max, depth + 1)), sk)
+}
+
+/// Up to `n` of the genomes `ids`, each the one farthest from all taken before it, and with each
+/// the genomes it is the nearest to, with their distances; it is the first of them itself. Ends
+/// early when no genome differs from the nearest taken.
+fn backbone(ids: &[usize], sk: &[Sketch], n: usize) -> Vec<Vec<(usize, f32)>> {
+    let shared = Shared::new(ids, sk);
+    // for each genome, the distance to the nearest taken, and which of the taken that is
+    let mut near: Vec<(f32, u32)> = vec![(f32::INFINITY, 0); ids.len()];
+    let mut taken = vec![0];
+    let piece = ids.len().div_ceil(4 * rayon::current_num_threads()).max(1000);
+    loop {
+        let (new, k) = (taken[taken.len() - 1], taken.len() as u32 - 1);
+        let compare = |counts: &mut Vec<u32>, (p, near): (usize, &mut [(f32, u32)])| {
+            let first = p * piece;
+            counts.resize(near.len(), 0);
+            shared.count(new, first, counts);
+            let mut farthest = (0f32, 0);
+            for (i, (x, &c)) in near.iter_mut().zip(counts.iter()).enumerate() {
+                let d = if first + i == new { 0.0 } else { shared.distance(new, first + i, c) };
+                if d < x.0 {
+                    *x = (d, k);
+                }
+                if x.0 > farthest.0 {
+                    farthest = (x.0, first + i);
+                }
+            }
+            farthest
+        };
+        // the first in the list among equals, whatever the number of threads
+        let farther = |x: (f32, usize), y: (f32, usize)| if y.0 > x.0 || (y.0 == x.0 && y.1 < x.1) { y } else { x };
+        let next = near.par_chunks_mut(piece).enumerate().map_init(Vec::new, compare).reduce(|| (0.0, 0), farther);
+        if next.0 <= 0.0 || taken.len() >= n {
+            break;
+        }
+        taken.push(next.1);
+    }
+    let mut around: Vec<Vec<(usize, f32)>> = taken.iter().map(|&i| vec![(ids[i], 0.0)]).collect();
+    for (i, &(d, k)) in near.iter().enumerate() {
+        if i != taken[k as usize] {
+            around[k as usize].push((ids[i], d));
+        }
+    }
+    around
+}
+
+/// Sequences one after the other, each turned so that its nearer end follows the one before.
+fn join(groups: Vec<Vec<usize>>, sk: &[Sketch]) -> Vec<usize> {
+    let mut groups: Vec<Vec<usize>> = groups.into_iter().filter(|g| !g.is_empty()).collect();
+    if let [a, b, ..] = &mut groups[..] {
+        let to_b = |x: usize| [b[0], b[b.len() - 1]].map(|y| distance(&sk[x], &sk[y])).into_iter().fold(f32::INFINITY, f32::min);
+        if to_b(a[0]) < to_b(a[a.len() - 1]) {
+            a.reverse();
+        }
+    }
+    let mut out: Vec<usize> = Vec::with_capacity(groups.iter().map(Vec::len).sum());
+    for mut g in groups {
+        if let Some(&last) = out.last() {
+            if g.len() > 1 && distance(&sk[last], &sk[g[g.len() - 1]]) < distance(&sk[last], &sk[g[0]]) {
+                g.reverse();
             }
         }
-        let small = left.len().min(right.len());
-        if small == 0 || (front.len() + back.len() >= MAX_PEELS && small * 16 < rest.len()) {
-            // all equidistant (e.g. identical sketches), or outliers without end: split in half
-            let mut at: Vec<usize> = (0..rest.len()).collect();
-            at.sort_by(|&x, &y| (db[x] - dc[x]).total_cmp(&(db[y] - dc[y])));
-            let all: Vec<usize> = at.into_iter().map(|i| rest[i]).collect();
-            (left, right) = (all[..all.len() / 2].to_vec(), all[all.len() / 2..].to_vec());
-        } else if small * 16 < rest.len() {
-            if left.len() < right.len() {
-                front.push(cluster(&left, sk, p));
-                rest = right;
-            } else {
-                back.push(cluster(&right, sk, p));
-                rest = left;
-            }
-            continue;
-        }
-        let (mut l, r) = rayon::join(|| cluster(&left, sk, p), || cluster(&right, sk, p));
-        l.extend(r);
-        break l;
-    };
-    let mut out: Vec<usize> = front.into_iter().flatten().collect();
-    out.extend(middle);
-    out.extend(back.into_iter().rev().flatten());
+        out.append(&mut g);
+    }
+    out
+}
+
+/// `f` of every group, in parallel, but only as many at once as have distance matrices of about
+/// 4 GB together, or one group with a larger one.
+fn in_rounds(groups: &[Vec<usize>], leaf_max: usize, f: impl Fn(&[usize]) -> Vec<usize> + Sync) -> Vec<Vec<usize>> {
+    const ROOM: u64 = 4_000_000_000;
+    let mut out = Vec::with_capacity(groups.len());
+    while out.len() < groups.len() {
+        let rest = &groups[out.len()..];
+        let mut room = ROOM;
+        let fits = rest.iter().take_while(|g| {
+            let need = if g.len() > leaf_max { ROOM } else { 4 * (g.len() as u64).pow(2) };
+            let ok = need <= room;
+            room = room.saturating_sub(need);
+            ok
+        });
+        let n = fits.count().max(1);
+        out.par_extend(rest[..n].par_iter().map(|g| f(g)));
+    }
     out
 }
 
@@ -620,7 +760,80 @@ pub fn newick_leaves(nwk: &[u8]) -> Vec<String> {
 /// Order the genomes of each group (e.g. species). `groups` lists indices into `sk`; returns
 /// the ordered indices of each group.
 pub fn order_groups(groups: &[Vec<usize>], sk: &[Sketch], p: &OrderParams) -> Result<Vec<Vec<usize>>> {
-    groups.par_iter().map(|g| if g.len() < 3 { Ok(g.clone()) } else { order_cluster(g, sk, p) }).collect()
+    p.check()?;
+    if let Some(&i) = groups.iter().flatten().find(|&&i| i >= sk.len()) {
+        bail!("genome {i} has no sketch ({} sketches)", sk.len());
+    }
+    Ok(in_rounds(groups, p.leaf_max, |g| cluster(g, sk, p.leaf_max, 0)))
+}
+
+/// Up to this many species stand for a genus (or any lineage for the one above it).
+const STAND_INS: usize = 8;
+
+/// Order lineages (names separated by `;`, the highest first) so that relatives are adjacent,
+/// given the sketch of a genome of each: indices into `lineages`.
+///
+/// What a lineage holds stays together at every level. The lineages directly below another
+/// (species of a genus, genera of a family, whatever the levels are) are ordered by a tree of
+/// their own, from the mean distances between genomes of theirs.
+pub fn order_lineages(lineages: &[&str], sk: &[Sketch], p: &OrderParams) -> Result<Vec<usize>> {
+    p.check()?;
+    if lineages.len() != sk.len() {
+        bail!("{} lineages, but {} sketches", lineages.len(), sk.len());
+    }
+    let names: Vec<Vec<&str>> = lineages.iter().map(|l| l.split(';').map(str::trim).collect()).collect();
+    let mut all: Vec<usize> = (0..lineages.len()).collect();
+    all.sort_by(|&x, &y| names[x].cmp(&names[y]).then(x.cmp(&y)));
+    Ok(below(&all, 0, &names, sk, p.leaf_max))
+}
+
+/// Order lineages that have their first `level` names in common. `members` is sorted by name.
+fn below(members: &[usize], mut level: usize, names: &[Vec<&str>], sk: &[Sketch], leaf_max: usize) -> Vec<usize> {
+    let (Some(&first), Some(&last)) = (members.first(), members.last()) else { return Vec::new() };
+    if members.len() == 1 {
+        return members.to_vec();
+    }
+    // the first level at which they differ: sorted, so all do what the first and last do
+    while names[first].get(level).is_some() && names[first].get(level) == names[last].get(level) {
+        level += 1;
+    }
+    // a lineage that ends here is one of its own
+    let parts: Vec<&[usize]> = members.chunk_by(|&x, &y| names[x].get(level).is_some() && names[x].get(level) == names[y].get(level)).collect();
+    // small ones side by side, large ones, with large matrices, one after the other
+    let order = |m: &&[usize]| below(m, level + 1, names, sk, leaf_max);
+    const LARGE: usize = 4000;
+    let mut inside: Vec<Vec<usize>> = parts.par_iter().map(|m| if m.len() < LARGE { order(m) } else { Vec::new() }).collect();
+    for (m, o) in parts.iter().zip(&mut inside).filter(|x| x.0.len() >= LARGE) {
+        *o = order(m);
+    }
+    let n = inside.len();
+    let order = if n > leaf_max {
+        let one: Vec<usize> = inside.iter().map(|m| m[m.len() / 2]).collect();
+        let place: std::collections::HashMap<usize, usize> = one.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+        cluster(&one, sk, leaf_max, 0).into_iter().map(|i| place[&i]).collect()
+    } else if n > 2 {
+        // evenly spaced ones of each stand for it
+        let each = (leaf_max / n).clamp(1, STAND_INS);
+        let mut ids = Vec::new();
+        let ranges: Vec<std::ops::Range<usize>> = inside
+            .iter()
+            .map(|m| {
+                let (from, k) = (ids.len(), m.len().min(each));
+                ids.extend((0..k).map(|i| m[(2 * i + 1) * m.len() / (2 * k)]));
+                from..ids.len()
+            })
+            .collect();
+        let of_ids = distances(&ids, sk);
+        let mean = |x: &std::ops::Range<usize>, y: &std::ops::Range<usize>| {
+            x.clone().flat_map(|i| &of_ids[i * ids.len()..][y.clone()]).sum::<f32>() / (x.len() * y.len()) as f32
+        };
+        let d: Vec<f32> = ranges.iter().flat_map(|x| ranges.iter().map(move |y| (x, y))).map(|(x, y)| if x == y { 0.0 } else { mean(x, y) }).collect();
+        let d0 = d.clone();
+        leaf_order(d, n, |x, y| d0[x * n + y])
+    } else {
+        (0..n).collect()
+    };
+    join(order.into_iter().map(|k| std::mem::take(&mut inside[k])).collect(), sk)
 }
 
 #[cfg(test)]
@@ -643,8 +856,8 @@ mod tests {
         v
     }
 
-    /// Third review, B64: genomes with nothing in common split off one at a time, which must
-    /// neither recurse as deep as there are genomes nor take quadratic time.
+    /// Third review, B64: genomes with nothing in common stay together around one of the backbone,
+    /// which must neither recurse as deep as there are genomes nor take quadratic time.
     #[test]
     fn unrelated_genomes_do_not_recurse_deeply() {
         let mut seed = 11u64;
@@ -797,6 +1010,154 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Sketches of `n` genomes: families of relatives, some of them the same.
+    fn families(n: usize, seed: &mut u64) -> Vec<Sketch> {
+        let roots: Vec<Vec<u64>> = (0..n.div_ceil(40)).map(|_| (0..60).map(|_| rng(seed) % 5000).collect()).collect();
+        (0..n)
+            .map(|_| {
+                let root = &roots[(rng(seed) % roots.len() as u64) as usize];
+                let own = rng(seed) % 12;
+                let h: std::collections::BTreeSet<u64> = root[own as usize..].iter().copied().chain((0..own / 2).map(|_| rng(seed) % 5000)).collect();
+                Sketch { hashes: h.into_iter().collect(), scaled: 1 }
+            })
+            .collect()
+    }
+
+    /// The backbone by its definition, whatever the number of threads.
+    #[test]
+    fn backbone_is_the_farthest_genomes() {
+        let mut seed = 31u64;
+        let sk = families(2500, &mut seed);
+        let ids: Vec<usize> = (0..sk.len()).rev().collect();
+        let n = 60;
+        let d = |x: usize, y: usize| if x == y { 0.0 } else { distance(&sk[x], &sk[y]) };
+        let mut want: Vec<Vec<(usize, f32)>> = vec![vec![(ids[0], 0.0)]];
+        let mut near: Vec<(f32, usize)> = ids.iter().map(|&i| (d(ids[0], i), 0)).collect();
+        while want.len() < n {
+            let far = (0..ids.len()).fold(0, |a, i| if near[i].0 > near[a].0 { i } else { a });
+            for (x, &i) in near.iter_mut().zip(&ids) {
+                if d(ids[far], i) < x.0 {
+                    *x = (d(ids[far], i), want.len());
+                }
+            }
+            want.push(vec![(ids[far], 0.0)]);
+        }
+        for (&(x, k), &i) in near.iter().zip(&ids) {
+            if want[k][0].0 != i {
+                want[k].push((i, x));
+            }
+        }
+        for threads in [1, 7] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let got = pool.install(|| backbone(&ids, &sk, n));
+            assert!(got == want, "{threads} threads");
+        }
+        // it ends when all others are like one of those taken
+        let same = vec![sk[0].clone(), sk[1].clone(), sk[0].clone(), sk[1].clone()];
+        assert_eq!(backbone(&[0, 1, 2, 3], &same, 4), [[(0, 0.0), (2, 0.0)], [(1, 0.0), (3, 0.0)]]);
+        assert_eq!(cluster(&[2, 0], &same, 1, 0), [2, 0]);
+    }
+
+    /// Every cluster that average linkage by its definition makes is in one piece in the order,
+    /// also after the matrix was made smaller on the way.
+    #[test]
+    fn leaves_of_average_linkage() {
+        let mut seed = 7u64;
+        for n in [3usize, 65, 200] {
+            let points: Vec<(f32, f32)> = (0..n).map(|_| ((rng(&mut seed) % 100_000) as f32, (rng(&mut seed) % 100_000) as f32)).collect();
+            let between = |i: usize, j: usize| ((points[i].0 - points[j].0).powi(2) + (points[i].1 - points[j].1).powi(2)).sqrt();
+            let d: Vec<f32> = (0..n * n).map(|x| between(x / n, x % n)).collect();
+            let order = leaf_order(d, n, between);
+            let mut at = vec![usize::MAX; n];
+            order.iter().enumerate().for_each(|(k, &i)| at[i] = k);
+            assert!(order.len() == n && !at.contains(&usize::MAX));
+            let mut clusters: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+            while clusters.len() > 1 {
+                let mean = |x: &[usize], y: &[usize]| x.iter().flat_map(|&i| y.iter().map(move |&j| between(i, j) as f64)).sum::<f64>() / (x.len() * y.len()) as f64;
+                let pairs = (0..clusters.len()).flat_map(|x| (0..x).map(move |y| (y, x)));
+                let (x, y) = pairs.min_by(|a, b| mean(&clusters[a.0], &clusters[a.1]).total_cmp(&mean(&clusters[b.0], &clusters[b.1]))).unwrap();
+                let merged = clusters.remove(y);
+                clusters[x].extend(merged);
+                let places = clusters[x].iter().map(|&i| at[i]);
+                assert_eq!(places.clone().max().unwrap() - places.min().unwrap() + 1, clusters[x].len(), "of {n}");
+            }
+        }
+    }
+
+    /// A group with more genomes than fit one tree keeps families together, over several levels.
+    #[test]
+    fn large_groups_keep_relatives_together() {
+        let mut seed = 43u64;
+        // twelve strangers, and 100 relatives of each, a third of them like another
+        let roots: Vec<Vec<u64>> = (0..12).map(|_| (0..200).map(|_| rng(&mut seed)).collect()).collect();
+        let sk: Vec<Sketch> = (0..1200usize)
+            .map(|i| {
+                let h: std::collections::BTreeSet<u64> = roots[i % 12][(i / 12) % 67..].iter().copied().collect();
+                Sketch { hashes: h.into_iter().collect(), scaled: 1 }
+            })
+            .collect();
+        let ids: Vec<usize> = (0..sk.len()).collect();
+        for leaf_max in [13, 50, 5000] {
+            let o = order_cluster(&ids, &sk, &OrderParams { leaf_max, ..Default::default() }).unwrap();
+            assert_eq!(o.iter().copied().collect::<std::collections::BTreeSet<_>>().len(), ids.len());
+            assert_eq!(o.windows(2).filter(|w| w[0] % 12 != w[1] % 12).count(), 11, "at most {leaf_max} in a tree");
+        }
+    }
+
+    #[test]
+    fn lineages_level_by_level() {
+        let mut seed = 59u64;
+        let pool: Vec<u64> = (0..4000).map(|_| rng(&mut seed)).collect();
+        // a genome as a window of the pool: the nearer two windows, the more they share
+        let at = |x: usize| {
+            let mut h = pool[x..x + 300].to_vec();
+            h.sort_unstable();
+            Sketch { hashes: h, scaled: 1 }
+        };
+        let order = |l: &[(&str, usize)], leaf_max: usize| -> Vec<usize> {
+            let (names, sk): (Vec<&str>, Vec<Sketch>) = l.iter().map(|x| (x.0, at(x.1))).unzip();
+            order_lineages(&names, &sk, &OrderParams { leaf_max, ..Default::default() }).unwrap()
+        };
+        let either = |o: Vec<usize>, want: &[usize]| {
+            let back: Vec<usize> = want.iter().rev().copied().collect();
+            assert!(o == want || o == back, "{o:?}, not {want:?}");
+        };
+        // by similarity, not by name
+        either(order(&[("G;a", 0), ("G;b", 200), ("G;c", 100), ("G;d", 300)], 100), &[0, 2, 1, 3]);
+        // genera stay whole, though F;c lies between the species of B, and turn towards each other
+        either(order(&[("B;a", 300), ("B;b", 700), ("F;c", 500), ("F;d", 800), ("A;e", 0), ("A;f", 100)], 100), &[4, 5, 0, 1, 3, 2]);
+        // lineages that end early, the same one twice, and none at all
+        let mixed = [("", 0), ("G", 300), ("G;s", 350), ("G;t;u", 1000), ("G;s", 360), ("", 10), ("G;t;v", 1100)];
+        for leaf_max in [2, 100] {
+            let mut o = order(&mixed, leaf_max);
+            let place = |i: usize| o.iter().position(|&x| x == i).unwrap();
+            assert_eq!(place(2).abs_diff(place(4)), 1);
+            assert_eq!(place(3).abs_diff(place(6)), 1);
+            o.sort_unstable();
+            assert_eq!(o, [0, 1, 2, 3, 4, 5, 6]);
+        }
+        // more species in a genus than a tree may have
+        let many: Vec<(String, usize)> = (0..60).map(|i| (format!("G;{}", (i * 37) % 60), i * 60)).collect();
+        let many: Vec<(&str, usize)> = many.iter().map(|x| (x.0.as_str(), x.1)).collect();
+        either(order(&many, 100), &(0..60).collect::<Vec<_>>());
+        let mut o = order(&many, 20);
+        assert!(o.windows(2).filter(|w| w[0].abs_diff(w[1]) < 5).count() >= 50, "{o:?}");
+        o.sort_unstable();
+        assert_eq!(o, (0..60).collect::<Vec<_>>());
+        assert_eq!(order(&[], 100), [0usize; 0]);
+        assert!(order_lineages(&["a"], &[], &OrderParams::default()).is_err());
+    }
+
+    /// Groups come back in their order, however few fit in memory together.
+    #[test]
+    fn groups_in_rounds() {
+        let groups: Vec<Vec<usize>> = (0..50).map(|i| vec![i; 1 + i % 7]).collect();
+        for leaf_max in [3, 100] {
+            assert_eq!(in_rounds(&groups, leaf_max, |g| g.to_vec()), groups);
+        }
+        assert_eq!(in_rounds(&[], 3, |g| g.to_vec()), [[0usize; 0]; 0]);
     }
 
     #[test]

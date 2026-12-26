@@ -436,8 +436,8 @@ Logs are in `bench/m5/`. The input is the R232 genome table with GTDB genome siz
   The planner places each species at its first listed genome, so pooled packs hold phylogenetic neighbours rather than
   alphabetical genera.
 * **Genomes within a species** are written in leaf order of an average-linkage tree on MinHash distances
-  (k = 21, 1,000-hash bottom sketches, canonical k-mers; FracMinHash since §32). Species with more than 1,500 genomes are first split by recursive
-  bisection around two distant pivots. At each merge the two subtrees are flipped so the closest leaves meet.
+  (k = 21, 1,000-hash bottom sketches, canonical k-mers; FracMinHash since §32). Species with more than 1,500 genomes were first split by recursive
+  bisection around two distant pivots (until §35). At each merge the two subtrees are flipped so the closest leaves meet.
   `--min-group-bases` (`--min-species-bases` until §31) limits sketching to species that will be split across packs, where ordering matters.
 
 | Test | accession order | MinHash order | PhyloPack order |
@@ -2380,3 +2380,75 @@ first, and lead their pack: they need no other pack to be decoded. Genomes large
 It gains from the second pack on, so there is no other threshold. It is off by default: in R232 the 105 species with two packs or
 more take 4.9 GB of 135.9 GB, so little is gained there, reading their genomes takes twice as long, and a damaged reference
 pack loses a whole group instead of one pack.
+
+## 35. One tree per species, a backbone for the largest, and species ordered level by level (2026-12-25)
+
+`order` divided species of more than 1,500 genomes around pairs of distant genomes before it made trees, and left the order of
+species to a tree given with `--tree`, or else to the alphabet. Tests of other ways gave three changes.
+
+**One tree up to 50,000 genomes** (`--leaf-max`, 1,500 before), cut into packs along its leaves. No order tried was clearly better:
+
+| Archive | 7,759 *E. coli* | 7,759 *M. tuberculosis* | 36,408 *E. coli* |
+|---|---|---|---|
+| one average-linkage tree | 176.0 MB | 40.6 MB | 629.8 MB |
+| PhyloPack (neighbour joining) | 175.9 MB | 40.1 MB | |
+| divided at 1,500 genomes | 187.0 MB | 41.4 MB | |
+| packs filled outwards from a representative | 192.5 MB | 41.0 MB | |
+| order of the accessions | 273.4 MB | 43.3 MB | |
+
+**A backbone above that.** The backbone is `leaf_max` genomes, each the farthest from those taken before it. It gets a tree. Every
+other genome goes to the nearest of the backbone, and the genomes around each are ordered in the same way, at most eight levels
+deep: the genomes most different from each other leave uneven groups (5,644 of 7,759 *M. tuberculosis* around one of 129), which
+are divided again. Each group is turned so that its nearer end follows the one before. With a random backbone the archives were 1 to 3% larger.
+
+| Backbone, as `order` makes it | 7,759 *E. coli* | 7,759 *M. tuberculosis* | 36,408 *E. coli* |
+|---|---|---|---|
+| all: one tree | 176.0 MB | 40.6 MB | 629.8 MB |
+| 1 in 15 | | 40.7 MB | 631.4 MB |
+| 1 in 60 | 176.8 MB | 40.8 MB | 639.5 MB |
+
+A group above the limit: the 139,599 Enterobacteriaceae of R232 (712 Gbp), given without taxonomy, so that `order` sees one group.
+
+| Backbone | Archive | Ordering, 80 threads | Memory |
+|---|---|---|---|
+| all: one tree | 3,118.3 MB | 428 s | 87.5 GB |
+| **50,000, the default** | 3,128.5 MB (+0.3%) | 618 s | 20.8 GB |
+| 10,000 | 3,134.0 MB (+0.5%) | 144 s | 20.6 GB |
+
+The backbone saves memory, not time: choosing 50,000 genomes compares each with all others, which took 553 s of the 618. A backbone of 10,000
+is four times as fast for 0.2% more, so `--leaf-max 10000` is the way to order a million genomes sooner. These genomes are of
+many species; one species of this size has not been tested.
+
+With `--shared-reference` the order matters less: 339.9 MB for one tree of the 36,408, 339.8 MB for a backbone of the most different
+1 in 15 (made by the prototype), and 348.0 MB for a random one of 1 in 60.
+
+A backbone has to hold the species of a mixed group. Without taxonomy, in packs of 250 Mbp, 1 genome in 5 gives 702.7 MB for the
+Campylobacterales (702.3 MB with one tree) and 2,263 MB for the Rhodobacterales (2,234 MB), whose 7,811 genomes are of 3,232 species.
+
+**Species level by level**, where no tree is given (`order::order_lineages`). One genome of each species is sketched, the one of
+middle size. The species of a genus get a tree from their distances, the genera of a family one from the mean distances between up
+to eight species of each, and so on for whatever levels the lineages have. No rank has to be chosen, the trees are small (the most
+siblings in R232 are the 2,311 species of *Streptomyces*), and every taxon stays in one piece, which one tree over a whole order
+does not give: it cut the 137 genera of the Campylobacterales into 214 pieces.
+
+| Order of the species, one tree within each | 14,392 Campylobacterales | 7,811 Rhodobacterales |
+|---|---|---|
+| alphabet | 691.2 MB | 2,299.6 MB |
+| one tree of all genomes of a genus | 668.8 MB | 2,227.7 MB |
+| of a family | 667.6 MB | 2,214.7 MB |
+| of the order | 667.8 MB | 2,213.0 MB |
+| **level by level** | **667.3 MB** | **2,209.9 MB** |
+| GTDB's tree | 668.9 MB | 2,204.7 MB |
+
+The genome that stands for a species matters little: the largest gives 668.0 and 2,208.8 MB, that of the upper quartile 669.1 and
+2,209.1 MB.
+
+**Time and memory.** The 36,408 *E. coli* genomes take 37 s to order after sketching, on 48 threads, and 7.8 GB in all, for the same order that took
+535 s (44 threads, with another run beside it) and 12.6 GB. Distances between leaves are computed again from the sketches when a branch is turned, in place of a second
+matrix. The matrix is closed up each time half of its rows have been merged. Bit sets hold only hashes that more than 1 genome
+in 16 has, and the index the others, which are many and rare. The backbone uses the same two. Groups are ordered at the same time only while
+their matrices take about 4 GB together.
+
+All of R232 without a tree (901,341 genomes, `--min-group-bases 2000000000`, 64 threads) took 67 minutes and 10 GB: 65 minutes to read and
+sketch 479,427 genomes over NFS, 199,818 of them only to place their species, and 78 s to order. Each of the 199,923 species, and every
+genus, family, order, class and phylum, is in one piece. An archive has not been built from this order.

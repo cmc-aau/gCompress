@@ -84,7 +84,7 @@ Headers, lengths and sequence are stored in separate streams, as in NAF and Heca
 >
 > Szewczyk K, Rahmann S (2026). Hecate: A Modular Genomic Compressor. *arXiv* 2603.15390. <https://arxiv.org/abs/2603.15390>
 
-`gcompress order` puts similar genomes of a species next to each other. It estimates their similarity from FracMinHash
+`gcompress order` puts similar genomes, and similar species, next to each other. It estimates their similarity from FracMinHash
 sketches, and makes and compares them in the way skani does, hashing several parts of a genome side by side on each core:
 
 > Irber L, *et al.* (2022). Lightweight compositional analysis of metagenomes with FracMinHash and minimum metagenome covers.

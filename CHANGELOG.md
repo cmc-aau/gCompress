@@ -56,8 +56,12 @@ No version has been released yet. Until one is, the archive format may change wi
   gone.
 - `order` compares genomes by FracMinHash sketches, which keep one in 1,000 of a genome's k-mers, instead of the 1,000
   smallest hashes of each. `--scaled` sets the share and replaces `--sketch`. The order it writes is another one, and large
-  species are ordered many times faster. Archives keep about the same size: up to 0.8% smaller where a species has one
-  tree (`--leaf-max` above its number of genomes), and between 0.1% smaller and 1.3% larger where it is split.
+  species are ordered many times faster.
+- `order` orders species too, not only the genomes within them: the species of each genus by similarity, the genera of each
+  family, and so on, from one genome of each species. That takes the place of the alphabet when no `--tree` is given, and
+  makes an archive of many species about 4% smaller.
+- `order` makes one tree of up to 50,000 genomes of a species (`--leaf-max`), where it divided species of more than 1,500 first: 176 MB
+  instead of 187 MB for 7,759 *E. coli* genomes. Larger species are ordered around their 50,000 most different genomes.
 - `build --representatives` puts each representative at the front of the pack its relatives are in. Without a taxonomy,
   all of them went into the first packs, away from their relatives, and archives were 18 to 25% larger for it.
 - A table's column that shares its name with one of the archive (`genus`, `representative`) or of another table is

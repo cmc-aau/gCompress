@@ -61,7 +61,8 @@ enum Cmd {
     Append(AppendArgs),
     /// Remove the unfinished tail an interrupted `append` left behind
     Repair(RepairArgs),
-    /// Order genomes with the same taxonomy by similarity (for `build --order`)
+    /// Order genomes by similarity within their species, and species within their lineage (for
+    /// `build --order`)
     Order(OrderArgs),
     /// Add, drop, export or describe tables of per-genome metadata
     Table(TableArgs),
@@ -403,7 +404,7 @@ struct OrderArgs {
     output: PathBuf,
     /// Genomes are ordered among those with the same taxonomy (a species, where lineages end
     /// with one; all of them, where none has a taxonomy). Groups with fewer genomes than this
-    /// keep accession order (and are not read)
+    /// keep accession order; only one genome of them is read, and with --tree none
     #[arg(long, default_value_t = 3)]
     min_group: usize,
     /// Only order groups with at least this many bases (e.g. the build's --max-pack-bases:
@@ -412,7 +413,9 @@ struct OrderArgs {
     min_group_bases: u64,
     /// Newick trees whose leaves are accessions (e.g. GTDB's bac120 and ar53 with the RS_ and
     /// GB_ taken off their leaves; .gz ok): lineages are written in leaf order of their
-    /// genomes, and those with no genome in a tree follow in taxonomy order
+    /// genomes, and those with no genome in a tree follow in taxonomy order. Without a tree,
+    /// species are ordered by similarity within their genus, genera within their family, and so
+    /// on for whatever levels the lineages have, by one genome of each species
     #[arg(long)]
     tree: Vec<PathBuf>,
     /// k-mer length (1-31)
@@ -422,8 +425,11 @@ struct OrderArgs {
     /// 1). Where all genomes of a group are too small to keep about 1,000, more are kept
     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
     scaled: u64,
-    /// Exact UPGMA up to this many genomes (at least 2); larger groups are bisected first
-    #[arg(long, default_value_t = 1500, value_parser = at_least::<2>)]
+    /// The most genomes in one tree of similarity (at least 2). A tree of 50,000 takes 10 GB of
+    /// memory besides the sketches, and one of half as many a quarter of that. A larger group
+    /// gets a tree of this many of its genomes, the most different ones, and the others are
+    /// ordered around the nearest of these
+    #[arg(long, default_value_t = 50_000, value_parser = at_least::<2>)]
     leaf_max: usize,
 }
 
@@ -3321,7 +3327,7 @@ fn cmd_codec_bench(a: CodecBenchArgs) -> Result<()> {
 }
 
 fn cmd_order(a: OrderArgs) -> Result<()> {
-    use gcompress::order::{order_groups, sketch_fasta, OrderParams};
+    use gcompress::order::{order_groups, order_lineages, sketch_fasta, OrderParams, Sketch};
     use rayon::prelude::*;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering as AO};
@@ -3361,15 +3367,37 @@ fn cmd_order(a: OrderArgs) -> Result<()> {
         commas(need.len() as u64),
         a.min_group
     );
+    let mut ordered: Vec<Vec<usize>> = by_group.values().cloned().collect();
+    // Without a tree to place them, the groups are ordered by one genome of each: that of the
+    // middle size, since the smallest may lack much and the largest hold more than its own.
+    let by_lineage = a.tree.is_empty() && ordered.len() > 2;
+    let middle = |v: &[usize]| {
+        let mut v = v.to_vec();
+        v.sort_by_key(|&i| genomes[i].est_bases);
+        v[v.len() / 2]
+    };
+    let stand_in: Vec<usize> = if by_lineage { ordered.iter().map(|v| middle(v)).collect() } else { Vec::new() };
+    let mut stand_in_sketch: Vec<Option<Sketch>> = vec![None; stand_in.len()];
+    let others = if by_lineage { ordered.iter().filter(|v| !big(v)).count() } else { 0 };
+    if others > 0 {
+        info!("Also sketching one genome of each of the {} other groups, to order the groups.", commas(others as u64));
+    }
     let bytes = AtomicU64::new(0);
-    let progress = gcompress::progress::Progress::new("Sketching and ordering genomes", need.len() as u64, gcompress::progress::Unit::Items);
+    let progress = gcompress::progress::Progress::new("Sketching and ordering genomes", (need.len() + others) as u64, gcompress::progress::Unit::Items);
+    let sketch = |i: usize| -> Result<Sketch> {
+        let d = gcompress::archive::read_genome_file(&genomes[i].path)?;
+        let s = sketch_fasta(&d, &p)?;
+        let b = bytes.fetch_add(d.len() as u64, AO::Relaxed) + d.len() as u64;
+        progress.set_detail(format!("{:.1} Gbp, {:.0} MB/s", b as f64 / 1e9, b as f64 / 1e6 / t0.elapsed().as_secs_f64()));
+        progress.inc(1);
+        Ok(s)
+    };
     // Groups in batches, so that the sketches of a large collection (8 bytes a hash) need not all
     // be in memory: about 2 GB of them, or one group.
     const BATCH: u64 = 2_000_000_000;
     let sketch_bytes = |v: &Vec<usize>| 8 * v.iter().map(|&i| (genomes[i].est_bases / p.scaled).max(gcompress::order::MIN_HASHES)).sum::<u64>();
     let (mut sketching, mut ordering) = (0f64, 0f64);
     // groups not selected keep accession order (their genomes are not read)
-    let mut ordered: Vec<Vec<usize>> = by_group.values().cloned().collect();
     let selected: Vec<usize> = (0..ordered.len()).filter(|&k| big(&ordered[k])).collect();
     let mut done = 0;
     while done < selected.len() {
@@ -3382,17 +3410,7 @@ fn cmd_order(a: OrderArgs) -> Result<()> {
         done = end;
         let t = Instant::now();
         let members: Vec<usize> = batch.iter().flat_map(|&k| &ordered[k]).copied().collect();
-        let sk: Vec<gcompress::order::Sketch> = members
-            .par_iter()
-            .map(|&i| {
-                let d = gcompress::archive::read_genome_file(&genomes[i].path)?;
-                let s = sketch_fasta(&d, &p)?;
-                let b = bytes.fetch_add(d.len() as u64, AO::Relaxed) + d.len() as u64;
-                progress.set_detail(format!("{:.1} Gbp, {:.0} MB/s", b as f64 / 1e9, b as f64 / 1e6 / t0.elapsed().as_secs_f64()));
-                progress.inc(1);
-                Ok(s)
-            })
-            .collect::<Result<_>>()?;
+        let sk: Vec<Sketch> = members.par_iter().map(|&i| sketch(i)).collect::<Result<_>>()?;
         sketching += t.elapsed().as_secs_f64();
         let t = Instant::now();
         // the groups as places in `members`
@@ -3405,7 +3423,23 @@ fn cmd_order(a: OrderArgs) -> Result<()> {
             })
             .collect();
         for (&k, g) in batch.iter().zip(order_groups(&groups, &sk, &p)?) {
+            if by_lineage {
+                stand_in_sketch[k] = g.iter().find(|&&x| members[x] == stand_in[k]).map(|&x| sk[x].clone());
+            }
             ordered[k] = g.into_iter().map(|x| members[x]).collect();
+        }
+        ordering += t.elapsed().as_secs_f64();
+    }
+    // the place of each group among all: by similarity, or where trees are given by them
+    let mut place: Vec<usize> = (0..ordered.len()).collect();
+    if by_lineage {
+        let t = Instant::now();
+        let sk: Vec<Sketch> = stand_in_sketch.into_par_iter().zip(&stand_in).map(|(s, &i)| s.map_or_else(|| sketch(i), Ok)).collect::<Result<_>>()?;
+        sketching += t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let lineages: Vec<&str> = by_group.keys().copied().collect();
+        for (at, k) in order_lineages(&lineages, &sk, &p)?.into_iter().enumerate() {
+            place[k] = at;
         }
         ordering += t.elapsed().as_secs_f64();
     }
@@ -3416,7 +3450,7 @@ fn cmd_order(a: OrderArgs) -> Result<()> {
         .enumerate()
         .map(|(k, g)| (g.iter().filter_map(|&i| leaf_rank.get(&genomes[i].accession).copied()).min().unwrap_or(usize::MAX), k))
         .collect();
-    sp.sort();
+    sp.sort_by_key(|&(leaf, k)| (leaf, place[k]));
     if !a.tree.is_empty() {
         let placed = sp.iter().filter(|x| x.0 != usize::MAX).count();
         info!("{} tree leaves; {placed}/{} groups placed by tree.", commas(leaf_rank.len() as u64), sp.len());

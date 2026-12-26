@@ -443,7 +443,7 @@ gcompress repair [OPTIONS] <ARCHIVE>
 
 ## order 
 
-Order genomes with the same taxonomy by similarity (for `build --order`) 
+Order genomes by similarity within their species, and species within their lineage (for `build --order`) 
 
 ```text
 gcompress order [OPTIONS] --genomes <GENOMES> --output <OUTPUT>
@@ -456,13 +456,13 @@ gcompress order [OPTIONS] --genomes <GENOMES> --output <OUTPUT>
 : Output: one accession per line
 
 `--min-group <MIN_GROUP>`
-: Genomes are ordered among those with the same taxonomy (a species, where lineages end with one; all of them, where none has a taxonomy). Groups with fewer genomes than this keep accession order (and are not read) \[default: 3\]
+: Genomes are ordered among those with the same taxonomy (a species, where lineages end with one; all of them, where none has a taxonomy). Groups with fewer genomes than this keep accession order; only one genome of them is read, and with --tree none \[default: 3\]
 
 `--min-group-bases <MIN_GROUP_BASES>`
 : Only order groups with at least this many bases (e.g. the build's --max-pack-bases: groups that fit in one pack gain little from ordering) \[default: 0\]
 
 `--tree <TREE>`
-: Newick trees whose leaves are accessions (e.g. GTDB's bac120 and ar53 with the RS\_ and GB\_ taken off their leaves; .gz ok): lineages are written in leaf order of their genomes, and those with no genome in a tree follow in taxonomy order
+: Newick trees whose leaves are accessions (e.g. GTDB's bac120 and ar53 with the RS\_ and GB\_ taken off their leaves; .gz ok): lineages are written in leaf order of their genomes, and those with no genome in a tree follow in taxonomy order. Without a tree, species are ordered by similarity within their genus, genera within their family, and so on for whatever levels the lineages have, by one genome of each species
 
 `-k, --k <K>`
 : k-mer length (1-31) \[default: 21\]
@@ -471,7 +471,7 @@ gcompress order [OPTIONS] --genomes <GENOMES> --output <OUTPUT>
 : Keep one in this many different k-mers of each genome in its FracMinHash sketch (at least 1). Where all genomes of a group are too small to keep about 1,000, more are kept \[default: 1000\]
 
 `--leaf-max <LEAF_MAX>`
-: Exact UPGMA up to this many genomes (at least 2); larger groups are bisected first \[default: 1500\]
+: The most genomes in one tree of similarity (at least 2). A tree of 50,000 takes 10 GB of memory besides the sketches, and one of half as many a quarter of that. A larger group gets a tree of this many of its genomes, the most different ones, and the others are ordered around the nearest of these \[default: 50000\]
 
 ## table 
 

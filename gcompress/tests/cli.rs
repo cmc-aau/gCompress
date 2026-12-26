@@ -2979,3 +2979,58 @@ fn renamed_table_columns_are_told() {
     let with_genes = told(&["genes", "add", &a, "x", &p("genes.tsv"), "--profile", "gff"]);
     assert!(with_genes.len() == 1 && with_genes[0].ends_with("genes is counts_genes."), "{with_genes:?}");
 }
+
+/// `order` without a tree: species beside the ones they resemble, in their genus, from one genome
+/// of each, and genomes within a species as before.
+#[test]
+fn order_places_lineages_by_similarity() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
+    let mut seed = 77u64;
+    let pool = random_seq(400_000, &mut seed);
+    // a genome is a window of 60,000 bases: near windows share much
+    let row = |name: &str, at: usize, taxonomy: &str| {
+        std::fs::write(p(name), [&b">c\n"[..], &pool[at..at + 60_000], b"\n"].concat()).unwrap();
+        format!("{name}\t{}\t{taxonomy}\t60000\n", p(name))
+    };
+    let rows = [
+        row("b2", 100_000, "x;B;two"),
+        row("a1", 0, "x;A;one"),
+        row("a2", 40_000, "x;A;two"),
+        row("a3", 20_000, "x;A;three"),
+        row("a4", 21_000, "x;A;three"),
+        row("b1", 80_000, "x;B;one"),
+        row("c1", 61_000, "x;C;one"),
+        row("c2", 90_000, "x;C;one"),
+        row("c3", 62_000, "x;C;one"),
+        // only one genome of a group too small to be ordered is read, the middle one by size
+        format!("d1\t{}\tx;D;one\t50\n", p("missing")),
+        row("d2", 300_000, "x;D;one"),
+    ];
+    std::fs::write(p("g.tsv"), rows.concat()).unwrap();
+    let order = |args: &[&str]| -> Vec<String> {
+        ok(&[&["order", "-g", &p("g.tsv"), "-o", &p("o.txt"), "-q"][..], args].concat());
+        std::fs::read_to_string(p("o.txt")).unwrap().lines().map(str::to_string).collect()
+    };
+    let o = order(&[]);
+    let place = |a: &str| o.iter().position(|x| x == a).unwrap();
+    let near = |a: &str, b: &str| place(a).abs_diff(place(b));
+    // 0, 20,000 and 40,000 in genus A, though "three" sorts between "one" and "two"
+    assert_eq!((near("a1", "a2"), near("a3", "a4")), (3, 1), "{o:?}");
+    assert_eq!(near("b1", "b2"), 1, "a genus stays whole: {o:?}");
+    assert_eq!((near("c1", "c3"), near("c1", "c2") + near("c3", "c2")), (1, 3), "within the species: {o:?}");
+    assert_eq!(o.len(), 11);
+    // the same whatever the number of threads and the order of the table
+    let mut shuffled = rows.clone();
+    shuffled.reverse();
+    std::fs::write(p("g.tsv"), shuffled.concat()).unwrap();
+    assert_eq!(order(&["-t", "1"]), o);
+    // an order that `build` takes
+    std::fs::write(p("g.tsv"), rows.iter().filter(|r| !r.starts_with("d1")).cloned().collect::<String>()).unwrap();
+    ok(&["build", "-g", &p("g.tsv"), "--order", &p("o.txt"), "-o", &p("a.gcz"), "-q"]);
+    ok(&["verify", &p("a.gcz"), "-q"]);
+    // with a tree no group is read for its place; one in no tree follows by taxonomy
+    std::fs::write(p("g.tsv"), rows.concat()).unwrap();
+    std::fs::write(p("t.nwk"), "((b1:1,a2:1):1,a1:1);").unwrap();
+    assert_eq!(order(&["--tree", &p("t.nwk"), "--min-group-bases", "1000000"]), ["b1", "a2", "a1", "a3", "a4", "b2", "c1", "c2", "c3", "d1", "d2"]);
+}
