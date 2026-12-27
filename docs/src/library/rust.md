@@ -166,7 +166,8 @@ let mut ar = Archive::open("collection.gcz".as_ref())?;
 ar.max_memory = gcompress::sysmem::default_budget();    // 80% of what is available, as the command line does
 ```
 
-`BuildOptions` has a `max_memory` too. Without a budget, a pack is started on every thread.
+`BuildOptions` has a `max_memory` too. Without a budget, a pack is started on every thread, or on every fourth with
+`CodecOptions::pieces`.
 
 ## Reference
 

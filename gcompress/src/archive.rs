@@ -112,7 +112,8 @@ pub struct BuildOptions {
     /// key, and a pair with an empty value removes the key.
     pub meta: Vec<(String, String)>,
     /// Memory budget in bytes: a pack is started only while the estimated memory of the packs
-    /// being encoded stays within it. `None` starts a pack on every thread.
+    /// being encoded stays within it. `None` starts a pack on every thread, or, with
+    /// [`CodecOptions::pieces`], one for every [`THREADS_PER_PACK`] threads.
     pub max_memory: Option<u64>,
     /// Replace `<out>.tmp` left by a build to the same output that was stopped (a build that
     /// is running is never replaced).
@@ -299,6 +300,35 @@ where
     });
     gate.finish()
 }
+
+/// As [`par_budgeted`] for items that share their work out to the pool ([`crate::share`]), of which
+/// at most `at_once` are started at a time.
+fn par_sharing<T, C, F>(items: &[T], at_once: usize, budget: Option<u64>, cost: C, f: F) -> Result<()>
+where
+    T: Sync,
+    C: Fn(&T) -> u64,
+    F: Fn(&T) -> Result<()> + Sync,
+{
+    let (gate, places) = (Gate::new(budget.unwrap_or(u64::MAX)), Gate::new(at_once as u64));
+    rayon::in_place_scope(|s| {
+        for item in items {
+            let (Some(pass), Some(place)) = (gate.enter(cost(item)), places.enter(1)) else { return };
+            let (gate, f) = (&gate, &f);
+            s.spawn(move |_| {
+                let _held = (pass, place);
+                if !gate.stopped() {
+                    gate.note(f(item));
+                }
+            });
+        }
+    });
+    gate.finish()
+}
+
+/// How many threads there are for each pack that is encoded in pieces ([`CodecOptions::pieces`]).
+/// With fewer, packs would take more memory; with more, threads would often have nothing to do, for a
+/// genome has only so many pieces.
+pub const THREADS_PER_PACK: usize = 4;
 
 /// Lets work start while the memory of what is running stays within a budget, and keeps the
 /// first error, after which nothing starts.
@@ -546,9 +576,14 @@ const SLOW_BATCH_BYTES: u64 = 16 << 20;
 
 /// The estimated memory of the largest items when every thread of the pool has one of them.
 fn largest_together<T>(items: &[T], cost: impl Fn(&T) -> u64) -> u64 {
+    largest_of(items, rayon::current_num_threads(), cost)
+}
+
+/// The estimated memory of the `n` largest items.
+fn largest_of<T>(items: &[T], n: usize, cost: impl Fn(&T) -> u64) -> u64 {
     let mut costs: Vec<u64> = items.iter().map(cost).collect();
     costs.sort_unstable_by(|a, b| b.cmp(a));
-    costs.iter().take(rayon::current_num_threads()).fold(0, |sum, &c| sum.saturating_add(c))
+    costs.iter().take(n).fold(0, |sum, &c| sum.saturating_add(c))
 }
 
 #[derive(Default, Debug)]
@@ -968,18 +1003,20 @@ fn write_packs<W: Write>(
                 let reference = refs.and_then(|(rs, ar)| rs[pack_id].map(|p| ar.catalog.packs[p as usize].raw_bytes)).unwrap_or(0);
                 build_memory(bases, reference)
             };
+            let in_pieces = opts.codec.pieces > 0 && opts.codec.seq_codec == pack::SeqCodec::Gseq;
+            let at_once = if in_pieces { threads.div_ceil(THREADS_PER_PACK) } else { threads };
             if let (Some(budget), true) = (opts.max_memory, opts.verbose) {
-                let wanted = largest_together(&items, cost);
+                let wanted = largest_of(&items, at_once, cost);
                 if wanted > budget {
                     log::info!(
-                        "The {} largest packs need an estimated {:.1} GB at once and the memory budget is {:.1} GB: fewer packs than threads will be encoded at a time (see --max-memory)",
-                        threads.min(items.len()),
+                        "The {} largest packs need an estimated {:.1} GB at once and the memory budget is {:.1} GB: fewer packs will be encoded at a time (see --max-memory)",
+                        at_once.min(items.len()),
                         wanted as f64 / 1e9,
                         budget as f64 / 1e9
                     );
                 }
             }
-            let _ = par_budgeted(&items, opts.max_memory, cost, |&(pack_id, members)| {
+            let encode = |&(pack_id, members): &(usize, &Vec<usize>)| {
                 if abort.load(Ordering::Relaxed) {
                     return Ok(());
                 }
@@ -1005,18 +1042,22 @@ fn write_packs<W: Write>(
                             None => Vec::new(),
                         };
                         // which member's file could not be read, if one could not
-                        let unread = std::cell::Cell::new(None);
-                        let source = members.iter().enumerate().map(|(k, &gi)| {
-                            let r = read_genome_file(&genomes[gi].path);
-                            if r.is_err() {
-                                unread.set(Some(k));
-                            }
-                            r
-                        });
-                        match pack::encode_pack_from_ref(source, members.len(), hint as usize, &opts.codec, reference) {
+                        let unread = std::sync::Mutex::new(None);
+                        let read = |k: usize| {
+                            read_genome_file(&genomes[members[k]].path).inspect_err(|_| {
+                                let mut first = unread.lock().unwrap_or_else(|e| e.into_inner());
+                                *first = Some(first.map_or(k, |f: usize| f.min(k)));
+                            })
+                        };
+                        let done = if in_pieces {
+                            pack::encode_pack_parallel(read, members.len(), hint as usize, &opts.codec, reference)
+                        } else {
+                            pack::encode_pack_from_ref((0..members.len()).map(read), members.len(), hint as usize, &opts.codec, reference)
+                        };
+                        match done {
                             Ok(done) => break done,
                             // with keep_going: the pack again, without that genome
-                            Err(e) => match unread.get().filter(|_| keep_going) {
+                            Err(e) => match unread.into_inner().unwrap_or_else(|e| e.into_inner()).filter(|_| keep_going) {
                                 Some(k) => {
                                     let gi = members.remove(k);
                                     leave_out(gi, format!("{}: {e:#}", genomes[gi].accession));
@@ -1033,13 +1074,19 @@ fn write_packs<W: Write>(
                             None => Vec::new(),
                         };
                         let d = pack::decode_pack_ref(&bytes, None, reference).with_context(|| format!("verify: pack {pack_id} cannot be decoded"))?;
-                        let mut buf = Vec::new();
-                        for (k, (m, &gi)) in metas.iter().zip(&members).enumerate() {
+                        let check = |buf: &mut Vec<u8>, k: usize| -> Result<()> {
                             buf.clear();
-                            d.render_genome(k, &mut buf)?;
-                            if buf.len() as u64 != m.raw_size || pack::md5_of(&buf) != m.md5 {
-                                bail!("verify: {} does not decode to its input (pack {pack_id})", genomes[gi].accession);
+                            d.render_genome(k, buf)?;
+                            if buf.len() as u64 != metas[k].raw_size || pack::md5_of(buf) != metas[k].md5 {
+                                bail!("verify: {} does not decode to its input (pack {pack_id})", genomes[members[k]].accession);
                             }
+                            Ok(())
+                        };
+                        if in_pieces {
+                            crate::share::map(metas.len(), |k| check(&mut Vec::new(), k)).into_iter().collect::<Result<()>>()?;
+                        } else {
+                            let mut buf = Vec::new();
+                            (0..metas.len()).try_for_each(|k| check(&mut buf, k))?;
                         }
                     }
                     done_bases.fetch_add(metas.iter().map(|m| m.raw_size).sum(), Ordering::Relaxed);
@@ -1050,7 +1097,12 @@ fn write_packs<W: Write>(
                 }
                 let _ = tx.send(r);
                 Ok(())
-            });
+            };
+            // what encoding fails with has been sent
+            let _ = match in_pieces {
+                true => par_sharing(&items, at_once, opts.max_memory, cost, encode),
+                false => par_budgeted(&items, opts.max_memory, cost, encode),
+            };
             // every file of these packs has been read by now, unless the encoding stopped
             if !abort.load(Ordering::Relaxed) {
                 check_stop.store(true, Ordering::Relaxed);

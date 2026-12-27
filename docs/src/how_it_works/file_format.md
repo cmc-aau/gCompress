@@ -74,7 +74,20 @@ the coded blocks
 `GSQ6` is the same, with the length and checksum of a reference added after the number of bases. It is used in packs that
 refer to another pack. A pack that is referred to never refers to another one itself.
 
-There is normally one block. With `--anchors N`, the first N genomes are a block, and each later genome is a block of its
+`GSQ7` is a stream in pieces, made with `--pieces`:
+
+```text
+"GSQ7" | number of residues | number of A, C, G and T
+length of the reference, or 0 | its checksum, if there is one
+smallest lengths of a match (far, repeated, near) | number of blocks
+per block: number of bases | coded length
+number of runs
+per run: number of blocks | the block whose statistics they start from + 1, or 0 for none
+exceptions: length | runs of other characters and of lowercase, compressed with zstd
+the coded blocks
+```
+
+There is normally one block. With `--pieces`, each piece is one. With `--anchors N`, the first N genomes are a block, and each later genome is a block of its
 own.
 
 ## Catalogue

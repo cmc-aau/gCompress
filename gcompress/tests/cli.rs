@@ -1419,6 +1419,54 @@ fn keep_going_and_a_dry_run_that_checks() {
     fails(&["build", "-g", &p("genomes.tsv"), "-o", &p("x.gcz"), "--keep-going", "--dry-run"], "--keep-going applies to a build that writes");
 }
 
+/// `--pieces` of `build` and `append`: archives that read like any other, with every number of
+/// threads, and that say how they were made.
+#[test]
+fn packs_in_pieces() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let expected = write_genomes(d, 0..60, "genomes.tsv");
+    let table: Vec<String> = std::fs::read_to_string(p("genomes.tsv")).unwrap().lines().map(String::from).collect();
+    std::fs::write(d.join("half.tsv"), table[..48].join("\n")).unwrap();
+    let sizes = ["--min-pack-bases", "100000", "--max-pack-bases", "400000"];
+    let build = |table: &str, archive: &str, more: &[&str]| gcompress(&[&["build", "-g", &p(table), "-o", &p(archive), "-q", "--verify"][..], &sizes, more].concat());
+    let check = |archive: &str| {
+        for threads in ["1", "2", "8"] {
+            ok(&["-t", threads, "verify", &p(archive), "-q"]);
+        }
+        let all = untar(&ok(&["extract", &p(archive), "--all", "--tar", "-q"]));
+        assert_eq!(all.len(), 60);
+        for (name, data) in &all {
+            assert_eq!(&expected[name.trim_end_matches(".fna")], data, "{name}");
+        }
+        for i in [0, 17, 59] {
+            let acc = format!("GCF_{i:09}.1");
+            assert_eq!(ok(&["extract", &p(archive), "--genome", &acc, "-c", "-q"]), expected[&acc]);
+        }
+    };
+    for (archive, more) in [("a.gcz", &["--pieces", "10000"][..]), ("b.gcz", &["--pieces"]), ("c.gcz", &["--pieces=15000", "--shared-reference", "120000"])] {
+        let o = build("genomes.tsv", archive, more);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        check(archive);
+    }
+    let info = |archive: &str| text_of(&["info", &p(archive)]);
+    assert!(info("a.gcz").contains("pieces=10000 ") && info("b.gcz").contains("pieces=600000 "), "{}", info("a.gcz"));
+    // the same genomes, a little larger
+    assert!(build("genomes.tsv", "plain.gcz", &[]).status.success() && !info("plain.gcz").contains("pieces="));
+    let size = |archive: &str| std::fs::metadata(p(archive)).unwrap().len();
+    assert!(size("a.gcz") > size("plain.gcz") && size("a.gcz") < size("plain.gcz") * 5 / 4, "{} {}", size("a.gcz"), size("plain.gcz"));
+
+    assert!(build("half.tsv", "grown.gcz", &[]).status.success());
+    ok(&["append", &p("grown.gcz"), "-g", &p("genomes.tsv"), "--pieces", "10000", "-q"]);
+    assert!(info("grown.gcz").contains("pieces=10000 "));
+    check("grown.gcz");
+
+    fails(&["build", "-g", &p("genomes.tsv"), "-o", &p("x.gcz"), "--pieces", "--seq-codec", "zstd"], "--pieces needs the gseq codec");
+    assert!(!build("genomes.tsv", "x.gcz", &["--pieces", "--anchors", "2"]).status.success());
+    assert!(!build("genomes.tsv", "x.gcz", &["--pieces", "9999"]).status.success());
+}
+
 /// `build --shared-reference`: a taxonomy larger than one pack gets a reference pack that its other
 /// packs copy from. The archive is smaller and reads, verifies, appends and copies like any other;
 /// inputs that cannot be read are reported or left out in both kinds of pack.

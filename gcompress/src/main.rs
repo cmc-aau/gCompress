@@ -366,6 +366,10 @@ struct AppendArgs {
     max_pack_bases: Option<u64>,
     #[arg(long, default_value_t = 0)]
     anchors: usize,
+    /// Cut new genomes into pieces of about this many bases (600000 if no number is given): see
+    /// `gcompress build --pieces`
+    #[arg(long, value_name = "BASES", num_args = 0..=1, default_missing_value = "600000", conflicts_with = "anchors", value_parser = clap::value_parser!(u64).range(MIN_PIECE..=MAX_PACK_BASES))]
+    pieces: Option<u64>,
     /// Do not let new packs reference existing packs (larger, but every pack stays independent)
     #[arg(long)]
     no_reference: bool,
@@ -468,6 +472,9 @@ struct CodecBenchArgs {
     /// Anchor mode: first N genomes are anchors; time single-genome decodes too
     #[arg(long, default_value_t = 0)]
     anchors: usize,
+    /// Cut genomes into pieces of about this many bases, coded and decoded by all threads
+    #[arg(long, value_name = "BASES", default_value_t = 0, conflicts_with = "anchors")]
+    pieces: u64,
     /// zstd level (zstd codec)
     #[arg(long, default_value_t = 15)]
     level: i32,
@@ -514,6 +521,13 @@ struct BuildArgs {
     /// and themselves, so a single genome decodes without the rest of its pack (0 = off)
     #[arg(long, default_value_t = 0)]
     anchors: usize,
+    /// Cut genomes into pieces of about this many bases (600000 if no number is given), which
+    /// several threads compress and read side by side. Packs are then 1-2% larger. With 8 threads,
+    /// an archive of one pack is built and read about 3 times faster, and one genome is read about
+    /// 4 times faster. A build takes less memory, but uses 20-55% more processor time: with many
+    /// packs and enough memory for one on every thread, it may take longer
+    #[arg(long, value_name = "BASES", num_args = 0..=1, default_missing_value = "600000", conflicts_with = "anchors", value_parser = clap::value_parser!(u64).range(MIN_PIECE..=MAX_PACK_BASES))]
+    pieces: Option<u64>,
     /// zstd level for sequence data (zstd codec)
     #[arg(long, default_value_t = 15)]
     level: i32,
@@ -851,6 +865,13 @@ struct VerifyArgs {
 const MAX_PACK_BASES: u64 = 4_000_000_000;
 /// The largest `--shared-reference`: the packs that copy from it share its position space.
 const MAX_SHARED_REFERENCE: u64 = MAX_PACK_BASES / 2;
+/// The smallest `--pieces`: with smaller ones an archive is much larger, and no faster.
+const MIN_PIECE: u64 = 10_000;
+
+/// `--pieces` as the build parameters of an archive have it.
+fn pieces_param(codec: &CodecOptions) -> String {
+    if codec.pieces > 0 { format!(" pieces={}", codec.pieces) } else { String::new() }
+}
 
 /// clap parser for a count with a lower bound.
 fn at_least<const MIN: usize>(s: &str) -> std::result::Result<usize, String> {
@@ -1030,6 +1051,9 @@ fn cmd_build(mut a: BuildArgs) -> Result<()> {
     if a.shared_reference.is_some() && a.seq_codec != "gseq" {
         bail!("--shared-reference needs the gseq codec");
     }
+    if a.pieces.is_some() && a.seq_codec != "gseq" {
+        bail!("--pieces needs the gseq codec");
+    }
     let popts = PlanOptions { min_pack_bases: a.min_pack_bases, max_pack_bases: a.max_pack_bases, shared_reference: a.shared_reference, representatives: representatives.clone(), ..Default::default() };
     if a.shared_reference.is_some() {
         info!("Choosing the genomes of shared reference packs, for groups with the same taxonomy that are larger than one pack.");
@@ -1062,10 +1086,10 @@ fn cmd_build(mut a: BuildArgs) -> Result<()> {
     if seq_codec == SeqCodec::Gseq {
         check_pack_sizes(&genomes, &packs, &reference_bases(&genomes, &packs, &references))?;
     }
-    let codec = CodecOptions { seq_level: a.level, max_window_log: a.window_log, seq_codec, anchors: a.anchors, ..Default::default() };
+    let codec = CodecOptions { seq_level: a.level, max_window_log: a.window_log, seq_codec, anchors: a.anchors, pieces: a.pieces.unwrap_or(0), ..Default::default() };
     let seq_desc = match seq_codec {
         SeqCodec::Zstd => format!("zstd level={} window_log={} ldm={}", codec.seq_level, codec.max_window_log, codec.long_distance),
-        SeqCodec::Gseq => format!("gseq anchors={} {:?}", codec.anchors, codec.gseq),
+        SeqCodec::Gseq => format!("gseq anchors={}{} {:?}", codec.anchors, pieces_param(&codec), codec.gseq),
     };
     let params = format!(
         "min_pack_bases={} max_pack_bases={}{} seq_codec={} order={}{}",
@@ -3258,7 +3282,10 @@ fn cmd_codec_bench(a: CodecBenchArgs) -> Result<()> {
             jump_poor: a.jump_poor,
             track_cost: true,
         };
-        let (e, s) = gseq::encode_owned(res.clone(), &p, &glens, a.anchors)?;
+        let (e, s) = match a.pieces {
+            0 => gseq::encode_owned(res.clone(), &p, &glens, a.anchors)?,
+            n => gseq::encode_pieces(res.clone(), &p, &glens, n, Vec::new())?,
+        };
         (e, Some(s))
     };
     let te = t1.elapsed().as_secs_f64();
@@ -3668,9 +3695,9 @@ fn cmd_append(mut a: AppendArgs) -> Result<()> {
     if too_big > 0 {
         info!("{too_big} pack(s) are too large to share a position space with their reference pack and are stored without one");
     }
-    let codec = CodecOptions { anchors: a.anchors, ..Default::default() };
+    let codec = CodecOptions { anchors: a.anchors, pieces: a.pieces.unwrap_or(0), ..Default::default() };
     let reps = if a.representatives.is_some() { " representatives=first" } else { "" };
-    let params = format!("min_pack_bases={} max_pack_bases={} seq_codec=gseq anchors={} {:?}{reps}", a.min_pack_bases, max_pack_bases, a.anchors, codec.gseq);
+    let params = format!("min_pack_bases={} max_pack_bases={} seq_codec=gseq anchors={}{} {:?}{reps}", a.min_pack_bases, max_pack_bases, a.anchors, pieces_param(&codec), codec.gseq);
     check_pack_sizes(&fresh, &packs, &[])?;
     let table_rows: Vec<(String, u64)> = tables.iter().map(|t| (t.entry.name.clone(), t.entry.rows)).collect();
     let aopts = AppendOptions { remove, retaxonomy, restore, tables, drop_tables: Vec::new(), base: Some(base), representatives: a.representatives.is_some().then_some(representatives) };

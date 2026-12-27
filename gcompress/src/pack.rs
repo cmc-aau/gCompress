@@ -53,6 +53,10 @@ pub struct CodecOptions {
     /// gseq anchor mode: if > 0, genomes after the first `anchors` of a pack reference only the
     /// anchors and themselves, so one genome decodes without the rest of the pack (R4).
     pub anchors: usize,
+    /// gseq in pieces: if > 0, genomes are cut into pieces of about this many residues, which the
+    /// threads of the pool compress side by side, and which several can decode (`anchors` is then
+    /// not used). [`crate::gseq::PIECE`] is a size that suits.
+    pub pieces: u64,
 }
 
 impl Default for CodecOptions {
@@ -65,6 +69,7 @@ impl Default for CodecOptions {
             seq_codec: SeqCodec::Gseq,
             gseq: crate::gseq::MatchParams::default(),
             anchors: 0,
+            pieces: 0,
         }
     }
 }
@@ -197,21 +202,52 @@ pub fn encode_pack_from_ref<I>(source: I, n_genomes: usize, size_hint: usize, op
 where
     I: IntoIterator<Item = Result<Vec<u8>>>,
 {
-    let total = size_hint;
-    let mut dir = Writer::new();
-    let mut hdr: Vec<u8> = Vec::new();
-    let mut len = Writer::new();
-    let mut seq: Vec<u8> = Vec::with_capacity(total);
-    let mut raw: Vec<u8> = Vec::new();
-    let mut metas = Vec::with_capacity(n_genomes);
-
+    let mut all = Gathered { seq: Vec::with_capacity(size_hint), ..Default::default() };
     for g in source {
-        let g = g?;
-        let g = &g;
+        all.add(&g?);
+    }
+    all.encode(n_genomes, opts, reference)
+}
+
+/// [`encode_pack_from_ref`] with the genomes read by the threads of the current pool: `read` gives
+/// genome `i` of `n_genomes`. With [`CodecOptions::pieces`] these threads then compress them too.
+pub fn encode_pack_parallel(read: impl Fn(usize) -> Result<Vec<u8>> + Sync, n_genomes: usize, size_hint: usize, opts: &CodecOptions, reference: Vec<u8>) -> Result<(Vec<u8>, Vec<GenomeMeta>, Vec<StreamInfo>)> {
+    // as many at a time as keep the threads busy, but not many large ones
+    const AT_ONCE_BASES: usize = 128 << 20;
+    let at_once = (AT_ONCE_BASES / (size_hint / n_genomes.max(1)).max(1)).clamp(1, 4 * crate::share::MOST);
+    let mut all = Gathered { seq: Vec::with_capacity(size_hint), ..Default::default() };
+    for from in (0..n_genomes).step_by(at_once) {
+        let some = crate::share::map(at_once.min(n_genomes - from), |i| -> Result<Gathered> {
+            let mut one = Gathered::default();
+            one.add(&read(from + i)?);
+            Ok(one)
+        });
+        for one in some {
+            all.append(one?);
+        }
+    }
+    all.encode(n_genomes, opts, reference)
+}
+
+/// The streams of a pack before they are compressed, and what is known of its genomes.
+#[derive(Default)]
+struct Gathered {
+    dir: Writer,
+    hdr: Vec<u8>,
+    len: Writer,
+    seq: Vec<u8>,
+    raw: Vec<u8>,
+    metas: Vec<GenomeMeta>,
+}
+
+impl Gathered {
+    /// Add a genome's file.
+    fn add(&mut self, g: &[u8]) {
         let md5 = md5_of(g);
         let p = fasta::parse_checked(g);
         match &p.layout {
             Layout::Structured(l) => {
+                let dir = &mut self.dir;
                 dir.u8(0);
                 dir.uvar(l.n_records as u64);
                 dir.uvar(l.width as u64);
@@ -224,18 +260,13 @@ where
                     prev = ri;
                 }
                 for h in &p.headers {
-                    hdr.extend_from_slice(h);
-                    hdr.push(b'\n');
+                    self.hdr.extend_from_slice(h);
+                    self.hdr.push(b'\n');
                 }
                 for &sl in &p.seq_lens {
-                    len.uvar(sl);
+                    self.len.uvar(sl);
                 }
-                // grow by at most 1/8 at a time: a doubling Vec could hold 2x the pack
-                if seq.len() + p.seq.len() > seq.capacity() {
-                    seq.reserve_exact((seq.len() + p.seq.len() - seq.capacity()).max(seq.capacity() / 8));
-                }
-                seq.extend_from_slice(&p.seq);
-                metas.push(GenomeMeta {
+                self.metas.push(GenomeMeta {
                     raw_size: g.len() as u64,
                     md5,
                     n_records: l.n_records,
@@ -243,63 +274,95 @@ where
                     raw_mode: false,
                     crlf: false,
                 });
+                self.add_seq(p.seq);
             }
             Layout::Raw => {
-                dir.u8(1);
-                dir.uvar(g.len() as u64);
-                raw.extend_from_slice(g);
-                metas.push(GenomeMeta { raw_size: g.len() as u64, md5, n_records: 0, seq_len: 0, raw_mode: true, crlf: g.starts_with(b">") && memchr::memchr(b'\n', g).is_some_and(|i| g[..i].ends_with(b"\r")) });
+                self.dir.u8(1);
+                self.dir.uvar(g.len() as u64);
+                self.raw.extend_from_slice(g);
+                self.metas.push(GenomeMeta { raw_size: g.len() as u64, md5, n_records: 0, seq_len: 0, raw_mode: true, crlf: g.starts_with(b">") && memchr::memchr(b'\n', g).is_some_and(|i| g[..i].ends_with(b"\r")) });
             }
         }
     }
 
-    if metas.len() != n_genomes {
-        bail!("pack source produced {} genomes, expected {}", metas.len(), n_genomes);
-    }
-    let seq_len = seq.len() as u64;
-    let seq_out = if opts.seq_codec == SeqCodec::Gseq && !seq.is_empty() {
-        let genome_res: Vec<u64> = metas.iter().map(|m| m.seq_len).collect();
-        (CODEC_GSEQ, crate::gseq::encode_owned_ref(seq, &opts.gseq, &genome_res, opts.anchors, reference)?.0)
-    } else {
-        let r = compress_stream(&seq, opts.seq_level, opts.long_distance, opts.max_window_log)?;
-        drop(seq);
-        r
-    };
-    let mut infos = Vec::with_capacity(N_STREAMS);
-    let mut payloads = Vec::with_capacity(N_STREAMS);
-    let others: [(usize, &[u8], i32, bool); 4] = [
-        (S_DIR, &dir.buf, opts.meta_level, false),
-        (S_HDR, &hdr, opts.meta_level, false),
-        (S_LEN, &len.buf, opts.meta_level, false),
-        (S_RAW, &raw, opts.meta_level, opts.long_distance),
-    ];
-    let mut seq_out = Some(seq_out);
-    for si in 0..N_STREAMS {
-        if si == S_SEQ {
-            let (codec, comp) = seq_out.take().unwrap();
-            infos.push(StreamInfo { codec, raw_len: seq_len, comp_len: comp.len() as u64 });
-            payloads.push(comp);
-            continue;
+    fn add_seq(&mut self, more: Vec<u8>) {
+        let seq = &mut self.seq;
+        if seq.capacity() == 0 {
+            *seq = more;
+            return;
         }
-        let &(_, data, level, long) = others.iter().find(|o| o.0 == si).unwrap();
-        let (codec, comp) = compress_stream(data, level, long, opts.max_window_log)?;
-        infos.push(StreamInfo { codec, raw_len: data.len() as u64, comp_len: comp.len() as u64 });
-        payloads.push(comp);
+        // grow by at most 1/8 at a time: a doubling Vec could hold 2x the pack
+        if seq.len() + more.len() > seq.capacity() {
+            seq.reserve_exact((seq.len() + more.len() - seq.capacity()).max(seq.capacity() / 8));
+        }
+        seq.extend_from_slice(&more);
     }
-    let mut out = Writer::new();
-    out.fixed(PACK_MAGIC);
-    out.u8(PACK_VERSION);
-    out.uvar(n_genomes as u64);
-    out.u8(N_STREAMS as u8);
-    for i in &infos {
-        out.u8(i.codec);
-        out.uvar(i.raw_len);
-        out.uvar(i.comp_len);
+
+    /// Add the genomes of `o` after those here: nothing in the streams depends on what is before it.
+    fn append(&mut self, o: Gathered) {
+        self.dir.fixed(&o.dir.buf);
+        self.hdr.extend_from_slice(&o.hdr);
+        self.len.fixed(&o.len.buf);
+        self.raw.extend_from_slice(&o.raw);
+        self.metas.extend(o.metas);
+        self.add_seq(o.seq);
     }
-    for p in payloads {
-        out.fixed(&p);
+
+    /// Compress the streams and put the pack together.
+    fn encode(self, n_genomes: usize, opts: &CodecOptions, reference: Vec<u8>) -> Result<(Vec<u8>, Vec<GenomeMeta>, Vec<StreamInfo>)> {
+        let Gathered { dir, hdr, len, seq, raw, metas } = self;
+        if metas.len() != n_genomes {
+            bail!("pack source produced {} genomes, expected {}", metas.len(), n_genomes);
+        }
+        let seq_len = seq.len() as u64;
+        let code_seq = |seq: Vec<u8>, reference| -> Result<(u8, Vec<u8>)> {
+            if opts.seq_codec != SeqCodec::Gseq || seq.is_empty() {
+                return compress_stream(&seq, opts.seq_level, opts.long_distance, opts.max_window_log);
+            }
+            let genome_res: Vec<u64> = metas.iter().map(|m| m.seq_len).collect();
+            let coded = match opts.pieces {
+                0 => crate::gseq::encode_owned_ref(seq, &opts.gseq, &genome_res, opts.anchors, reference),
+                n => crate::gseq::encode_pieces(seq, &opts.gseq, &genome_res, n, reference),
+            };
+            Ok((CODEC_GSEQ, coded?.0))
+        };
+        // in stream order, but for the sequence
+        let others: [(&[u8], bool); 4] = [(&dir.buf, false), (&hdr, false), (&len.buf, false), (&raw, opts.long_distance)];
+        let code_others = || others.iter().map(|&(data, long)| Ok((compress_stream(data, opts.meta_level, long, opts.max_window_log)?, data.len() as u64))).collect::<Result<Vec<_>>>();
+        let (seq_out, streams) = if opts.pieces > 0 {
+            // side by side: the headers of a species pack take one thread seconds
+            let (input, coded, streams) = (std::sync::Mutex::new(Some((seq, reference))), std::sync::OnceLock::new(), std::sync::OnceLock::new());
+            crate::share::out(2, |i| {
+                if i == 0 {
+                    let (seq, reference) = input.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+                    let _ = coded.set(code_seq(seq, reference));
+                } else {
+                    let _ = streams.set(code_others());
+                }
+            });
+            (coded.into_inner().context("the sequence was not encoded")?, streams.into_inner().context("the headers were not encoded")?)
+        } else {
+            (code_seq(seq, reference), code_others())
+        };
+        let mut streams = streams?;
+        streams.insert(S_SEQ, (seq_out?, seq_len));
+        let mut out = Writer::new();
+        out.fixed(PACK_MAGIC);
+        out.u8(PACK_VERSION);
+        out.uvar(n_genomes as u64);
+        out.u8(N_STREAMS as u8);
+        let mut infos = Vec::with_capacity(N_STREAMS);
+        for ((codec, comp), raw_len) in &streams {
+            out.u8(*codec);
+            out.uvar(*raw_len);
+            out.uvar(comp.len() as u64);
+            infos.push(StreamInfo { codec: *codec, raw_len: *raw_len, comp_len: comp.len() as u64 });
+        }
+        for ((_, comp), _) in streams {
+            out.fixed(&comp);
+        }
+        Ok((out.buf, metas, infos))
     }
-    Ok((out.buf, metas, infos))
 }
 
 pub struct PackHeader {
@@ -756,11 +819,15 @@ mod tests {
         let source = || genomes.iter().map(|g| Ok(g.clone()));
         let total: usize = genomes.iter().map(|g| g.len()).sum();
         let anchored = CodecOptions { anchors: 2, ..Default::default() };
+        let pieces = CodecOptions { pieces: 700, ..Default::default() };
         let packs = [
             (encode_pack_from(source(), genomes.len(), total, &CodecOptions::default()).unwrap().0, Vec::new()),
             (encode_pack_from(source(), genomes.len(), total, &anchored).unwrap().0, Vec::new()),
-            (encode_pack_from_ref(source(), genomes.len(), total, &CodecOptions::default(), reference.clone()).unwrap().0, reference),
+            (encode_pack_from(source(), genomes.len(), total, &pieces).unwrap().0, Vec::new()),
+            (encode_pack_parallel(|i| Ok(genomes[i].clone()), genomes.len(), total, &pieces, reference.clone()).unwrap().0, reference.clone()),
+            (encode_pack_from_ref(source(), genomes.len(), total, &CodecOptions::default(), reference.clone()).unwrap().0, reference.clone()),
         ];
+        assert_eq!(packs[3].0, encode_pack_from_ref(source(), genomes.len(), total, &pieces, reference.clone()).unwrap().0);
         for (p, (bytes, reference)) in packs.iter().enumerate() {
             for mask in 0u32..1 << genomes.len() {
                 let want: Vec<usize> = (0..genomes.len()).filter(|i| mask >> i & 1 == 1).collect();

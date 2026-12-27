@@ -64,6 +64,7 @@ static RECIP: [u32; 4097] = {
 
 type Row = [u16; 4];
 
+#[derive(Clone)]
 pub struct LitModel {
     /// Probabilities of the four bases (16 bits, summing to 2^16) by the previous six bases.
     rows: Box<[Row; NCTX]>,
@@ -146,6 +147,23 @@ fn bounds3(row: &Row, pred: usize) -> [u32; 2] {
     [fa, fa + ((other(1) * scale) >> 16)]
 }
 
+/// Where literals are decoded to: they are written one after another, and those before them read.
+pub(super) trait Symbols {
+    fn get(&self, i: usize) -> u8;
+    fn put(&mut self, at: usize, sym: u8);
+}
+
+impl Symbols for [u8] {
+    #[inline(always)]
+    fn get(&self, i: usize) -> u8 {
+        self[i]
+    }
+    #[inline(always)]
+    fn put(&mut self, at: usize, sym: u8) {
+        self[at] = sym;
+    }
+}
+
 #[inline(always)]
 fn sel(c: bool, a: u32, b: u32) -> u32 {
     std::hint::select_unpredictable(c, a, b)
@@ -212,11 +230,10 @@ impl LitModel {
         update(&mut self.rows[ctx], s);
     }
 
-    /// Decode `n` literals into `s[start..start + n]` and return the history after them: the
-    /// arithmetic of [`LitModel::encode`], once per literal with the diagonal prediction of
-    /// [`super::predict`].
-    pub fn decode_run(&mut self, dref: &mut Decoder, s: &mut [u8], start: usize, n: usize, mut hist: u64, cache: &RepCache) -> u64 {
-        let out = &mut s[..start + n];
+    /// Decode `n` literals to positions `start..start + n` of `out` and return the history after
+    /// them: the arithmetic of [`LitModel::encode`], once per literal with the diagonal prediction
+    /// of [`super::predict`].
+    pub(super) fn decode_run<S: Symbols + ?Sized>(&mut self, dref: &mut Decoder, out: &mut S, start: usize, n: usize, mut hist: u64, cache: &RepCache) -> u64 {
         // the coder's state in locals for the run
         let mut dloc = *dref;
         let d = &mut dloc;
@@ -240,9 +257,9 @@ impl LitModel {
             let pred = if c16 <= 4 {
                 4
             } else if !plain {
-                super::predict(out, cache, pos)
+                super::predict(|i| out.get(i), cache, pos)
             } else if pos >= p_lo && pos < p_hi {
-                out[(pos.wrapping_sub(dd) ^ neg).wrapping_sub(neg)] ^ (neg as u8 & 3)
+                out.get((pos.wrapping_sub(dd) ^ neg).wrapping_sub(neg)) ^ (neg as u8 & 3)
             } else {
                 4
             };
@@ -286,7 +303,7 @@ impl LitModel {
             let mut r = row;
             update(&mut r, sym);
             self.rows[ctx] = r;
-            out[pos] = sym as u8;
+            out.put(pos, sym as u8);
             hist = (hist << 2) | sym as u64;
         }
         self.hits = hits;
@@ -382,7 +399,7 @@ mod tests {
             // with a skewed base composition elsewhere
             let mut s: Vec<u8> = (0..PREFIX).map(|_| (rng(&mut seed) & 3) as u8).collect();
             for pos in PREFIX..PREFIX + N {
-                let pr = predict(&s, &cache, pos);
+                let pr = predict(|i| s[i], &cache, pos);
                 let r = rng(&mut seed);
                 let b = if pr < 4 && r % 100 < identity { pr } else if r % 7 < 3 { 0 } else { ((r >> 8) & 3) as u8 };
                 s.push(b);
@@ -406,7 +423,7 @@ mod tests {
             let (mut pos, mut he) = (PREFIX, 0u64);
             for &(k, what) in &runs {
                 for _ in 0..k {
-                    let pr = if me.wants_pred() { predict(&s, &cache, pos) } else { 4 };
+                    let pr = if me.wants_pred() { predict(|i| s[i], &cache, pos) } else { 4 };
                     me.encode(&mut e, he, pr, s[pos]);
                     he = (he << 2) | s[pos] as u64;
                     pos += 1;
@@ -423,7 +440,7 @@ mod tests {
             sd.resize(PREFIX + N, 0);
             let (mut pos, mut hd) = (PREFIX, 0u64);
             for &(k, what) in &runs {
-                hd = md.decode_run(&mut d, &mut sd, pos, k, hd, &cache);
+                hd = md.decode_run(&mut d, &mut sd[..], pos, k, hd, &cache);
                 pos += k;
                 between(&mut md, what);
             }

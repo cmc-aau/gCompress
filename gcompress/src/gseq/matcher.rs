@@ -326,7 +326,7 @@ fn extend_rc(s: &[u8], q: usize, i: usize, cap: usize) -> usize {
 /// Bucketed hash table of sampled k-mer positions. Each entry holds a 32-bit fingerprint of
 /// the k-mer next to its position, so most false candidates are rejected without touching the
 /// sequence (a random memory access).
-struct Index {
+pub(super) struct Index {
     table: Vec<u64>,
     /// first entry of bucket 0: chosen so that an eight-slot bucket is one cache line
     base: usize,
@@ -337,7 +337,7 @@ struct Index {
 const EMPTY: u64 = u64::MAX;
 
 impl Index {
-    fn new(n: usize, step: usize, slots: usize) -> Index {
+    pub fn new(n: usize, step: usize, slots: usize) -> Index {
         let entries = (n / step.max(1)).max(1);
         // as many buckets as the entries fill, not rounded up to a power of two (review E11)
         let buckets = entries.div_ceil(slots).max(1 << 12);
@@ -361,6 +361,52 @@ impl Index {
     }
     fn clear(&mut self) {
         self.table.fill(EMPTY);
+    }
+    /// Index the positions of `spans`, each on its own (no k-mer runs from one into the next), on
+    /// all threads: they are hashed first, and then each part of the table takes its own, in order,
+    /// so that the table does not depend on the number of threads.
+    pub fn insert_spans(&mut self, s: &[u8], p: &MatchParams, spans: &[(usize, usize)]) {
+        // the hashes of a base take two bytes: a few pieces at a time
+        const PIECE: usize = 1 << 20;
+        const AT_ONCE: usize = 64;
+        let (k, step, smask) = (p.k as usize, p.step as usize, seed_mask(p.k, p.spaced));
+        let pieces: Vec<(usize, usize)> = spans
+            .iter()
+            .flat_map(|&(a, e)| {
+                // the first positions of k-mers
+                let (from, to) = (next_ins_carry(a, step), (e + 1).saturating_sub(k));
+                (from..to).step_by(PIECE.next_multiple_of(step)).map(move |x| (x, to.min(x + PIECE.next_multiple_of(step))))
+            })
+            .collect();
+        let (base, slots, buckets) = (self.base, self.slots, self.buckets as usize);
+        let parts = rayon::current_num_threads().clamp(1, crate::share::MOST);
+        let per = buckets.div_ceil(parts);
+        for some in pieces.chunks(AT_ONCE) {
+            // by piece and part of the table: which bucket of the part, and what goes in
+            let hashed: Vec<Vec<Vec<(u32, u64)>>> = crate::share::map(some.len(), |i| {
+                let (from, to) = some[i];
+                let mut out: Vec<Vec<(u32, u64)>> = (0..parts).map(|_| Vec::with_capacity((to - from) / step / parts * 5 / 4)).collect();
+                for q in (from..to).step_by(step) {
+                    let (at, fp) = self.hash(kmer_at(s, q, k) & smask);
+                    let bucket = (at - base) / slots;
+                    out[bucket / per].push(((bucket % per) as u32, (fp << 32) | q as u64));
+                }
+                out
+            });
+            crate::share::each(self.table[base..base + buckets * slots].chunks_mut(per * slots), |part, table| {
+                for piece in &hashed {
+                    let entries = &piece[part];
+                    for (j, &(bucket, entry)) in entries.iter().enumerate() {
+                        if let Some(&(ahead, _)) = entries.get(j + 12) {
+                            crate::hint::prefetch(table, ahead as usize * slots);
+                        }
+                        let slot = &mut table[bucket as usize * slots..][..slots];
+                        slot.copy_within(0..slots - 1, 1);
+                        slot[0] = entry;
+                    }
+                }
+            });
+        }
     }
     #[inline]
     fn prefetch(&self, kmer: u64) {
@@ -390,6 +436,18 @@ pub struct ParseStats {
     pub jumps: u64,
     pub rc_matches: u64,
     pub matched_bases: u64,
+}
+
+impl ParseStats {
+    pub(super) fn add(&mut self, o: &ParseStats) {
+        self.literals += o.literals;
+        self.matches += o.matches;
+        self.rep_matches += o.rep_matches;
+        self.near_matches += o.near_matches;
+        self.jumps += o.jumps;
+        self.rc_matches += o.rc_matches;
+        self.matched_bases += o.matched_bases;
+    }
 }
 
 const JUMP_W: usize = 64;
@@ -506,9 +564,6 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
     let mut idx = Index::new(n, p.step as usize, p.slots.max(1));
     let mut tokens = Vec::new();
     let mut st = ParseStats::default();
-    let kmask = if k == 32 { u64::MAX } else { (1u64 << (2 * k)) - 1 };
-    const AHEAD: usize = 16;
-    const NEAR_AHEAD: usize = 8;
     // anchor mode: later blocks index their own positions in a separate, per-block table so
     // that they never evict anchor entries or see other non-anchor genomes
     let max_blk = if anchored {
@@ -521,288 +576,15 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
     for b in 0..blocks.starts.len() {
         let bs = blocks.starts[b];
         let be = blocks.starts.get(b + 1).copied().unwrap_or(n).min(n);
-        let mut cache = RepCache::default();
-        cache.reset(blocks.scope(b));
-        let sc = cache.scope;
-        let mut i = bs;
-        let mut lit_start = bs;
-        let mut next_ins = if anchored && b > 0 {
-            bs
-        } else if b == 0 && prefix > 0 {
-            0 // the reference is indexed by the loop below, a batch at a time
-        } else {
-            next_ins_carry(bs, p.step as usize)
-        };
-        let mut roll = 0u64;
-        let mut roll_pos = usize::MAX;
-        let mut phits: u32 = 0;
-        let mut jump_ok = bs;
-        let use_own = anchored && b > 0;
-        if use_own {
+        let how = How { bs, be, scope: blocks.scope(b), smask, full_price: anchored };
+        if anchored && b > 0 {
             own.clear();
+            parse_block(s, p, &mut Two(&idx, &mut own), how, bs, &mut tokens, &mut st);
+            continue;
         }
-        let mut seeds: [Diag; 32] = [Diag::default(); 32];
-        // the k-mer AHEAD positions on, rolled like `roll`
-        let mut ahead_roll = 0u64;
-        let mut ahead_pos = usize::MAX;
-        // hashes (forward, reverse complement) of the k-mers looked ahead at, by position
-        let mut ring = [(usize::MAX, false, (0usize, 0u64), (0usize, 0u64)); AHEAD];
-        // the position where the last match ended
-        let mut after_match = usize::MAX;
-        // a match found, and the position where it is taken if none that reaches farther turns up
-        let mut held: Option<(Found, usize)> = None;
-
-        while i < be {
-            // positions passed since the last visit (many after a match): their buckets are
-            // asked for a batch at a time before anything is written to them
-            while next_ins + k <= i {
-                let table = if use_own { &mut own } else { &mut idx };
-                let mut keys = [0u64; 16];
-                let mut m = 0usize;
-                while m < keys.len() && next_ins + m * p.step as usize + k <= i {
-                    keys[m] = kmer_at(s, next_ins + m * p.step as usize, k) & smask;
-                    table.prefetch(keys[m]);
-                    m += 1;
-                }
-                for &key in &keys[..m] {
-                    table.insert(key, next_ins as u32);
-                    next_ins += p.step as usize;
-                }
-            }
-            if after_match == i {
-                for q in i..i + NEAR_AHEAD {
-                    let near = ring[q % AHEAD];
-                    if near.0 != q {
-                        break;
-                    }
-                    for pp in idx.get_hashed(near.2) {
-                        crate::hint::prefetch(s, pp);
-                    }
-                    for pos in idx.get_hashed(near.3) {
-                        crate::hint::prefetch(s, pos + k - 1);
-                    }
-                }
-            }
-            let room = be - i;
-            let mut best: Option<Found> = None;
-            let mut best_rep_len = 0usize;
-            let mut n_seeds = 0usize;
-            let consider = |best: &mut Option<Found>, cs: usize, m: Match, kind: Kind| {
-                let min = match kind {
-                    Kind::Rep(_) => p.min_rep,
-                    Kind::Near(_) => p.min_near,
-                    Kind::Far => p.min_match,
-                } as u64;
-                if m.len < min {
-                    return;
-                }
-                // going on along the same diagonal keeps the full price: a long match is cheaper
-                // than a run of literals, however well they are predicted. So does every match
-                // of a pack with anchors: a genome that may copy from a few anchors only is a
-                // patchwork of them, and a match that moves to the anchor that fits better is
-                // worth more than the bases it covers (REVIEW.md §14, B79)
-                let per_base = if kind == Kind::Rep(0) || cache.n == 0 || anchored { 32 } else { LITERAL_COST[(phits & 0xFFFF).count_ones() as usize] };
-                let score = per_base * m.len as i64 / 16 - kind_cost(kind, cs as u64, &m);
-                if score > 0 && best.is_none_or(|b| score > b.score) {
-                    *best = Some(Found { score, start: cs, m, kind });
-                }
-            };
-            for j in 0..cache.n {
-                let dg = cache.diag[j];
-                if let Some(r) = cache.ref_at(j, i as u64) {
-                    let l = if dg.rc {
-                        extend_rc(s, r as usize, i, room.min(sc.rc_cap(r)))
-                    } else {
-                        extend_fwd(s, r as usize, i, room.min(sc.fwd_cap(r)))
-                    };
-                    best_rep_len = best_rep_len.max(l);
-                    consider(&mut best, i, Match { rc: dg.rc, ref_start: r, len: l as u64 }, Kind::Rep(j as u8));
-                }
-            }
-            if best_rep_len < p.rep_good as usize && i + k <= be {
-                if roll_pos.wrapping_add(1) == i {
-                    roll = ((roll << 2) | s[i + k - 1] as u64) & kmask;
-                } else if roll_pos != i {
-                    roll = kmer_at(s, i, k);
-                }
-                roll_pos = i;
-                let fwd = roll & smask;
-                let mut here = ring[i % AHEAD];
-                if i + k + AHEAD <= be {
-                    if ahead_pos.wrapping_add(1) == i + AHEAD {
-                        ahead_roll = ((ahead_roll << 2) | s[i + AHEAD + k - 1] as u64) & kmask;
-                    } else if ahead_pos != i + AHEAD {
-                        ahead_roll = kmer_at(s, i + AHEAD, k);
-                    }
-                    ahead_pos = i + AHEAD;
-                    let (af, ar) = (ahead_roll & smask, rc_kmer(ahead_roll, p.k) & smask);
-                    let (hf, hr) = (idx.hash(af), idx.hash(ar));
-                    idx.prefetch_hashed(hf);
-                    idx.prefetch_hashed(hr);
-                    let slot = &mut ring[i % AHEAD];
-                    here = *slot;
-                    *slot = (i + AHEAD, af == ar, hf, hr);
-                    // the buckets asked for a while ago are here: ask for the sequence at their candidates
-                    let near = ring[(i + NEAR_AHEAD) % AHEAD];
-                    if near.0 == i + NEAR_AHEAD {
-                        for pp in idx.get_hashed(near.2) {
-                            crate::hint::prefetch(s, pp);
-                            crate::hint::prefetch(s, (pp + 63).min(n - 1));
-                        }
-                        for pos in idx.get_hashed(near.3) {
-                            crate::hint::prefetch(s, pos + k - 1);
-                            crate::hint::prefetch(s, (pos + k - 1).saturating_sub(63));
-                        }
-                    }
-                }
-                let lit_run = i - lit_start;
-                if here.0 != i {
-                    let r = rc_kmer(roll, p.k) & smask;
-                    here = (i, r == fwd, idx.hash(fwd), idx.hash(r));
-                }
-                let own_ref = &own;
-                let own_get = |key: u64| own_ref.get(key).take(if use_own { usize::MAX } else { 0 });
-                for pp in idx.get_hashed(here.2).chain(own_get(fwd)) {
-                    if !sc.ok(pp as u64) || pp >= i {
-                        continue;
-                    }
-                    if n_seeds < seeds.len() {
-                        seeds[n_seeds] = Diag { rc: false, d: (i - pp) as i64 };
-                        n_seeds += 1;
-                    }
-                    let l = extend_fwd(s, pp, i, room.min(sc.fwd_cap(pp as u64)));
-                    if l < p.min_rep as usize {
-                        continue;
-                    }
-                    let mut t = 0usize;
-                    while t < lit_run && pp > t && sc.ok((pp - 1 - t) as u64) && s[pp - 1 - t] == s[i - 1 - t] {
-                        t += 1;
-                    }
-                    let m = Match { rc: false, ref_start: (pp - t) as u64, len: (l + t) as u64 };
-                    let kind = cache.classify(&m, (i - t) as u64);
-                    consider(&mut best, i - t, m, kind);
-                }
-                if !here.1 {
-                    let rck = if use_own { rc_kmer(roll, p.k) & smask } else { 0 };
-                    for pos in idx.get_hashed(here.3).chain(own_get(rck)) {
-                        let q = pos + k - 1;
-                        if q >= i || !sc.ok(pos as u64) || !sc.ok(q as u64) {
-                            continue;
-                        }
-                        if n_seeds < seeds.len() {
-                            seeds[n_seeds] = Diag { rc: true, d: (i + q) as i64 };
-                            n_seeds += 1;
-                        }
-                        let l = extend_rc(s, q, i, room.min(sc.rc_cap(q as u64)));
-                        if l < p.min_rep as usize {
-                            continue;
-                        }
-                        let mut t = 0usize;
-                        while t < lit_run && q + 1 + t < i - 1 - t && sc.ok((q + 1 + t) as u64) && s[i - 1 - t] == 3 - s[q + 1 + t] {
-                            t += 1;
-                        }
-                        let m = Match { rc: true, ref_start: (q + t) as u64, len: (l + t) as u64 };
-                        let kind = cache.classify(&m, (i - t) as u64);
-                        consider(&mut best, i - t, m, kind);
-                    }
-                }
-            }
-            // A match is held back while the next positions are searched, and gives way to one that
-            // reaches farther. An alignment is found only where the index holds its k-mer, once in
-            // `step` positions, so the first one found need not be the longest. What goes on along
-            // the current diagonal is taken at once: holding it back too gains little more and
-            // makes encoding slower (DESIGN.md §28).
-            let mut take = None;
-            if let Some(b) = best.filter(|b| held.is_none_or(|(h, _)| b.end() > h.end())) {
-                if b.kind == Kind::Rep(0) {
-                    take = Some(b);
-                    held = None;
-                } else {
-                    held = Some((b, (i + p.step as usize).min(b.end())));
-                }
-            }
-            if take.is_none() {
-                if held.is_none() {
-                    let poor = cache.n == 0 || (phits & 0xFFFF).count_ones() < p.jump_poor;
-                    // older cached diagonals are re-tested only every 16th position; seeds always
-                    let n_rep_c = if i & 15 == 0 { cache.n } else { 1.min(cache.n) };
-                    if p.jump_min > 0 && i >= jump_ok && poor && (n_seeds > 0 || n_rep_c > 1) && i + JUMP_W <= be {
-                        let cur = if cache.n > 0 { ident(s, cache.diag[0], &sc, i, JUMP_W) } else { 0 };
-                        let mut bj: Option<(usize, Diag)> = None;
-                        let cands = seeds[..n_seeds].iter().chain(cache.diag[1.min(cache.n)..n_rep_c].iter());
-                        for &dg in cands {
-                            if cache.n > 0 && dg == cache.diag[0] {
-                                continue;
-                            }
-                            if dg.ref_in(i as u64, &sc).is_none() {
-                                continue;
-                            }
-                            let m = ident(s, dg, &sc, i, JUMP_W);
-                            if m >= p.jump_min as usize && m >= cur + p.jump_margin as usize && bj.is_none_or(|b| m > b.0) {
-                                bj = Some((m, dg));
-                            }
-                        }
-                        if let Some((_, dg)) = bj {
-                            let r = dg.ref_in(i as u64, &sc).unwrap();
-                            let m = Match { rc: dg.rc, ref_start: r, len: 0 };
-                            let kind = cache.classify(&m, i as u64);
-                            st.literals += (i - lit_start) as u64;
-                            st.jumps += 1;
-                            tokens.push(Token::new((i - lit_start) as u64, Some((m, kind))));
-                            cache.push(dg);
-                            lit_start = i;
-                            jump_ok = i + 1;
-                            phits = 0xFFFF;
-                            continue;
-                        }
-                    }
-                }
-                if cache.n > 0 {
-                    let dg = cache.diag[0];
-                    if let Some(r) = cache.ref_at(0, i as u64) {
-                        let bse = s[r as usize];
-                        let bse = if dg.rc { 3 - bse } else { bse };
-                        phits = (phits << 1) | (bse == s[i]) as u32;
-                    } else {
-                        phits <<= 1;
-                    }
-                }
-                i += 1;
-                if let Some((h, _)) = held.filter(|&(_, until)| i >= until) {
-                    take = Some(h);
-                    held = None;
-                }
-            }
-            if let Some(Found { start: cs, m, kind, .. }) = take {
-                debug_assert!(cs >= lit_start);
-                debug_assert_eq!(cache.classify(&m, cs as u64), kind);
-                st.literals += (cs - lit_start) as u64;
-                st.matches += 1;
-                st.rep_matches += matches!(kind, Kind::Rep(_)) as u64;
-                st.near_matches += matches!(kind, Kind::Near(_)) as u64;
-                st.rc_matches += m.rc as u64;
-                st.matched_bases += m.len;
-                tokens.push(Token::new((cs - lit_start) as u64, Some((m, kind))));
-                cache.push(Diag::of(&m, cs as u64));
-                i = cs + m.len as usize;
-                lit_start = i;
-                phits = 0xFFFF;
-                // nothing was asked for ahead of the positions after a match: their buckets
-                // are asked for here, and arrive while the k-mers of the match are indexed
-                let mut kmer = 0u64;
-                for q in i..(i + AHEAD).min((be + 1).saturating_sub(k)) {
-                    kmer = if q == i { kmer_at(s, q, k) } else { ((kmer << 2) | s[q + k - 1] as u64) & kmask };
-                    let (qf, qr) = (kmer & smask, rc_kmer(kmer, p.k) & smask);
-                    let (hf, hr) = (idx.hash(qf), idx.hash(qr));
-                    idx.prefetch_hashed(hf);
-                    idx.prefetch_hashed(hr);
-                    ring[q % AHEAD] = (q, qf == qr, hf, hr);
-                }
-                after_match = i;
-            }
-        }
-        st.literals += (be - lit_start) as u64;
-        tokens.push(Token::new((be - lit_start) as u64, None));
+        // the reference, if any, is indexed by the first block, a batch at a time
+        let from = if b == 0 && prefix > 0 { 0 } else { next_ins_carry(bs, p.step as usize) };
+        let mut next_ins = parse_block(s, p, &mut One(&mut idx), how, from, &mut tokens, &mut st);
         if anchored && b == 0 {
             // index the anchors' tail k-mers that end exactly at the boundary
             while next_ins + k <= be {
@@ -812,6 +594,389 @@ pub fn parse(s: &[u8], p: &MatchParams, blocks: &Blocks) -> (Vec<Token>, ParseSt
         }
     }
     (tokens, st)
+}
+
+/// The indexes a block is parsed with: the one its matches are looked up in, one of its own if it
+/// has that, and the one of the two its positions are added to.
+trait Tables {
+    fn main(&self) -> &Index;
+    fn own(&self) -> Option<&Index>;
+    fn indexed(&mut self) -> &mut Index;
+}
+
+/// One index for all.
+struct One<'a>(&'a mut Index);
+
+impl Tables for One<'_> {
+    #[inline(always)]
+    fn main(&self) -> &Index {
+        self.0
+    }
+    #[inline(always)]
+    fn own(&self) -> Option<&Index> {
+        None
+    }
+    #[inline(always)]
+    fn indexed(&mut self) -> &mut Index {
+        self.0
+    }
+}
+
+/// An index of earlier blocks that does not change, and the block's own.
+struct Two<'a>(&'a Index, &'a mut Index);
+
+impl Tables for Two<'_> {
+    #[inline(always)]
+    fn main(&self) -> &Index {
+        self.0
+    }
+    #[inline(always)]
+    fn own(&self) -> Option<&Index> {
+        Some(self.1)
+    }
+    #[inline(always)]
+    fn indexed(&mut self) -> &mut Index {
+        self.1
+    }
+}
+
+/// What to parse, and how.
+#[derive(Clone, Copy)]
+struct How {
+    bs: usize,
+    be: usize,
+    scope: Scope,
+    /// [`seed_mask`] of the parameters
+    smask: u64,
+    /// Every match saves the full price of the bases it covers (see `consider` below).
+    full_price: bool,
+}
+
+/// Parse one block, `s[bs..be]`, and add its tokens to `tokens`. Its positions are indexed from
+/// `next_ins` on; returns the first that is not.
+fn parse_block<T: Tables>(s: &[u8], p: &MatchParams, tables: &mut T, how: How, mut next_ins: usize, tokens: &mut Vec<Token>, st: &mut ParseStats) -> usize {
+    const AHEAD: usize = 16;
+    const NEAR_AHEAD: usize = 8;
+    let How { bs, be, scope, smask, full_price } = how;
+    let (n, k) = (s.len(), p.k as usize);
+    let kmask = if k == 32 { u64::MAX } else { (1u64 << (2 * k)) - 1 };
+    let mut cache = RepCache::default();
+    cache.reset(scope);
+    let sc = cache.scope;
+    let mut i = bs;
+    let mut lit_start = bs;
+    let mut roll = 0u64;
+    let mut roll_pos = usize::MAX;
+    let mut phits: u32 = 0;
+    let mut jump_ok = bs;
+    let mut seeds: [Diag; 32] = [Diag::default(); 32];
+    // the k-mer AHEAD positions on, rolled like `roll`
+    let mut ahead_roll = 0u64;
+    let mut ahead_pos = usize::MAX;
+    // hashes (forward, reverse complement) of the k-mers looked ahead at, by position
+    let mut ring = [(usize::MAX, false, (0usize, 0u64), (0usize, 0u64)); AHEAD];
+    // the position where the last match ended
+    let mut after_match = usize::MAX;
+    // a match found, and the position where it is taken if none that reaches farther turns up
+    let mut held: Option<(Found, usize)> = None;
+
+    while i < be {
+        // positions passed since the last visit (many after a match): their buckets are
+        // asked for a batch at a time before anything is written to them
+        while next_ins + k <= i {
+            let table = tables.indexed();
+            let mut keys = [0u64; 16];
+            let mut m = 0usize;
+            while m < keys.len() && next_ins + m * p.step as usize + k <= i {
+                keys[m] = kmer_at(s, next_ins + m * p.step as usize, k) & smask;
+                table.prefetch(keys[m]);
+                m += 1;
+            }
+            for &key in &keys[..m] {
+                table.insert(key, next_ins as u32);
+                next_ins += p.step as usize;
+            }
+        }
+        if after_match == i {
+            for q in i..i + NEAR_AHEAD {
+                let near = ring[q % AHEAD];
+                if near.0 != q {
+                    break;
+                }
+                for pp in tables.main().get_hashed(near.2) {
+                    crate::hint::prefetch(s, pp);
+                }
+                for pos in tables.main().get_hashed(near.3) {
+                    crate::hint::prefetch(s, pos + k - 1);
+                }
+            }
+        }
+        let room = be - i;
+        let mut best: Option<Found> = None;
+        let mut best_rep_len = 0usize;
+        let mut n_seeds = 0usize;
+        let consider = |best: &mut Option<Found>, cs: usize, m: Match, kind: Kind| {
+            let min = match kind {
+                Kind::Rep(_) => p.min_rep,
+                Kind::Near(_) => p.min_near,
+                Kind::Far => p.min_match,
+            } as u64;
+            if m.len < min {
+                return;
+            }
+            // going on along the same diagonal keeps the full price: a long match is cheaper
+            // than a run of literals, however well they are predicted. So does every match
+            // of a pack with anchors: a genome that may copy from a few anchors only is a
+            // patchwork of them, and a match that moves to the anchor that fits better is
+            // worth more than the bases it covers (REVIEW.md §14, B79)
+            let per_base = if kind == Kind::Rep(0) || cache.n == 0 || full_price { 32 } else { LITERAL_COST[(phits & 0xFFFF).count_ones() as usize] };
+            let score = per_base * m.len as i64 / 16 - kind_cost(kind, cs as u64, &m);
+            if score > 0 && best.is_none_or(|b| score > b.score) {
+                *best = Some(Found { score, start: cs, m, kind });
+            }
+        };
+        for j in 0..cache.n {
+            let dg = cache.diag[j];
+            if let Some(r) = cache.ref_at(j, i as u64) {
+                let l = if dg.rc {
+                    extend_rc(s, r as usize, i, room.min(sc.rc_cap(r)))
+                } else {
+                    extend_fwd(s, r as usize, i, room.min(sc.fwd_cap(r)))
+                };
+                best_rep_len = best_rep_len.max(l);
+                consider(&mut best, i, Match { rc: dg.rc, ref_start: r, len: l as u64 }, Kind::Rep(j as u8));
+            }
+        }
+        if best_rep_len < p.rep_good as usize && i + k <= be {
+            if roll_pos.wrapping_add(1) == i {
+                roll = ((roll << 2) | s[i + k - 1] as u64) & kmask;
+            } else if roll_pos != i {
+                roll = kmer_at(s, i, k);
+            }
+            roll_pos = i;
+            let fwd = roll & smask;
+            let mut here = ring[i % AHEAD];
+            if i + k + AHEAD <= be {
+                if ahead_pos.wrapping_add(1) == i + AHEAD {
+                    ahead_roll = ((ahead_roll << 2) | s[i + AHEAD + k - 1] as u64) & kmask;
+                } else if ahead_pos != i + AHEAD {
+                    ahead_roll = kmer_at(s, i + AHEAD, k);
+                }
+                ahead_pos = i + AHEAD;
+                let (af, ar) = (ahead_roll & smask, rc_kmer(ahead_roll, p.k) & smask);
+                let (hf, hr) = (tables.main().hash(af), tables.main().hash(ar));
+                tables.main().prefetch_hashed(hf);
+                tables.main().prefetch_hashed(hr);
+                let slot = &mut ring[i % AHEAD];
+                here = *slot;
+                *slot = (i + AHEAD, af == ar, hf, hr);
+                // the buckets asked for a while ago are here: ask for the sequence at their candidates
+                let near = ring[(i + NEAR_AHEAD) % AHEAD];
+                if near.0 == i + NEAR_AHEAD {
+                    for pp in tables.main().get_hashed(near.2) {
+                        crate::hint::prefetch(s, pp);
+                        crate::hint::prefetch(s, (pp + 63).min(n - 1));
+                    }
+                    for pos in tables.main().get_hashed(near.3) {
+                        crate::hint::prefetch(s, pos + k - 1);
+                        crate::hint::prefetch(s, (pos + k - 1).saturating_sub(63));
+                    }
+                }
+            }
+            let lit_run = i - lit_start;
+            if here.0 != i {
+                let r = rc_kmer(roll, p.k) & smask;
+                here = (i, r == fwd, tables.main().hash(fwd), tables.main().hash(r));
+            }
+            let own_get = |key: u64| tables.own().into_iter().flat_map(move |own| own.get(key));
+            for pp in tables.main().get_hashed(here.2).chain(own_get(fwd)) {
+                if !sc.ok(pp as u64) || pp >= i {
+                    continue;
+                }
+                if n_seeds < seeds.len() {
+                    seeds[n_seeds] = Diag { rc: false, d: (i - pp) as i64 };
+                    n_seeds += 1;
+                }
+                let l = extend_fwd(s, pp, i, room.min(sc.fwd_cap(pp as u64)));
+                if l < p.min_rep as usize {
+                    continue;
+                }
+                let mut t = 0usize;
+                while t < lit_run && pp > t && sc.ok((pp - 1 - t) as u64) && s[pp - 1 - t] == s[i - 1 - t] {
+                    t += 1;
+                }
+                let m = Match { rc: false, ref_start: (pp - t) as u64, len: (l + t) as u64 };
+                let kind = cache.classify(&m, (i - t) as u64);
+                consider(&mut best, i - t, m, kind);
+            }
+            if !here.1 {
+                let rck = if tables.own().is_some() { rc_kmer(roll, p.k) & smask } else { 0 };
+                for pos in tables.main().get_hashed(here.3).chain(own_get(rck)) {
+                    let q = pos + k - 1;
+                    if q >= i || !sc.ok(pos as u64) || !sc.ok(q as u64) {
+                        continue;
+                    }
+                    if n_seeds < seeds.len() {
+                        seeds[n_seeds] = Diag { rc: true, d: (i + q) as i64 };
+                        n_seeds += 1;
+                    }
+                    let l = extend_rc(s, q, i, room.min(sc.rc_cap(q as u64)));
+                    if l < p.min_rep as usize {
+                        continue;
+                    }
+                    let mut t = 0usize;
+                    while t < lit_run && q + 1 + t < i - 1 - t && sc.ok((q + 1 + t) as u64) && s[i - 1 - t] == 3 - s[q + 1 + t] {
+                        t += 1;
+                    }
+                    let m = Match { rc: true, ref_start: (q + t) as u64, len: (l + t) as u64 };
+                    let kind = cache.classify(&m, (i - t) as u64);
+                    consider(&mut best, i - t, m, kind);
+                }
+            }
+        }
+        // A match is held back while the next positions are searched, and gives way to one that
+        // reaches farther. An alignment is found only where the index holds its k-mer, once in
+        // `step` positions, so the first one found need not be the longest. What goes on along
+        // the current diagonal is taken at once: holding it back too gains little more and
+        // makes encoding slower (DESIGN.md §28).
+        let mut take = None;
+        if let Some(b) = best.filter(|b| held.is_none_or(|(h, _)| b.end() > h.end())) {
+            if b.kind == Kind::Rep(0) {
+                take = Some(b);
+                held = None;
+            } else {
+                held = Some((b, (i + p.step as usize).min(b.end())));
+            }
+        }
+        if take.is_none() {
+            if held.is_none() {
+                let poor = cache.n == 0 || (phits & 0xFFFF).count_ones() < p.jump_poor;
+                // older cached diagonals are re-tested only every 16th position; seeds always
+                let n_rep_c = if i & 15 == 0 { cache.n } else { 1.min(cache.n) };
+                if p.jump_min > 0 && i >= jump_ok && poor && (n_seeds > 0 || n_rep_c > 1) && i + JUMP_W <= be {
+                    let cur = if cache.n > 0 { ident(s, cache.diag[0], &sc, i, JUMP_W) } else { 0 };
+                    let mut bj: Option<(usize, Diag)> = None;
+                    let cands = seeds[..n_seeds].iter().chain(cache.diag[1.min(cache.n)..n_rep_c].iter());
+                    for &dg in cands {
+                        if cache.n > 0 && dg == cache.diag[0] {
+                            continue;
+                        }
+                        if dg.ref_in(i as u64, &sc).is_none() {
+                            continue;
+                        }
+                        let m = ident(s, dg, &sc, i, JUMP_W);
+                        if m >= p.jump_min as usize && m >= cur + p.jump_margin as usize && bj.is_none_or(|b| m > b.0) {
+                            bj = Some((m, dg));
+                        }
+                    }
+                    if let Some((_, dg)) = bj {
+                        let r = dg.ref_in(i as u64, &sc).unwrap();
+                        let m = Match { rc: dg.rc, ref_start: r, len: 0 };
+                        let kind = cache.classify(&m, i as u64);
+                        st.literals += (i - lit_start) as u64;
+                        st.jumps += 1;
+                        tokens.push(Token::new((i - lit_start) as u64, Some((m, kind))));
+                        cache.push(dg);
+                        lit_start = i;
+                        jump_ok = i + 1;
+                        phits = 0xFFFF;
+                        continue;
+                    }
+                }
+            }
+            if cache.n > 0 {
+                let dg = cache.diag[0];
+                if let Some(r) = cache.ref_at(0, i as u64) {
+                    let bse = s[r as usize];
+                    let bse = if dg.rc { 3 - bse } else { bse };
+                    phits = (phits << 1) | (bse == s[i]) as u32;
+                } else {
+                    phits <<= 1;
+                }
+            }
+            i += 1;
+            if let Some((h, _)) = held.filter(|&(_, until)| i >= until) {
+                take = Some(h);
+                held = None;
+            }
+        }
+        if let Some(Found { start: cs, m, kind, .. }) = take {
+            debug_assert!(cs >= lit_start);
+            debug_assert_eq!(cache.classify(&m, cs as u64), kind);
+            st.literals += (cs - lit_start) as u64;
+            st.matches += 1;
+            st.rep_matches += matches!(kind, Kind::Rep(_)) as u64;
+            st.near_matches += matches!(kind, Kind::Near(_)) as u64;
+            st.rc_matches += m.rc as u64;
+            st.matched_bases += m.len;
+            tokens.push(Token::new((cs - lit_start) as u64, Some((m, kind))));
+            cache.push(Diag::of(&m, cs as u64));
+            i = cs + m.len as usize;
+            lit_start = i;
+            phits = 0xFFFF;
+            // nothing was asked for ahead of the positions after a match: their buckets
+            // are asked for here, and arrive while the k-mers of the match are indexed
+            let mut kmer = 0u64;
+            for q in i..(i + AHEAD).min((be + 1).saturating_sub(k)) {
+                kmer = if q == i { kmer_at(s, q, k) } else { ((kmer << 2) | s[q + k - 1] as u64) & kmask };
+                let (qf, qr) = (kmer & smask, rc_kmer(kmer, p.k) & smask);
+                let (hf, hr) = (tables.main().hash(qf), tables.main().hash(qr));
+                tables.main().prefetch_hashed(hf);
+                tables.main().prefetch_hashed(hr);
+                ring[q % AHEAD] = (q, qf == qr, hf, hr);
+            }
+            after_match = i;
+        }
+    }
+    st.literals += (be - lit_start) as u64;
+    tokens.push(Token::new((be - lit_start) as u64, None));
+    next_ins
+}
+
+/// Blocks parsed side by side: `spans` of `s`, each of which may copy from what comes before the
+/// first of them, which `idx` holds, and from itself. Returns the tokens of each, in order, passed
+/// through `then` on the thread that found them.
+pub(super) fn parse_apart<R: Send + Sync>(s: &[u8], p: &MatchParams, idx: &Index, spare: &Spare, spans: &[(usize, usize)], then: impl Fn(usize, Vec<Token>) -> R + Sync) -> Vec<(R, ParseStats)> {
+    let first = spans[0].0;
+    let smask = seed_mask(p.k, p.spaced);
+    crate::share::map(spans.len(), |i| {
+        let (bs, be) = spans[i];
+        let mut own = spare.take();
+        let mut st = ParseStats::default();
+        let mut tokens = Vec::new();
+        let scope = Scope { anchor_end: first as u64, block_start: bs as u64 };
+        let how = How { bs, be, scope, smask, full_price: false };
+        parse_block(s, p, &mut Two(idx, &mut own), how, next_ins_carry(bs, p.step as usize), &mut tokens, &mut st);
+        spare.give(own);
+        (then(i, tokens), st)
+    })
+}
+
+/// Indexes for blocks of at most `largest` symbols, used again.
+pub(super) struct Spare {
+    free: std::sync::Mutex<Vec<Index>>,
+    largest: usize,
+    step: usize,
+    slots: usize,
+}
+
+impl Spare {
+    pub fn new(largest: usize, p: &MatchParams) -> Spare {
+        Spare { free: Default::default(), largest, step: p.step as usize, slots: p.slots.max(1) }
+    }
+    fn take(&self) -> Index {
+        let used = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        match used {
+            Some(mut i) => {
+                i.clear();
+                i
+            }
+            None => Index::new(self.largest, self.step, self.slots),
+        }
+    }
+    fn give(&self, i: Index) {
+        self.free.lock().unwrap_or_else(|e| e.into_inner()).push(i);
+    }
 }
 
 /// First indexed position at or after `bs` on the global sampling grid (`0, step, 2 step, ...`).

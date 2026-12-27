@@ -13,13 +13,23 @@
 //!        | anchor_end | n_blocks | per block: (n_symbols, coded_len) | exc_len | exc (zstd)
 //!        | coded bytes of each block
 //! ```
-//! `"GSQ6"` adds the length and xxh3 of a reference prefix after `n_symbols`. `"GSQ3"` and
+//! `"GSQ6"` adds the length and xxh3 of a reference prefix after `n_symbols`. `"GSQ7"` is a stream
+//! in pieces ([`encode_pieces`]), which several threads can code and decode ([`pieces`]):
+//! ```text
+//! "GSQ7" | n_residues | n_symbols | n_reference | xxh3 (if n_reference > 0) | min_far | min_rep
+//!        | min_near | n_blocks | per block: (n_symbols, coded_len)
+//!        | n_runs | per run: (n_blocks, block its statistics start from + 1, or 0)
+//!        | exc_len | exc (zstd) | coded bytes of each block
+//! ```
+//! `"GSQ3"` and
 //! `"GSQ4"` were the same layout with a binary arithmetic coder, a context-mixing literal
 //! model and its three sizes after `min_near`; they are no longer read.
 
 pub mod coder;
 pub mod lit;
 pub mod matcher;
+mod pieces;
+mod shared;
 
 use crate::varint::{Reader, Writer};
 use anyhow::{bail, Context, Result};
@@ -33,6 +43,8 @@ use matcher::{Blocks, Diag, Kind, Match, RepCache, Scope, Token, N_REP};
 const MAGIC: &[u8; 4] = b"GSQ5";
 /// Same as GSQ5 plus a reference prefix (symbols of another stream that matches may use).
 const MAGIC_REF: &[u8; 4] = b"GSQ6";
+/// Pieces that are coded and decoded side by side, with or without a reference prefix.
+const MAGIC_PIECES: &[u8; 4] = b"GSQ7";
 
 const SYM_OF: [u8; 256] = {
     let mut t = [255u8; 256];
@@ -157,8 +169,9 @@ fn to_ascii(buf: &mut [u8]) {
     }
 }
 
-/// Expand `buf` (first `n_sym` bytes: symbols; length `n_res`) into residues in place.
-fn join_in_place(buf: &mut [u8], n_sym: usize, exc: &[u8]) -> Result<()> {
+/// Expand `buf` (first `n_sym` bytes: symbols; length `n_res`) into residues in place, with the
+/// help of other threads if `shared`.
+fn join_in_place(buf: &mut [u8], n_sym: usize, exc: &[u8], shared: bool) -> Result<()> {
     let n_res = buf.len();
     let mut r = Reader::new(exc);
     // exception runs as (residue start, length, byte)
@@ -177,6 +190,10 @@ fn join_in_place(buf: &mut [u8], n_sym: usize, exc: &[u8]) -> Result<()> {
     // walk backwards: symbols move right by the exception bases before them
     let mut src = n_sym; // end of unexpanded symbols
     let mut dst = n_res; // end of expanded residues
+    let to_ascii = |part: &mut [u8]| if !shared { to_ascii(part) };
+    if shared {
+        pieces::to_ascii_shared(&mut buf[..n_sym]);
+    }
     for &(start, len, b) in runs.iter().rev() {
         let tail = dst - (start + len);
         buf.copy_within(src - tail..src, start + len);
@@ -239,6 +256,7 @@ fn next_run(r: &mut Reader, pos: &mut usize, limit: usize, what: &str) -> Result
 }
 
 /// Models shared by encoder and decoder; the order of coding calls defines the format.
+#[derive(Clone)]
 struct Models {
     lits: [NumCoder; 3],
     is_jump: [Bm; 3],
@@ -278,14 +296,14 @@ impl Models {
 
 /// Base aligned with `pos` on the most recent match diagonal (4 if none).
 #[inline(always)]
-fn predict(s: &[u8], cache: &RepCache, pos: usize) -> u8 {
+fn predict(sym_at: impl Fn(usize) -> u8, cache: &RepCache, pos: usize) -> u8 {
     if cache.n == 0 {
         return 4;
     }
     let d = cache.diag[0];
     match cache.ref_at(0, pos as u64) {
         Some(r) => {
-            let b = s[r as usize];
+            let b = sym_at(r as usize);
             if d.rc {
                 3 - b
             } else {
@@ -298,12 +316,12 @@ fn predict(s: &[u8], cache: &RepCache, pos: usize) -> u8 {
 
 /// Context history at `pos`, using only symbols of the current block (from `bs`).
 #[inline]
-fn hist_at(s: &[u8], bs: usize, pos: usize) -> u64 {
+fn hist_at(sym_at: impl Fn(usize) -> u8, bs: usize, pos: usize) -> u64 {
     // the literal model reads the last six symbols only
     let start = pos.saturating_sub(6).max(bs);
     let mut h = 0u64;
-    for &b in &s[start..pos] {
-        h = (h << 2) | b as u64;
+    for i in start..pos {
+        h = (h << 2) | sym_at(i) as u64;
     }
     h
 }
@@ -400,74 +418,169 @@ fn match_len(coded: u64, min: u64) -> Result<u64> {
     coded.checked_add(min).filter(|&l| l <= u32::MAX as u64).context("corrupt gseq stream: bad match length")
 }
 
+/// Code the tokens of each block with fresh models.
 fn encode_symbols(s: &[u8], tokens: &[Token], p: &MatchParams, blocks: &Blocks) -> (Vec<Vec<u8>>, [f64; 8]) {
-    let mins = Mins { far: p.min_match as u64, rep: p.min_rep as u64, near: p.min_near as u64 };
-    let n = s.len();
     let mut out = Vec::with_capacity(blocks.starts.len());
     let mut cost = [0f64; 8];
-    let mut ti = 0usize;
-    for b in 0..blocks.starts.len() {
-        let bs = blocks.starts[b];
-        let be = blocks.starts.get(b + 1).copied().unwrap_or(n);
-        let mut c = Encoder::new();
-        c.track = p.track_cost;
-        let mut m = Models::new();
-        let mut pos = bs;
-        let mut hist = 0u64;
-        let mut cache = RepCache::default();
-        cache.reset(blocks.scope(b));
-        let mut lctx = 0usize;
-        loop {
-            let t = &tokens[ti];
-            ti += 1;
-            if pos == be {
-                // empty tail token of this block
-                debug_assert!(t.m().is_none() && t.lits() == 0);
-                break;
-            }
-            c.cat = 0;
-            m.lits[lctx].code(&mut c, t.lits());
-            c.cat = 1;
-            for _ in 0..t.lits() {
-                let sym = s[pos];
-                let pr = if m.lit.wants_pred() { predict(s, &cache, pos) } else { 4 };
-                m.lit.encode(&mut c, hist, pr, sym);
-                hist = (hist << 2) | sym as u64;
-                pos += 1;
-            }
-            if pos == be {
-                debug_assert!(t.m().is_none());
-                break;
-            }
-            let (mt, kind) = t.m().expect("token stream ends early");
-            code_match(&mut c, &mut m, &cache, pos as u64, t.lits() == 0, lctx, mins, Some((mt, kind))).expect("encoder match");
-            cache.push(Diag::of(&mt, pos as u64));
-            if mt.len == 0 {
-                m.lit.after_jump();
-                lctx = 2;
-                continue;
-            }
-            m.lit.after_match();
-            lctx = matches!(kind, Kind::Rep(_)) as usize;
-            pos += mt.len as usize;
-            hist = hist_at(s, bs, pos);
-        }
-        for (a, x) in cost.iter_mut().zip(c.cost.iter()) {
-            *a += x;
-        }
-        out.push(c.finish());
+    let mut tokens = tokens.iter();
+    for (b, &bs) in blocks.starts.iter().enumerate() {
+        let be = blocks.starts.get(b + 1).copied().unwrap_or(s.len());
+        let (bytes, c) = encode_block(s, &mut tokens, p, bs, be, blocks.scope(b), &mut Models::new());
+        cost.iter_mut().zip(c).for_each(|(a, x)| *a += x);
+        out.push(bytes);
     }
-    debug_assert_eq!(ti, tokens.len());
+    debug_assert!(tokens.next().is_none());
     (out, cost)
 }
 
-/// Decode block `[bs, be)` of the symbol buffer `s` (earlier referenced blocks already filled),
-/// stopping once position `stop` (<= be) is reached.
+/// Code block `[bs, be)`, taking its tokens from `tokens`, with the models `m`. Returns its bytes and
+/// their cost by category (see [`EncodeStats::cost`]).
+fn encode_block<'t>(s: &[u8], tokens: &mut impl Iterator<Item = &'t Token>, p: &MatchParams, bs: usize, be: usize, scope: Scope, m: &mut Models) -> (Vec<u8>, [f64; 8]) {
+    let mins = Mins { far: p.min_match as u64, rep: p.min_rep as u64, near: p.min_near as u64 };
+    let mut c = Encoder::new();
+    c.track = p.track_cost;
+    let mut pos = bs;
+    let mut hist = 0u64;
+    let mut cache = RepCache::default();
+    cache.reset(scope);
+    let mut lctx = 0usize;
+    loop {
+        let t = tokens.next().expect("token stream ends early");
+        if pos == be {
+            // empty tail token of this block
+            debug_assert!(t.m().is_none() && t.lits() == 0);
+            break;
+        }
+        c.cat = 0;
+        m.lits[lctx].code(&mut c, t.lits());
+        c.cat = 1;
+        for _ in 0..t.lits() {
+            let sym = s[pos];
+            let pr = if m.lit.wants_pred() { predict(|i| s[i], &cache, pos) } else { 4 };
+            m.lit.encode(&mut c, hist, pr, sym);
+            hist = (hist << 2) | sym as u64;
+            pos += 1;
+        }
+        if pos == be {
+            debug_assert!(t.m().is_none());
+            break;
+        }
+        let (mt, kind) = t.m().expect("token stream ends early");
+        code_match(&mut c, m, &cache, pos as u64, t.lits() == 0, lctx, mins, Some((mt, kind))).expect("encoder match");
+        cache.push(Diag::of(&mt, pos as u64));
+        if mt.len == 0 {
+            m.lit.after_jump();
+            lctx = 2;
+            continue;
+        }
+        m.lit.after_match();
+        lctx = matches!(kind, Kind::Rep(_)) as usize;
+        pos += mt.len as usize;
+        hist = hist_at(|i| s[i], bs, pos);
+    }
+    (c.finish(), c.cost)
+}
+
+/// Where the symbols of a block are decoded to: one after another, from what comes before them.
+/// Positions are those of the whole stream, and those written to follow on each other.
+trait Sink {
+    fn literals(&mut self, m: &mut LitModel, c: &mut Decoder, pos: usize, n: usize, hist: u64, cache: &RepCache) -> u64;
+    /// Copy `len` symbols from `r` on to `pos`, which is after `r`; or, for `copy_rc`, the
+    /// complements of `r`, `r - 1` and so on (`len <= r + 1`).
+    fn copy(&mut self, pos: usize, r: usize, len: usize) -> Result<()>;
+    fn copy_rc(&mut self, pos: usize, r: usize, len: usize) -> Result<()>;
+    fn hist(&self, bs: usize, pos: usize) -> u64;
+}
+
+impl Sink for [u8] {
+    #[inline]
+    fn literals(&mut self, m: &mut LitModel, c: &mut Decoder, pos: usize, n: usize, hist: u64, cache: &RepCache) -> u64 {
+        m.decode_run(c, &mut self[..pos + n], pos, n, hist, cache)
+    }
+    #[inline]
+    fn copy(&mut self, pos: usize, r: usize, len: usize) -> Result<()> {
+        if r + len <= pos {
+            self.copy_within(r..r + len, pos);
+        } else {
+            for j in 0..len {
+                self[pos + j] = self[r + j];
+            }
+        }
+        Ok(())
+    }
+    #[inline]
+    fn copy_rc(&mut self, pos: usize, r: usize, len: usize) -> Result<()> {
+        let (src, dst) = self.split_at_mut(pos);
+        for (d, &b) in dst[..len].iter_mut().zip(src[r + 1 - len..=r].iter().rev()) {
+            *d = 3 - b;
+        }
+        Ok(())
+    }
+    #[inline]
+    fn hist(&self, bs: usize, pos: usize) -> u64 {
+        hist_at(|i| self[i], bs, pos)
+    }
+}
+
+impl lit::Symbols for shared::Block<'_> {
+    #[inline(always)]
+    fn get(&self, i: usize) -> u8 {
+        shared::Block::get(self, i)
+    }
+    #[inline(always)]
+    fn put(&mut self, at: usize, sym: u8) {
+        debug_assert_eq!(at, self.pos());
+        shared::Block::put(self, sym);
+    }
+}
+
+impl Sink for shared::Block<'_> {
+    fn literals(&mut self, m: &mut LitModel, c: &mut Decoder, pos: usize, n: usize, mut hist: u64, cache: &RepCache) -> u64 {
+        // a long run bit by bit: neither does it wait for all that its predictions need before it
+        // starts, nor do others wait for all of it
+        const SOME: usize = 512;
+        for from in (pos..pos + n).step_by(SOME) {
+            let some = SOME.min(pos + n - from);
+            // without predictions, there are none until the next match or jump
+            if cache.n > 0 && m.wants_pred() {
+                let (d, a, e) = (cache.diag[0], from as i64, (from + some) as i64);
+                let (lo, hi) = if d.rc { (d.d - e + 1, d.d - a + 1) } else { (a - d.d, e - d.d) };
+                self.want(lo.max(0) as usize, hi.max(0) as usize);
+            }
+            hist = m.decode_run(c, self, from, some, hist, cache);
+            self.tell_sometimes();
+        }
+        hist
+    }
+    fn copy(&mut self, pos: usize, r: usize, len: usize) -> Result<()> {
+        debug_assert_eq!(pos, self.pos());
+        if !shared::Block::copy(self, r, len) {
+            bail!("corrupt gseq stream: match out of range");
+        }
+        self.tell_sometimes();
+        Ok(())
+    }
+    fn copy_rc(&mut self, pos: usize, r: usize, len: usize) -> Result<()> {
+        debug_assert_eq!(pos, self.pos());
+        if !shared::Block::copy_rc(self, r, len) {
+            bail!("corrupt gseq stream: match out of range");
+        }
+        self.tell_sometimes();
+        Ok(())
+    }
+    #[inline]
+    fn hist(&self, bs: usize, pos: usize) -> u64 {
+        hist_at(|i| self.get(i), bs, pos)
+    }
+}
+
+/// Decode block `[bs, be)` to `s` (earlier referenced blocks already there, or on their way),
+/// stopping once position `stop` (<= be) is reached. `m` are the models to start from, and at the
+/// end those the block leaves.
 #[allow(clippy::too_many_arguments)]
-fn decode_symbols(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize, scope: Scope, mins: Mins) -> Result<()> {
+fn decode_symbols<S: Sink + ?Sized>(data: &[u8], s: &mut S, bs: usize, be: usize, stop: usize, scope: Scope, mins: Mins, m: &mut Models) -> Result<()> {
     let n = be;
     let mut c = Decoder::new(data);
-    let mut m = Models::new();
     let mut pos = bs;
     let mut hist = 0u64;
     let mut cache = RepCache::default();
@@ -485,7 +598,7 @@ fn decode_symbols(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize, 
         // buffer may have no room for it
         let lits = (lits as usize).min(stop - pos);
         if lits > 0 {
-            hist = m.lit.decode_run(&mut c, s, pos, lits, hist, &cache);
+            hist = s.literals(&mut m.lit, &mut c, pos, lits, hist, &cache);
             pos += lits;
         }
         if pos == stop {
@@ -494,7 +607,7 @@ fn decode_symbols(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize, 
         if c.overrun() {
             bail!("corrupt gseq stream: truncated");
         }
-        let (mt, kind) = code_match(&mut c, &mut m, &cache, pos as u64, lits == 0, lctx, mins, None)?;
+        let (mt, kind) = code_match(&mut c, m, &cache, pos as u64, lits == 0, lctx, mins, None)?;
         let len = mt.len as usize;
         if len == 0 {
             if jumped_at == pos {
@@ -520,22 +633,15 @@ fn decode_symbols(data: &[u8], s: &mut [u8], bs: usize, be: usize, stop: usize, 
             if len > r + 1 {
                 bail!("corrupt gseq stream: rc match before start");
             }
-            let (src, dst) = s.split_at_mut(pos);
-            for (d, &b) in dst[..len].iter_mut().zip(src[r + 1 - len..=r].iter().rev()) {
-                *d = 3 - b;
-            }
-        } else if r + len <= pos {
-            s.copy_within(r..r + len, pos);
+            s.copy_rc(pos, r, len)?;
         } else {
-            for j in 0..len {
-                s[pos + j] = s[r + j];
-            }
+            s.copy(pos, r, len)?;
         }
         cache.push(Diag::of(&mt, pos as u64));
         m.lit.after_match();
         lctx = matches!(kind, Kind::Rep(_)) as usize;
         pos += len;
-        hist = hist_at(s, bs, pos);
+        hist = s.hist(bs, pos);
     }
     if stop == be && c.overrun() {
         bail!("corrupt gseq stream: truncated");
@@ -606,7 +712,30 @@ pub fn symbols_of(mut residues: Vec<u8>) -> Vec<u8> {
 /// Like [`encode_owned`], but matches may also use `reference` (2-bit symbols, see
 /// [`symbols_of`] and [`GseqStream::decode_symbols`]); decoding then needs the same reference.
 /// Anchor mode is ignored when a reference is given.
-pub fn encode_owned_ref(mut buf: Vec<u8>, p: &MatchParams, genome_res: &[u64], anchors: usize, reference: Vec<u8>) -> Result<(Vec<u8>, EncodeStats)> {
+pub fn encode_owned_ref(buf: Vec<u8>, p: &MatchParams, genome_res: &[u64], anchors: usize, reference: Vec<u8>) -> Result<(Vec<u8>, EncodeStats)> {
+    encode_split(buf, p, genome_res, if anchors > 0 { Split::Anchors(anchors) } else { Split::None }, reference)
+}
+
+/// Like [`encode_owned_ref`], in pieces of about `piece` residues (at least 1), which the threads of
+/// the current pool code side by side, and which several threads can decode ([`pieces`]). The bytes
+/// do not depend on the number of threads. They are 1 to 2% more than without pieces, for pieces of
+/// [`PIECE`].
+pub fn encode_pieces(buf: Vec<u8>, p: &MatchParams, genome_res: &[u64], piece: u64, reference: Vec<u8>) -> Result<(Vec<u8>, EncodeStats)> {
+    encode_split(buf, p, genome_res, Split::Pieces(usize::try_from(piece).unwrap_or(usize::MAX)), reference)
+}
+
+/// The size of pieces that suits bacterial genomes: a smaller one costs more space, and with a larger
+/// one a genome gives fewer threads work.
+pub const PIECE: u64 = 600_000;
+
+/// How a stream is divided into blocks.
+enum Split {
+    None,
+    Anchors(usize),
+    Pieces(usize),
+}
+
+fn encode_split(mut buf: Vec<u8>, p: &MatchParams, genome_res: &[u64], split: Split, reference: Vec<u8>) -> Result<(Vec<u8>, EncodeStats)> {
     let n_res = buf.len();
     if n_res as u64 > MAX_RESIDUES {
         bail!("gseq: stream too large ({} residues)", n_res);
@@ -629,46 +758,83 @@ pub fn encode_owned_ref(mut buf: Vec<u8>, p: &MatchParams, genome_res: &[u64], a
     } else {
         buf
     };
-    let blocks = if prefix > 0 {
-        Blocks::after_prefix(prefix)
-    } else if anchors > 0 && genome_res.len() > anchors {
+    // where the symbols of each genome end
+    let genome_ends = || -> Result<Vec<usize>> {
         let (runs, cum, _) = parse_exc(&exc, n_res)?;
         let runs2: Vec<(usize, usize)> = runs.iter().map(|&(a, l, _)| (a, l)).collect();
-        let mut starts = vec![0usize];
         let mut r = 0usize;
-        for (gi, &gl) in genome_res.iter().enumerate() {
-            if gi >= anchors {
-                starts.push(sym_of(&runs2, &cum, r));
+        Ok(genome_res
+            .iter()
+            .map(|&gl| {
+                r += gl as usize;
+                prefix + sym_of(&runs2, &cum, r)
+            })
+            .collect())
+    };
+    let mut steps = Vec::new();
+    let blocks = match split {
+        Split::Pieces(piece) => {
+            let mut ends = genome_ends()?;
+            if ends.is_empty() {
+                ends.push(syms.len());
             }
-            r += gl as usize;
+            let (starts, side_by_side) = pieces::cut(prefix, &ends, piece);
+            steps = side_by_side;
+            Blocks { starts, anchor_end: 0 }
         }
-        let anchor_end = starts[1];
-        Blocks { starts, anchor_end }
-    } else {
-        Blocks::single()
+        _ if prefix > 0 => Blocks::after_prefix(prefix),
+        Split::Anchors(anchors) if genome_res.len() > anchors => {
+            let ends = genome_ends()?;
+            let mut starts = vec![0usize];
+            starts.extend_from_slice(&ends[anchors - 1..ends.len() - 1]);
+            let anchor_end = starts[1];
+            Blocks { starts, anchor_end }
+        }
+        _ => Blocks::single(),
     };
     let exc_z = zstd::bulk::compress(&exc, 19)?;
     drop(exc);
-    let (tokens, pst) = matcher::parse(&syms, p, &blocks);
-    let (coded, cost) = encode_symbols(&syms, &tokens, p, &blocks);
-    drop(tokens);
+    // the statistics of blocks start from those of others in pieces only
+    let (coded, runs, pst, cost) = if let Split::Pieces(_) = split {
+        let (coded, runs, pst, cost) = pieces::encode(&syms, &blocks.starts, &steps, p);
+        (coded, Some(runs), pst, cost)
+    } else {
+        let (tokens, pst) = matcher::parse(&syms, p, &blocks);
+        let (coded, cost) = encode_symbols(&syms, &tokens, p, &blocks);
+        (coded, None, pst, cost)
+    };
     let mut w = Writer::new();
-    w.fixed(if prefix > 0 { MAGIC_REF } else { MAGIC });
+    w.fixed(match (&runs, prefix) {
+        (Some(_), _) => MAGIC_PIECES,
+        (None, 0) => MAGIC,
+        (None, _) => MAGIC_REF,
+    });
     w.uvar(n_res as u64);
     w.uvar((syms.len() - prefix) as u64);
-    if prefix > 0 {
+    if prefix > 0 || runs.is_some() {
         w.uvar(prefix as u64);
+    }
+    if prefix > 0 {
         w.u64le(ref_hash);
     }
     w.uvar(p.min_match as u64);
     w.uvar(p.min_rep as u64);
     w.uvar(p.min_near as u64);
-    w.uvar(blocks.anchor_end as u64);
+    if runs.is_none() {
+        w.uvar(blocks.anchor_end as u64);
+    }
     w.uvar(blocks.starts.len() as u64);
     for (b, cb) in coded.iter().enumerate() {
         let be = blocks.starts.get(b + 1).copied().unwrap_or(syms.len());
         w.uvar((be - blocks.starts[b]) as u64);
         w.uvar(cb.len() as u64);
+    }
+    if let Some(runs) = &runs {
+        w.uvar(runs.len() as u64);
+        for r in runs {
+            w.uvar(r.blocks as u64);
+            w.uvar(r.source.map_or(0, |s| s as u64 + 1));
+        }
     }
     w.uvar(exc_z.len() as u64);
     w.fixed(&exc_z);
@@ -699,6 +865,9 @@ pub struct GseqStream<'a> {
     blocks: Blocks,
     /// (offset, length) of each block's coded bytes within `data`
     spans: Vec<(usize, usize)>,
+    /// blocks from the first on, up to that of the next, whose statistics start from those another
+    /// block ends with (`None`, and all blocks where there are no entries: from nothing)
+    sources: Vec<(usize, Option<usize>)>,
     data: &'a [u8],
     exc: Vec<u8>,
 }
@@ -762,9 +931,10 @@ impl<'a> GseqStream<'a> {
     pub fn open(data: &'a [u8], n_residues_expected: usize) -> Result<Self> {
         let mut r = Reader::new(data);
         let magic = r.fixed(4)?;
+        let in_pieces = magic == MAGIC_PIECES;
         let has_ref = if magic == MAGIC {
             false
-        } else if magic == MAGIC_REF {
+        } else if magic == MAGIC_REF || in_pieces {
             true
         } else if magic == b"GSQ3" || magic == b"GSQ4" {
             bail!("gseq stream of an older gCompress (an earlier literal model); rebuild the archive with this version");
@@ -780,12 +950,13 @@ impl<'a> GseqStream<'a> {
         if n_sym > n_res {
             bail!("gseq symbol count exceeds residues");
         }
-        let (prefix, ref_hash) = if has_ref { (r.u32()? as usize, r.u64le()?) } else { (0, 0) };
+        let prefix = if has_ref { r.u32()? as usize } else { 0 };
+        let ref_hash = if prefix > 0 || (has_ref && !in_pieces) { r.u64le()? } else { 0 };
         if prefix as u64 + n_sym as u64 > MAX_RESIDUES {
             bail!("gseq reference too large");
         }
         let mins = Mins { far: r.u32()? as u64, rep: r.u32()? as u64, near: r.u32()? as u64 };
-        let anchor_end = r.uvar()? as usize;
+        let anchor_end = if in_pieces { 0 } else { r.uvar()? as usize };
         let nb = r.uvar()? as usize;
         // every block has at least two bytes in the table below (a block may hold no symbols:
         // anchor mode makes one per genome, and a genome can lack ACGT entirely)
@@ -804,6 +975,29 @@ impl<'a> GseqStream<'a> {
         if sp != prefix + n_sym || anchor_end > n_sym || (anchor_end > 0 && (prefix > 0 || starts.get(1) != Some(&anchor_end))) {
             bail!("bad gseq block table");
         }
+        let mut sources = Vec::new();
+        if in_pieces {
+            // a block takes setting up its statistics, however little it holds: no empty ones
+            if nb > 1 && (starts.windows(2).any(|w| w[0] == w[1]) || starts[nb - 1] == sp) {
+                bail!("bad gseq block table");
+            }
+            let n_runs = r.count(2)?;
+            if n_runs > pieces::MAX_SOURCES {
+                bail!("bad gseq statistics table");
+            }
+            let mut first = 0usize;
+            for _ in 0..n_runs {
+                let (blocks, source) = (r.u32()? as usize, r.u32()? as usize);
+                if blocks == 0 || blocks > nb - first || source > first {
+                    bail!("bad gseq statistics table");
+                }
+                sources.push((first, source.checked_sub(1)));
+                first += blocks;
+            }
+            if first != nb {
+                bail!("bad gseq statistics table");
+            }
+        }
         let exc_z = r.bytes()?;
         let exc = crate::pack::unzstd(exc_z, 24 * n_res as u64 + 1024).context("gseq exception list")?;
         let mut off = r.pos();
@@ -815,7 +1009,7 @@ impl<'a> GseqStream<'a> {
             spans.push((off, l));
             off += l;
         }
-        Ok(GseqStream { n_res, n_sym, prefix, ref_hash, mins, blocks: Blocks { starts, anchor_end }, spans, data, exc })
+        Ok(GseqStream { n_res, n_sym, prefix, ref_hash, mins, blocks: Blocks { starts, anchor_end }, spans, sources, data, exc })
     }
 
     /// Length of the reference (in symbols) this stream needs; 0 if none.
@@ -870,10 +1064,7 @@ impl<'a> GseqStream<'a> {
     /// Decode this stream's 2-bit symbols (non-ACGT runs removed), e.g. to serve as a reference.
     pub fn decode_symbols<'r>(&self, reference: impl Into<Reference<'r>>) -> Result<Vec<u8>> {
         let mut buf = self.sym_buf(reference.into(), self.n_sym)?;
-        let total = self.prefix + self.n_sym;
-        for b in 0..self.n_blocks() {
-            self.decode_block(b, &mut buf[..total], usize::MAX)?;
-        }
+        self.decode_whole(&mut buf)?;
         self.drop_prefix(&mut buf, self.n_sym, self.n_sym);
         Ok(buf)
     }
@@ -889,7 +1080,13 @@ impl<'a> GseqStream<'a> {
     fn decode_block(&self, b: usize, buf: &mut [u8], stop: usize) -> Result<()> {
         let (o, l) = self.spans[b];
         let be = self.block_end(b);
-        decode_symbols(&self.data[o..o + l], buf, self.blocks.starts[b], be, stop.min(be), self.blocks.scope(b), self.mins)
+        decode_symbols(&self.data[o..o + l], buf, self.blocks.starts[b], be, stop.min(be), self.blocks.scope(b), self.mins, &mut Models::new())
+    }
+
+    /// Decode every block.
+    fn decode_whole(&self, buf: &mut [u8]) -> Result<()> {
+        let blocks: Vec<(usize, usize)> = (0..self.n_blocks()).map(|b| (b, self.block_end(b))).collect();
+        self.decode_blocks(&mut buf[..self.prefix + self.n_sym], &blocks)
     }
 
     /// Decode all residues.
@@ -901,12 +1098,9 @@ impl<'a> GseqStream<'a> {
     /// afterwards is best handed over as a `Vec`: a borrowed one is copied.
     pub fn decode_all_ref<'r>(&self, reference: impl Into<Reference<'r>>) -> Result<Vec<u8>> {
         let mut buf = self.sym_buf(reference.into(), self.n_sym.max(self.n_res))?;
-        let total = self.prefix + self.n_sym;
-        for b in 0..self.n_blocks() {
-            self.decode_block(b, &mut buf[..total], usize::MAX)?;
-        }
+        self.decode_whole(&mut buf)?;
         self.drop_prefix(&mut buf, self.n_sym, self.n_res);
-        join_in_place(&mut buf, self.n_sym, &self.exc)?;
+        join_in_place(&mut buf, self.n_sym, &self.exc, self.n_blocks() > 1)?;
         Ok(buf)
     }
 
@@ -933,9 +1127,8 @@ impl<'a> GseqStream<'a> {
         let n_sym = sym_of(&runs2, &cum, end);
         let stop = self.prefix + n_sym;
         let mut buf = self.sym_buf(reference.into(), end)?;
-        for b in (0..self.n_blocks()).take_while(|&b| self.blocks.starts[b] < stop) {
-            self.decode_block(b, &mut buf, stop)?;
-        }
+        let blocks: Vec<(usize, usize)> = (0..self.n_blocks()).take_while(|&b| self.blocks.starts[b] < stop).map(|b| (b, stop.min(self.block_end(b)))).collect();
+        self.decode_blocks(&mut buf, &blocks)?;
         self.drop_prefix(&mut buf, n_sym, end);
         join_prefix(&mut buf, n_sym, &runs, &case);
         Ok(buf)
@@ -987,9 +1180,8 @@ impl<'a> GseqStream<'a> {
         }
         let end = (0..nb).filter(|&b| need[b]).map(|b| stop[b] - pf).max().unwrap_or(0);
         let mut syms = self.sym_buf(reference.into(), end)?;
-        for b in (0..nb).filter(|&b| need[b]) {
-            self.decode_block(b, &mut syms, stop[b])?;
-        }
+        let blocks: Vec<(usize, usize)> = (0..nb).filter(|&b| need[b]).map(|b| (b, stop[b])).collect();
+        self.decode_blocks(&mut syms, &blocks)?;
         let mut out = Vec::with_capacity(ranges.len());
         for &(a, b) in ranges {
             let mut v = Vec::with_capacity(b - a);
@@ -1056,8 +1248,11 @@ mod tests {
                 let exc = split_in_place(&mut buf);
                 assert_eq!(buf, want);
                 buf.resize(n, 0);
-                join_in_place(&mut buf, want.len(), &exc).unwrap();
-                assert_eq!(buf, v);
+                for shared in [false, true] {
+                    let mut buf = buf.clone();
+                    join_in_place(&mut buf, want.len(), &exc, shared).unwrap();
+                    assert_eq!(buf, v);
+                }
             }
         }
         for b in 0..=255u8 {
@@ -1227,6 +1422,97 @@ mod tests {
         }
     }
 
+    /// Genomes of different sizes that are related, with other bytes than ACGT in some.
+    fn related(n: usize, seed: &mut u64) -> Vec<Vec<u8>> {
+        let base = random_dna(40_000, seed);
+        let mut genomes: Vec<Vec<u8>> = (0..n)
+            .map(|g| {
+                let mut v = mutate(&base, 3 + g as u64, seed);
+                v.truncate([40_000, 700, 25_000, 0, 39_000][g % 5]);
+                if g % 5 == 2 {
+                    v[2_000..2_100].fill(b'N');
+                    v[4_000..4_300].make_ascii_lowercase();
+                    v = revcomp(&v);
+                }
+                v
+            })
+            .collect();
+        genomes.push(b"NNNN".to_vec());
+        genomes
+    }
+
+    /// A stream in pieces has the same bytes whatever the number of threads that made it, and gives
+    /// back what went in on any number of threads: all, a part or a prefix of it.
+    #[test]
+    fn pieces_roundtrip() {
+        let mut seed = 77u64;
+        let genomes = related(16, &mut seed);
+        let all = genomes.concat();
+        let lens: Vec<u64> = genomes.iter().map(|g| g.len() as u64).collect();
+        let reference = symbols_of(mutate(&genomes[0], 10, &mut seed));
+        let p = MatchParams::default();
+        let whole = encode_owned(all.clone(), &p, &lens, 0).unwrap().0.len();
+        let pools: Vec<_> = [1, 2, 7].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap()).into();
+        for (piece, reference) in [(1_000, &[][..]), (6_000, &[]), (6_000, &reference), (1 << 40, &[])] {
+            let made: Vec<Vec<u8>> = pools.iter().map(|pool| pool.install(|| encode_pieces(all.clone(), &p, &lens, piece, reference.to_vec())).unwrap().0).collect();
+            assert!(made.iter().all(|m| *m == made[0]), "pieces of {piece}: the bytes depend on the threads");
+            assert!(made[0].starts_with(b"GSQ7"));
+            let gs = GseqStream::open(&made[0], all.len()).unwrap();
+            if piece > all.len() as u64 {
+                assert_eq!(gs.n_blocks(), 1);
+            } else {
+                assert!(gs.n_blocks() > 50 * 1_000 / piece as usize && gs.sources.len() > 3);
+            }
+            assert!(piece < 6_000 || made[0].len() < whole * 3 / 2, "{} bytes in pieces, {whole} without", made[0].len());
+            for pool in &pools {
+                pool.install(|| {
+                    assert!(gs.decode_all_ref(reference).unwrap() == all);
+                    assert!(gs.decode_symbols(reference).unwrap() == symbols_of(all.clone()));
+                    let mut off = 0;
+                    for g in &genomes {
+                        assert!(gs.decode_ranges_ref(reference, &[(off, off + g.len())]).unwrap()[0] == *g);
+                        assert!(gs.decode_prefix_ref(reference, off).unwrap() == all[..off]);
+                        off += g.len();
+                    }
+                    let (a, b) = (39_990, 90_123);
+                    assert!(gs.decode_ranges_ref(reference, &[(a, a + 1), (b, b + 3_000)]).unwrap() == [&all[a..a + 1], &all[b..b + 3_000]]);
+                });
+            }
+            assert!(gs.decode_all_ref(vec![0; reference.len() + 1]).is_err());
+        }
+        // nothing at all, and nothing that is a base
+        for v in [&b""[..], b"NNNNNNN"] {
+            let enc = encode_pieces(v.to_vec(), &p, &[v.len() as u64], 100, Vec::new()).unwrap().0;
+            assert_eq!(decode(&enc, v.len()).unwrap(), v);
+        }
+    }
+
+    /// Damage in one of the blocks is an error or other symbols, on any number of threads, and no
+    /// thread waits for a block that failed.
+    #[test]
+    fn damaged_pieces_end() {
+        let mut seed = 99u64;
+        let genomes = related(9, &mut seed);
+        let all = genomes.concat();
+        let lens: Vec<u64> = genomes.iter().map(|g| g.len() as u64).collect();
+        let enc = encode_pieces(all.clone(), &MatchParams::default(), &lens, 3_000, Vec::new()).unwrap().0;
+        let pools: Vec<_> = [1, 4].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap()).into();
+        let mut failed = 0;
+        for i in 0..400 {
+            let mut bad = enc.clone();
+            // the tables at the front get their share
+            let at = rng(&mut seed) as usize % if i % 4 == 0 { 200 } else { bad.len() };
+            bad[at] ^= 1 << (rng(&mut seed) % 8);
+            let got: Vec<_> = pools.iter().map(|pool| pool.install(|| decode(&bad, all.len()))).collect();
+            match (&got[0], &got[1]) {
+                (Ok(a), Ok(b)) => assert!(a == b, "byte {at}"),
+                (Err(_), Err(_)) => failed += 1,
+                _ => panic!("byte {at}: one of them fails: {:?}", got.iter().map(|g| g.is_ok()).collect::<Vec<_>>()),
+            }
+        }
+        assert!(failed > 50);
+    }
+
     #[test]
     fn prefix_decode_matches_full_decode() {
         let mut seed = 0x5eed_1234_abcd_ef01u64;
@@ -1289,7 +1575,7 @@ mod tests {
             let (data, _) = encode_symbols(&s, &tokens, &p, &blocks);
             let mut got = s.clone();
             got[2_000..].fill(0);
-            let done = decode_symbols(&data[2], &mut got, 2_000, 3_000, 3_000, blocks.scope(2), mins);
+            let done = decode_symbols(&data[2], &mut got[..], 2_000, 3_000, 3_000, blocks.scope(2), mins, &mut Models::new());
             assert_eq!(done.is_ok(), ok, "{len} {rc}: {done:?}");
             assert!(!ok || got == s);
         }

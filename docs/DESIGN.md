@@ -1366,7 +1366,13 @@ the limit, for the whole process (third review, B68).
 Without the virtual table, SQL would need the table loaded into SQLite first, which §3 of `docs/METADATA.md`
 measured at 3.3 s and 1.2 GB per query.
 
-Both could go only at a price. Without prefetching, or with an ordinary read in its place, decoding a pooled
+A fourth came with packs in pieces (§36): **`src/gseq/shared.rs`**, the buffer that several threads decode one pack into. Each
+writes to a block of its own and reads what the others have finished, which are overlapping borrows that safe Rust cannot
+express. The rules that make it sound are checked in that file at every read and write, and not left to the decoder, so a
+damaged stream cannot break them: only one thread ever writes to a block, front to back, and another reads from it only what the block's
+progress, stored with `Release` after the write and loaded with `Acquire`, has passed. Atomic bytes would be safe code, but copies could not use `memcpy`.
+
+The first two could go only at a price. Without prefetching, or with an ordinary read in its place, decoding a pooled
 pack took 16% longer (one thread, five runs: 5.22 s against 6.08 s and 6.05 s), a mixed pack 13% and a pack of
 one species 5%; building 40 genomes of a pooled pack took 13.2 s against 19.8 s (+50%), and of a mixed pack
 4.4 s against 5.8 s (+31%), with byte-identical packs. Without the AVX2 call, MD5 would be either the plain
@@ -2452,3 +2458,48 @@ their matrices take about 4 GB together.
 All of R232 without a tree (901,341 genomes, `--min-group-bases 2000000000`, 64 threads) took 67 minutes and 10 GB: 65 minutes to read and
 sketch 479,427 genomes over NFS, 199,818 of them only to place their species, and 78 s to order. Each of the 199,923 species, and every
 genus, family, order, class and phylum, is in one piece. An archive has not been built from this order.
+
+## 36. One pack on several threads (2026-12-27)
+
+A pack was one block, and one thread coded or decoded it, so an archive of one pack took 39 s to build on any number of threads. `--pieces
+[BASES]` (600,000 if no number is given) cuts it into blocks that threads work on side by side. It is off by default, and packs made without it
+are byte for byte what they were.
+
+**Pieces.** Each genome is cut into pieces of about the same size, and small genomes are put together until they fill one. A piece
+copies from everything before its genome and from itself. The pieces of a genome (at most 16 at a time: a *step*) are parsed side by
+side against one index, which then takes them in, also on several threads. More genomes in a step would lose the copies between them, which
+is where most of the compression is.
+
+**Shared statistics.** Blocks that start their statistics from nothing cost 2.5 to 4.4% in all. Those of step *s* start from the final
+statistics of the first block of step 2^⌊log2(s−1)⌋ (step 1 from those of step 0). That block is long done when a decoder needs it, and a
+stream has only about log2 of its steps as sources, so few statistics are kept.
+
+**Decoding.** Threads take blocks in order, all writing to one buffer. Each publishes how far it is, and one that copies from beyond that waits.
+A block only ever waits for earlier ones, and blocks are taken in order, so they cannot wait for each other in a circle, whatever is
+in the file. The same code decodes the blocks of `--anchors` side by side.
+
+**Sharing the work out.** rayon's own parallel loops were not usable for this: a thread that waits at the end of one takes up other work of
+the pool, such as a part of another pack, and its own pack lies still at each of its hundreds of steps. The 7,759 *E. coli* genomes took 81 s
+that way, no less than the 83 s without pieces. In `src/share.rs` a thread works on its own loop only and then waits for its helpers, at most 15.
+That took 56 s (51 s in another run, below). A build works on one pack for every four threads:
+
+| Threads for each pack, 48 in all | Build | Memory |
+|---|---|---|
+| 2 | 49 s | 80 GB |
+| **4** | 51 s | 48 GB |
+| 6 | 65 s | 33 GB |
+
+One pack of 388 *E. coli* genomes (2 Gbp) on 1, 8 and 16 threads takes 47, 12 and 12 s to build, and 3.5, 0.9 and 0.8 s to read. A genome of 5
+Mbp has eight pieces, so more than eight threads have little to do. Pieces take more processor time: 21% more on one thread, 39% for the build
+of the 9,366 genomes below, and 53% for that of the 7,759.
+
+**Tried and left out.** Pieces of 1,200 kbp cost 0.4 to 1.3% instead of 0.7 to 2.2%, and decode more slowly. Searching for copies in pieces but coding
+one stream costs 0.4 to 1.1%, and only speeds up building.
+
+**Whole archives.** Building and reading are compared in [Building an archive](src/using/building.md). With many packs and enough memory there is
+nothing to gain: 9,366 genomes of many species in 89 packs took 89 s on 48 threads instead of 78 s, with 22 GB instead of 31 GB. With
+16 threads and a budget of 16 GB, the 7,759 *E. coli* genomes took 139 s instead of 426 s.
+
+**Checked.** Archives do not depend on the number of threads. The mutation fuzz and the hand-made damaged headers of `tests/hostile.rs`
+have cases in pieces, and eight seeds of 2,500 rounds per case found nothing, nor did eight of 1,000 in a debug build, which also catches overflow. The unsafe buffer (§19.8) was not run under Miri or a thread sanitizer,
+which need a nightly toolchain.

@@ -52,7 +52,8 @@ cargo clippy --release --all-targets
 
 gCompress's own code is safe Rust (`#![deny(unsafe_code)]`) except a few marked places: a cache
 prefetch, which stable Rust offers only as `unsafe`, the call into the AVX2 MD5 once the
-CPU is known to have AVX2, and SQLite's virtual-table interface and memory limit
+CPU is known to have AVX2, the buffer that several threads decode one pack into, and SQLite's
+virtual-table interface and memory limit
 ([DESIGN.md](DESIGN.md) §19.8).
 
 ## The documentation site

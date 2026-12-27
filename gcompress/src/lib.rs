@@ -61,7 +61,8 @@
 //! it is in `python/`. A guide to both is at <https://cmc-aau.github.io/gCompress/library/overview.html>.
 
 // Unsafe code is allowed in marked places only: `hint::prefetch`, the AVX2 dispatch in `md5mb`
-// and `order`, and SQLite's virtual tables and heap limit in `sql` (docs/DESIGN.md §19.8).
+// and `order`, the buffer that threads decode into in `gseq::shared`, and SQLite's virtual tables
+// and heap limit in `sql` (docs/DESIGN.md §19.8).
 #![deny(unsafe_code)]
 
 pub mod archive;
@@ -78,6 +79,7 @@ pub mod order;
 pub mod pack;
 pub mod plan;
 pub mod progress;
+mod share;
 #[cfg(feature = "sql")]
 pub mod sql;
 pub mod sysmem;

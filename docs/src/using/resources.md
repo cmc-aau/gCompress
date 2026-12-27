@@ -10,7 +10,8 @@ These options work with every command:
 
 ## Memory
 
-One pack is encoded or decoded on each thread, in memory.
+One pack is encoded or decoded on each thread, in memory. With [`--pieces`](pieces-option), four threads encode one pack
+together, so a build holds a quarter as many.
 
 * **Encoding** takes about 2.3 bytes per base for a pack of one species, and 3.5 for a pack of many. A pack of 2 billion
   bases needs 5 to 7 GB.
@@ -25,7 +26,7 @@ genes take much longer per genome than decoding, so only a few packs are open at
 
 The budget is a plan and not a hard limit, so leave some room when a job is stopped for using too much.
 
-To build with less memory, lower `--max-memory`, or `--threads`, or `--max-pack-bases`.
+To build with less memory, use `--pieces`, or lower `--max-memory`, or `--threads`, or `--max-pack-bases`.
 
 ## Logging
 

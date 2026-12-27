@@ -1,5 +1,5 @@
 //! A cache prefetch: one of the few places where gCompress uses `unsafe` (others start the AVX2
-//! code of [`crate::md5mb`] and [`crate::order`] once the CPU is known to have AVX2). Stable Rust has no safe
+//! code of [`crate::md5mb`] and [`crate::order`] once the CPU is known to have AVX2, or let threads fill one buffer). Stable Rust has no safe
 //! prefetch, and the codec's table lookups are 31–50% slower to encode and up to 17% slower to
 //! decode without one (`docs/DESIGN.md` §19.8).
 

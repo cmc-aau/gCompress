@@ -1,4 +1,4 @@
-use gcompress::archive::{build_archive, Archive, BuildOptions};
+use gcompress::archive::{append_archive, build_archive, AppendOptions, Archive, BuildOptions};
 use gcompress::pack::CodecOptions;
 use gcompress::plan::{plan_packs, read_genomes_tsv, PlanOptions};
 use std::collections::HashMap;
@@ -302,6 +302,83 @@ fn anchors_with_genomes_lacking_acgt() {
         build_archive(&genomes, &packs, &out, &test_opts(anchors)).unwrap();
         verify_all(&out, &files);
     }
+    let out = dir.path().join("p.gcz");
+    build_archive(&genomes, &packs, &out, &in_pieces(5)).unwrap();
+    verify_all(&out, &files);
+}
+
+fn in_pieces(pieces: u64) -> BuildOptions {
+    BuildOptions { codec: CodecOptions { pieces, ..Default::default() }, ..test_opts(0) }
+}
+
+/// Packs in pieces: with and without a reference pack, in a build and an append, within a memory
+/// budget, with genomes that cannot be read, and whatever the number of threads.
+#[test]
+fn a_build_in_pieces() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = 12u64;
+    let bases = [random_seq(30_000, &mut seed), random_seq(4_000, &mut seed)];
+    let names: Vec<String> = (0..24).map(|i| format!("G_{i:02}.1")).collect();
+    let files: Vec<(&str, Vec<u8>)> = names
+        .iter()
+        .enumerate()
+        .map(|(i, acc)| {
+            let mut s = bases[i % 2].clone();
+            s[i * 100] = b'N';
+            s[i * 90..i * 90 + 50].make_ascii_lowercase();
+            (&acc[..], if i == 7 { b"not fasta".to_vec() } else { fasta(&[("c", &s), ("d", &s[..70 * i])], 70) })
+        })
+        .collect();
+    let genomes = write_inputs(dir.path(), &files);
+    let packs: Vec<Vec<usize>> = (0..6).map(|p| (4 * p..4 * p + 4).collect()).collect();
+    let refs = vec![None, None, Some(0), Some(1), Some(0), Some(0)];
+    let packs_of = |path: &std::path::Path| -> Vec<Vec<u8>> {
+        let ar = Archive::open(path).unwrap();
+        (0..ar.catalog.packs.len() as u32).map(|p| ar.read_pack_bytes(p).unwrap()).collect()
+    };
+    let out = dir.path().join("p.gcz");
+    let mut made = Vec::new();
+    for (max_memory, references) in [(None, Vec::new()), (Some(1), Vec::new()), (None, refs.clone())] {
+        build_archive(&genomes, &packs, &out, &BuildOptions { max_memory, references, ..in_pieces(7_000) }).unwrap();
+        verify_all(&out, &files);
+        for threads in [1, 3] {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| verify_all(&out, &files));
+        }
+        made.push(packs_of(&out));
+    }
+    assert!(made[0] == made[1] && made[0][..2] == made[2][..2] && made[0][2..] != made[2][2..]);
+    assert!(made[0].iter().all(|p| p.windows(4).any(|w| w == b"GSQ7")));
+
+    // an archive of whole packs takes packs in pieces, and the other way round
+    for (first, then) in [(test_opts(0), in_pieces(7_000)), (in_pieces(7_000), test_opts(0))] {
+        build_archive(&genomes[..12], &packs[..3], &out, &first).unwrap();
+        append_archive(&out, &genomes[12..], &[vec![0, 1, 2, 3], (4..12).collect()], &[Some(0), Some(2)], &then, &AppendOptions::default()).unwrap();
+        verify_all(&out, &files);
+    }
+
+    // genomes that cannot be read, two of them in one pack: left out, or all told
+    for i in [4, 6, 17] {
+        std::fs::remove_file(&genomes[i].path).unwrap();
+    }
+    let e = build_archive(&genomes, &packs, &dir.path().join("x.gcz"), &in_pieces(7_000)).unwrap_err().to_string();
+    assert!(e.contains("3 input file(s) cannot be read"), "{e}");
+    // found when they are read, not when they are looked up: a gzip file that is cut short
+    let gz = std::fs::read(&genomes[0].path).map(|d| gzip(&d)).unwrap();
+    std::fs::write(&genomes[4].path, &gz[..gz.len() / 2]).unwrap();
+    std::fs::write(&genomes[6].path, &gz[..gz.len() - 3]).unwrap();
+    let s = build_archive(&genomes, &packs, &out, &BuildOptions { keep_going: true, ..in_pieces(7_000) }).unwrap();
+    let mut failed: Vec<usize> = s.failed.iter().map(|f| f.0).collect();
+    failed.sort_unstable();
+    assert_eq!((failed, s.n_genomes), (vec![4, 6, 17], 21));
+    let kept: Vec<_> = files.iter().enumerate().filter(|(i, _)| ![4, 6, 17].contains(i)).map(|(_, f)| f.clone()).collect();
+    verify_all(&out, &kept);
+}
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut w = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    w.write_all(data).unwrap();
+    w.finish().unwrap()
 }
 
 /// `BuildOptions::references`: packs copy from another of the same build. A reference pack that is

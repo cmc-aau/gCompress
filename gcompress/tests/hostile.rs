@@ -249,6 +249,47 @@ fn hostile_lengths() {
         let b = gseq_pack(w.buf, n_res);
         cases.push((name, Box::new(move || decode_and_render(&b))));
     }
+    // a stream in pieces: its blocks, then runs of (blocks, block their statistics start from + 1)
+    let blocks = [(4u64, 1u64), (4, 1)];
+    for (name, reference, blocks, runs) in [
+        ("gseq pieces: no runs", 0u64, &blocks[..], &[][..]),
+        ("gseq pieces: too few blocks in runs", 0, &blocks, &[(1u64, 0u64)]),
+        ("gseq pieces: too many blocks in runs", 0, &blocks, &[(1, 0), (2, 1)]),
+        ("gseq pieces: a run of no blocks", 0, &blocks, &[(2, 0), (0, 1)]),
+        ("gseq pieces: statistics of the block itself", 0, &blocks, &[(1, 0), (1, 2)]),
+        ("gseq pieces: statistics of the first block", 0, &blocks, &[(2, 1)]),
+        ("gseq pieces: many runs", 0, &[(1, 0); 100], &[(1, 0); 100]),
+        ("gseq pieces: run length", 0, &blocks, &[(HUGE, 0)]),
+        ("gseq pieces: an empty block", 0, &[(8, 1), (0, 1)], &[(2, 0)]),
+        ("gseq pieces: reference length", u32::MAX as u64 - 4, &blocks, &[(2, 0)]),
+        ("gseq pieces: block symbols", 0, &[(4, 1), (u32::MAX as u64, 1)], &[(2, 0)]),
+    ] {
+        let mut w = Writer::new();
+        w.fixed(b"GSQ7");
+        let n = if blocks.len() > 2 { blocks.len() as u64 } else { 8 };
+        for v in [n, n, reference] {
+            w.uvar(v);
+        }
+        if reference > 0 {
+            w.u64le(1);
+        }
+        for v in [24, 12, 12, blocks.len() as u64] {
+            w.uvar(v);
+        }
+        for &(a, b) in blocks {
+            w.uvar(a);
+            w.uvar(b);
+        }
+        w.uvar(runs.len() as u64);
+        for &(a, b) in runs {
+            w.uvar(a);
+            w.uvar(b);
+        }
+        w.bytes(&exc);
+        w.fixed(&[0; 16]);
+        let b = gseq_pack(w.buf, n);
+        cases.push((name, Box::new(move || decode_and_render(&b))));
+    }
     let mut w = gseq_head(8, 8, &[(8, 1)]);
     w.uvar(u64::MAX - 1); // exception block length
     let b = gseq_pack(w.buf, 8);
@@ -304,19 +345,19 @@ fn mutation_fuzz() {
         .collect();
     let total: usize = genomes.iter().map(|g| g.len()).sum();
     let source = || genomes.iter().map(|g| Ok(g.clone()));
-    for anchors in [0usize, 2] {
-        let opts = CodecOptions { anchors, ..Default::default() };
+    for (anchors, pieces) in [(0usize, 0u64), (2, 0), (0, 700)] {
+        let opts = CodecOptions { anchors, pieces, ..Default::default() };
         let (plain, _, _) = pack::encode_pack_from(source(), genomes.len(), total, &opts).unwrap();
         let header_len = pack::read_pack_header(&plain).unwrap().header_len;
         let syms = pack::pack_symbols(&plain, &[]).unwrap();
-        let (with_ref, _, _) = pack::encode_pack_from_ref(source(), genomes.len(), total, &CodecOptions::default(), syms.clone()).unwrap();
+        let (with_ref, _, _) = pack::encode_pack_from_ref(source(), genomes.len(), total, &CodecOptions { pieces, ..Default::default() }, syms.clone()).unwrap();
         let zopts = CodecOptions { seq_codec: pack::SeqCodec::Zstd, ..Default::default() };
         let (zstd_seq, _, _) = pack::encode_pack_from(source(), genomes.len(), total, &zopts).unwrap();
         let none = Vec::new();
         for (tag, bytes, reference) in [("plain", &plain, &none), ("ref", &with_ref, &syms), ("zstd", &zstd_seq, &none)] {
             for it in 0..iters {
                 let mut m = bytes.clone();
-                let mut case = format!("anchors={anchors} {tag} it={it}");
+                let mut case = format!("anchors={anchors} pieces={pieces} {tag} it={it}");
                 // half of the cases leave the pack header alone, so more of them reach the codecs
                 let lo = if it % 2 == 0 { 0 } else { header_len.min(m.len() - 1) };
                 for _ in 0..1 + r.below(3) {

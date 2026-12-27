@@ -25,6 +25,9 @@ No version has been released yet. Until one is, the archive format may change wi
   so that what its genomes have in common is stored once. For collections with very many genomes of a species: 7,759
   *E. coli* genomes take 104 MB instead of 176 MB, and one of them takes 1.8 s to read instead of 0.8 s. The plan that
   `build --dry-run` prints has a new last column, the pack that each copies from (`-`: none).
+- `build --pieces [BASES]` and `append --pieces`: cut genomes into pieces, so that several threads encode and decode one pack.
+  Archives are 1–2% larger. With 8 threads, one pack of 388 *E. coli* genomes is built in 12 s instead of 39 s, and the last genome of
+  such a pack is read in 0.4 s instead of 2.3 s. Off by default. Archives made with it cannot be read by earlier builds of gCompress.
 - `--representatives`: put species representatives at the front of their packs, and select them.
 - `build --genes` and `append --genes` take genes of any supported caller with `--gene-profile`. A build
   whose genes are refused leaves an archive at the output path alone, and keeps the new one, without

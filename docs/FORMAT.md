@@ -71,6 +71,9 @@ describes it in full.
 block table (symbols and coded bytes per block), zstd(exception runs + lowercase runs), then one range-coded
 token stream per block. Decoding needs no index. `"GSQ6"` adds the length and xxh3 of a reference prefix:
 the symbols of another pack that matches may point into, used by packs added with `append`.
+`"GSQ7"` is a stream in pieces (`--pieces`): after the counts come the length of the reference prefix (0 for none) and, if there is one,
+its xxh3, then the minimum match lengths, the block table, and a list of runs (number of blocks, 0 or 1 + the block whose final
+statistics they start from), whose block numbers add up to that of the table. There is no anchor end: a block may copy from everything before it.
 `append` writes new packs, a new catalogue and footer after the old end of file.
 
 ## Checksums
