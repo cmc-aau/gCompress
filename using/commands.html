@@ -155,6 +155,8 @@
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">--anchors</span> <span class="pre">&lt;ANCHORS&gt;</span></code></dt><dd><p>gseq anchor mode: genomes after the first N of each pack reference only those N anchors and themselves, so a single genome decodes without the rest of its pack (0 = off) [default: 0]</p>
 </dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--pieces</span> <span class="pre">[&lt;BASES&gt;]</span></code></dt><dd><p>Cut genomes into pieces of about this many bases (600000 if no number is given), which several threads compress and read side by side. Packs are then 1-2% larger. With 8 threads, an archive of one pack is built and read about 3 times faster, and one genome is read about 4 times faster. A build takes less memory, but uses 20-55% more processor time: with many packs and enough memory for one on every thread, it may take longer</p>
+</dd>
 <dt><code class="docutils literal notranslate"><span class="pre">--level</span> <span class="pre">&lt;LEVEL&gt;</span></code></dt><dd><p>zstd level for sequence data (zstd codec) [default: 15]</p>
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">--window-log</span> <span class="pre">&lt;WINDOW_LOG&gt;</span></code></dt><dd><p>Maximum zstd window log for sequence data (zstd codec) [default: 30]</p>
@@ -428,6 +430,8 @@
 <dt><code class="docutils literal notranslate"><span class="pre">--max-pack-bases</span> <span class="pre">&lt;MAX_PACK_BASES&gt;</span></code></dt><dd><p>Split packs larger than this many bases (at most 4,000,000,000) [default: 2000000000; a pack that refers to one in the archive is split at the size of that one, but not below 250000000, so that the append does not wait for one large pack]</p>
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">--anchors</span> <span class="pre">&lt;ANCHORS&gt;</span></code></dt><dd><p>[default: 0]</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">--pieces</span> <span class="pre">[&lt;BASES&gt;]</span></code></dt><dd><p>Cut new genomes into pieces of about this many bases (600000 if no number is given): see <code class="docutils literal notranslate"><span class="pre">gcompress</span> <span class="pre">build</span> <span class="pre">--pieces</span></code></p>
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">--no-reference</span></code></dt><dd><p>Do not let new packs reference existing packs (larger, but every pack stays independent)</p>
 </dd>

@@ -222,7 +222,18 @@ the coded blocks
 </div>
 <p><code class="docutils literal notranslate"><span class="pre">GSQ6</span></code> is the same, with the length and checksum of a reference added after the number of bases. It is used in packs that
 refer to another pack. A pack that is referred to never refers to another one itself.</p>
-<p>There is normally one block. With <code class="docutils literal notranslate"><span class="pre">--anchors</span> <span class="pre">N</span></code>, the first N genomes are a block, and each later genome is a block of its
+<p><code class="docutils literal notranslate"><span class="pre">GSQ7</span></code> is a stream in pieces, made with <code class="docutils literal notranslate"><span class="pre">--pieces</span></code>:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>"GSQ7" | number of residues | number of A, C, G and T
+length of the reference, or 0 | its checksum, if there is one
+smallest lengths of a match (far, repeated, near) | number of blocks
+per block: number of bases | coded length
+number of runs
+per run: number of blocks | the block whose statistics they start from + 1, or 0 for none
+exceptions: length | runs of other characters and of lowercase, compressed with zstd
+the coded blocks
+</pre></div>
+</div>
+<p>There is normally one block. With <code class="docutils literal notranslate"><span class="pre">--pieces</span></code>, each piece is one. With <code class="docutils literal notranslate"><span class="pre">--anchors</span> <span class="pre">N</span></code>, the first N genomes are a block, and each later genome is a block of its
 own.</p>
 </section>
 </section>

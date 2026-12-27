@@ -268,6 +268,98 @@ of genomes takes too long. <code class="docutils literal notranslate"><span clas
 such as GTDB, most of the space goes to the small ones, and little is gained: 0.6% for the Campylobacterales. If a
 reference pack is damaged, all genomes of its group are lost, and not only those of one pack.</p>
 </section>
+<section id="pieces-option">
+<span id="several-threads-for-one-pack"></span><h2>Several threads for one pack<a class="headerlink" href="#pieces-option" title="Link to this heading"></a></h2>
+<p>A pack is encoded and decoded by one thread, so an archive of a single pack is built and read no faster with more of
+them. <code class="docutils literal notranslate"><span class="pre">--pieces</span></code> cuts genomes into pieces that threads work on side by side:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>gcompress<span class="w"> </span>build<span class="w"> </span>-g<span class="w"> </span>genomes.tsv<span class="w"> </span>--order<span class="w"> </span>order.txt<span class="w"> </span>--pieces<span class="w"> </span>-o<span class="w"> </span>collection.gcz
+</pre></div>
+</div>
+<p>The archive becomes 1–2% larger. All commands read it like any other, and <code class="docutils literal notranslate"><span class="pre">append</span></code> has the option too. Use it if</p>
+<ul class="simple">
+<li><p>the archive has fewer packs than you have threads,</p></li>
+<li><p>you often read single genomes, or a taxon that lies in a few packs, or</p></li>
+<li><p>there is not enough memory for a pack on every thread. <code class="docutils literal notranslate"><span class="pre">--pieces</span></code> works on a quarter as many packs at a time.</p></li>
+</ul>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p></p></th>
+<th class="head"><p>Without</p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">--pieces</span></code></p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><strong>388 <em>E. coli</em> genomes, one pack</strong></p></td>
+<td><p>8.90 MB</p></td>
+<td><p>9.08 MB</p></td>
+</tr>
+<tr class="row-odd"><td><p>Build, 1 thread</p></td>
+<td><p>39 s</p></td>
+<td><p>47 s</p></td>
+</tr>
+<tr class="row-even"><td><p>Build, 8 threads</p></td>
+<td><p>39 s</p></td>
+<td><p>12 s</p></td>
+</tr>
+<tr class="row-odd"><td><p>Read all, 8 threads</p></td>
+<td><p>2.9 s</p></td>
+<td><p>0.9 s</p></td>
+</tr>
+<tr class="row-even"><td><p><strong>7,759 <em>E. coli</em> genomes, 20 packs</strong></p></td>
+<td><p>174.4 MB</p></td>
+<td><p>178.0 MB</p></td>
+</tr>
+<tr class="row-odd"><td><p>Build, 48 threads</p></td>
+<td><p>83 s, 78 GB</p></td>
+<td><p>56 s, 49 GB</p></td>
+</tr>
+<tr class="row-even"><td><p>Build, 16 threads and <code class="docutils literal notranslate"><span class="pre">--max-memory</span> <span class="pre">16G</span></code></p></td>
+<td><p>426 s</p></td>
+<td><p>139 s</p></td>
+</tr>
+<tr class="row-odd"><td><p>Read the last genome of a pack, 8 threads</p></td>
+<td><p>2.3 s</p></td>
+<td><p>0.4 s</p></td>
+</tr>
+<tr class="row-even"><td><p>Read all, 48 threads</p></td>
+<td><p>11 s</p></td>
+<td><p>9 s</p></td>
+</tr>
+<tr class="row-odd"><td><p><strong>The same with <code class="docutils literal notranslate"><span class="pre">--shared-reference</span></code></strong></p></td>
+<td><p>103.9 MB</p></td>
+<td><p>106.2 MB</p></td>
+</tr>
+<tr class="row-even"><td><p>Build, 48 threads</p></td>
+<td><p>104 s, 97 GB</p></td>
+<td><p>72 s, 59 GB</p></td>
+</tr>
+<tr class="row-odd"><td><p>Read the last genome of a pack, 8 threads</p></td>
+<td><p>3.5 s</p></td>
+<td><p>1.6 s</p></td>
+</tr>
+<tr class="row-even"><td><p><strong>9,366 genomes of many species, 89 packs</strong></p></td>
+<td><p>1,222 MB</p></td>
+<td><p>1,239 MB</p></td>
+</tr>
+<tr class="row-odd"><td><p>Build, 48 threads</p></td>
+<td><p>78 s, 31 GB</p></td>
+<td><p>89 s, 22 GB</p></td>
+</tr>
+<tr class="row-even"><td><p>Read the last genome of a pack, 8 threads</p></td>
+<td><p>2.4 s</p></td>
+<td><p>0.6 s</p></td>
+</tr>
+<tr class="row-odd"><td><p>Read all, 48 threads</p></td>
+<td><p>7.6 s</p></td>
+<td><p>8.1 s</p></td>
+</tr>
+</tbody>
+</table>
+<p>As the last collection shows, there is nothing to gain in building or reading a whole archive of many packs with enough memory: every thread
+has a pack of its own anyway, and pieces take more processor time. That is why the option is off unless asked for.</p>
+<p>The number is the size of a piece in bases, 600,000 if none is given. Larger pieces compress a little better, and genomes are then cut into
+fewer of them.</p>
+</section>
 <section id="all-of-gtdb">
 <h2>All of GTDB<a class="headerlink" href="#all-of-gtdb" title="Link to this heading"></a></h2>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="k">for</span><span class="w"> </span>t<span class="w"> </span><span class="k">in</span><span class="w"> </span>bac120<span class="w"> </span>ar53<span class="p">;</span><span class="w"> </span><span class="k">do</span><span class="w">     </span><span class="c1"># the leaves of GTDB's trees are RS_GCF_... and GB_GCA_...: take the prefix off</span>
@@ -317,11 +409,15 @@ instead of 0.13–5.5 s to read, and the archive grew by 0.07%.</p>
 <td><p>off</p></td>
 <td><p><a class="reference internal" href="#shared-reference"><span class="std std-ref">Large species</span></a> become much smaller, and take longer to read</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--anchors</span> <span class="pre">N</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--pieces</span></code></p></td>
+<td><p>off</p></td>
+<td><p><a class="reference internal" href="#pieces-option"><span class="std std-ref">Several threads</span></a> build and read each pack. The archive is 1–2% larger</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--anchors</span> <span class="pre">N</span></code></p></td>
 <td><p>0 (off)</p></td>
 <td><p>Genomes refer only to the first N genomes of their pack, so one is read without the genomes in between. Packs of one species become much larger</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--seq-codec</span> <span class="pre">zstd</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--seq-codec</span> <span class="pre">zstd</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">gseq</span></code></p></td>
 <td><p>Compresses sequence with zstd: faster, and about 45% larger</p></td>
 </tr>

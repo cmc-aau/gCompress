@@ -129,6 +129,22 @@ Decoding runs the same model and carries out the copies. It needs no index, whic
 * **Anchors:** with `--anchors N`, genomes may copy only from the first N genomes of their pack and from themselves. One genome
   then needs only those decoded. Packs of one species become much larger, so this is off unless asked for.
 
+(pieces)=
+## Several threads on one pack
+
+What a base costs depends on everything before it, so a pack is normally encoded and decoded by one thread. With `--pieces`,
+genomes are cut into pieces of about 600,000 bases, and small genomes are put together until they fill one. Each piece is coded on
+its own, which changes two things:
+
+* **Copies.** The pieces of one genome are encoded side by side, so they cannot copy from each other. They can copy from all
+  genomes before it and from themselves. A thread that decodes a copy from a piece another thread is still working on waits until that
+  part is there.
+* **Statistics.** A piece would have to learn all probabilities from nothing. Instead it starts with those that an
+  earlier piece ended with. That piece is at least half as far from the start of the pack, so it was finished long before.
+
+Packs become 1–2% larger. If each piece did start from nothing, it would be 2.5–4.4%. The archive is the same whatever the
+number of threads.
+
 ## Adding genomes later
 
 When `append` adds a genome, its relatives are already in a pack, which is not touched. The new genomes go into a new pack that

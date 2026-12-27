@@ -97,6 +97,47 @@ This is for collections in which a few species have very many genomes, such as A
 such as GTDB, most of the space goes to the small ones, and little is gained: 0.6% for the Campylobacterales. If a
 reference pack is damaged, all genomes of its group are lost, and not only those of one pack.
 
+(pieces-option)=
+## Several threads for one pack
+
+A pack is encoded and decoded by one thread, so an archive of a single pack is built and read no faster with more of
+them. `--pieces` cuts genomes into pieces that threads work on side by side:
+
+```bash
+gcompress build -g genomes.tsv --order order.txt --pieces -o collection.gcz
+```
+
+The archive becomes 1–2% larger. All commands read it like any other, and `append` has the option too. Use it if
+
+* the archive has fewer packs than you have threads,
+* you often read single genomes, or a taxon that lies in a few packs, or
+* there is not enough memory for a pack on every thread. `--pieces` works on a quarter as many packs at a time.
+
+| | Without | `--pieces` |
+|---|---|---|
+| **388 *E. coli* genomes, one pack** | 8.90 MB | 9.08 MB |
+| Build, 1 thread | 39 s | 47 s |
+| Build, 8 threads | 39 s | 12 s |
+| Read all, 8 threads | 2.9 s | 0.9 s |
+| **7,759 *E. coli* genomes, 20 packs** | 174.4 MB | 178.0 MB |
+| Build, 48 threads | 83 s, 78 GB | 56 s, 49 GB |
+| Build, 16 threads and `--max-memory 16G` | 426 s | 139 s |
+| Read the last genome of a pack, 8 threads | 2.3 s | 0.4 s |
+| Read all, 48 threads | 11 s | 9 s |
+| **The same with `--shared-reference`** | 103.9 MB | 106.2 MB |
+| Build, 48 threads | 104 s, 97 GB | 72 s, 59 GB |
+| Read the last genome of a pack, 8 threads | 3.5 s | 1.6 s |
+| **9,366 genomes of many species, 89 packs** | 1,222 MB | 1,239 MB |
+| Build, 48 threads | 78 s, 31 GB | 89 s, 22 GB |
+| Read the last genome of a pack, 8 threads | 2.4 s | 0.6 s |
+| Read all, 48 threads | 7.6 s | 8.1 s |
+
+As the last collection shows, there is nothing to gain in building or reading a whole archive of many packs with enough memory: every thread
+has a pack of its own anyway, and pieces take more processor time. That is why the option is off unless asked for.
+
+The number is the size of a piece in bases, 600,000 if none is given. Larger pieces compress a little better, and genomes are then cut into
+fewer of them.
+
 ## All of GTDB
 
 ```bash
@@ -135,6 +176,7 @@ The defaults suit large collections with a taxonomy. These options trade size fo
 | `--max-pack-bases` | 2,000,000,000 | Smaller packs make single genomes faster to read, need less memory to build, and give a larger archive |
 | `--min-pack-bases` | 200,000,000 | Groups smaller than this are pooled with their neighbours. A smaller value reads single genomes faster and compresses less |
 | `--shared-reference` | off | [Large species](shared-reference) become much smaller, and take longer to read |
+| `--pieces` | off | [Several threads](pieces-option) build and read each pack. The archive is 1–2% larger |
 | `--anchors N` | 0 (off) | Genomes refer only to the first N genomes of their pack, so one is read without the genomes in between. Packs of one species become much larger |
 | `--seq-codec zstd` | `gseq` | Compresses sequence with zstd: faster, and about 45% larger |
 

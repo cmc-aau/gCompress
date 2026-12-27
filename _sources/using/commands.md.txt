@@ -56,6 +56,9 @@ gcompress build [OPTIONS] --genomes <GENOMES> --output <OUTPUT>
 `--anchors <ANCHORS>`
 : gseq anchor mode: genomes after the first N of each pack reference only those N anchors and themselves, so a single genome decodes without the rest of its pack (0 = off) \[default: 0\]
 
+`--pieces [<BASES>]`
+: Cut genomes into pieces of about this many bases (600000 if no number is given), which several threads compress and read side by side. Packs are then 1-2% larger. With 8 threads, an archive of one pack is built and read about 3 times faster, and one genome is read about 4 times faster. A build takes less memory, but uses 20-55% more processor time: with many packs and enough memory for one on every thread, it may take longer
+
 `--level <LEVEL>`
 : zstd level for sequence data (zstd codec) \[default: 15\]
 
@@ -411,6 +414,9 @@ gcompress append [OPTIONS] <ARCHIVE>
 
 `--anchors <ANCHORS>`
 : \[default: 0\]
+
+`--pieces [<BASES>]`
+: Cut new genomes into pieces of about this many bases (600000 if no number is given): see `gcompress build --pieces`
 
 `--no-reference`
 : Do not let new packs reference existing packs (larger, but every pack stays independent)

@@ -247,6 +247,21 @@ why smaller packs are faster to read from.</p></li>
 then needs only those decoded. Packs of one species become much larger, so this is off unless asked for.</p></li>
 </ul>
 </section>
+<section id="pieces">
+<span id="several-threads-on-one-pack"></span><h2>Several threads on one pack<a class="headerlink" href="#pieces" title="Link to this heading"></a></h2>
+<p>What a base costs depends on everything before it, so a pack is normally encoded and decoded by one thread. With <code class="docutils literal notranslate"><span class="pre">--pieces</span></code>,
+genomes are cut into pieces of about 600,000 bases, and small genomes are put together until they fill one. Each piece is coded on
+its own, which changes two things:</p>
+<ul class="simple">
+<li><p><strong>Copies.</strong> The pieces of one genome are encoded side by side, so they cannot copy from each other. They can copy from all
+genomes before it and from themselves. A thread that decodes a copy from a piece another thread is still working on waits until that
+part is there.</p></li>
+<li><p><strong>Statistics.</strong> A piece would have to learn all probabilities from nothing. Instead it starts with those that an
+earlier piece ended with. That piece is at least half as far from the start of the pack, so it was finished long before.</p></li>
+</ul>
+<p>Packs become 1–2% larger. If each piece did start from nothing, it would be 2.5–4.4%. The archive is the same whatever the
+number of threads.</p>
+</section>
 <section id="adding-genomes-later">
 <h2>Adding genomes later<a class="headerlink" href="#adding-genomes-later" title="Link to this heading"></a></h2>
 <p>When <code class="docutils literal notranslate"><span class="pre">append</span></code> adds a genome, its relatives are already in a pack, which is not touched. The new genomes go into a new pack that

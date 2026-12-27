@@ -290,7 +290,8 @@ calls these, so for changing archives it is the better choice unless you need to
 <span class="n">ar</span><span class="p">.</span><span class="n">max_memory</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">gcompress</span><span class="p">::</span><span class="n">sysmem</span><span class="p">::</span><span class="n">default_budget</span><span class="p">();</span><span class="w">    </span><span class="c1">// 80% of what is available, as the command line does</span>
 </pre></div>
 </div>
-<p><code class="docutils literal notranslate"><span class="pre">BuildOptions</span></code> has a <code class="docutils literal notranslate"><span class="pre">max_memory</span></code> too. Without a budget, a pack is started on every thread.</p>
+<p><code class="docutils literal notranslate"><span class="pre">BuildOptions</span></code> has a <code class="docutils literal notranslate"><span class="pre">max_memory</span></code> too. Without a budget, a pack is started on every thread, or on every fourth with
+<code class="docutils literal notranslate"><span class="pre">CodecOptions::pieces</span></code>.</p>
 </section>
 <section id="reference">
 <h2>Reference<a class="headerlink" href="#reference" title="Link to this heading"></a></h2>
