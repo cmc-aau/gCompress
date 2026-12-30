@@ -21,6 +21,9 @@ No version has been released yet. Until one is, the archive format may change wi
 - Tables of per-genome metadata in the archive, selection with `--where`, and SQL queries with `sql`.
 - Genes stored as coordinates, from Prodigal, NCBI, PGAP and other callers. The GFF, gene and protein
   files are written from them on request; `--gene-scores` also keeps Prodigal's scores.
+- Genes of eukaryotes: `--files transcripts` (Python: `"transcripts"`) writes the mRNA, tRNA, rRNA and other transcripts of a GFF file, as
+  NCBI's `rna_from_genomic.fna`, and a sixth column of the genes table gives a transcript file to check against. The
+  files of the 673 annotated fungal genomes of RefSeq come back byte for byte.
 - `build --shared-reference [BASES]`: a species larger than one pack gets a reference pack that its other packs copy from,
   so that what its genomes have in common is stored once. For collections with very many genomes of a species: 7,759
   *E. coli* genomes take 104 MB instead of 176 MB, and one of them takes 1.8 s to read instead of 0.8 s. The plan that
@@ -39,6 +42,12 @@ No version has been released yet. Until one is, the archive format may change wi
 
 ### Changed
 
+- The translation table given in the genes table is for coding sequences that state none in a GFF file of the `ncbi` and `gff`
+  profiles. One that states another, as in mitochondria, keeps it; it used to be refused.
+- The gene and protein files of GFF files published by NCBI follow NCBI's own: their headers, order and line width.
+- Genes from GFF files other than Prodigal's take less space: 21 bytes per gene instead of 63 for RefSeq's fungi, 5 instead of 9 for 200
+  *E. coli* genomes from NCBI, 13 instead of 14 for PGAP. Earlier builds cannot read such genes added by this version; this version reads theirs.
+- `genes add --refused FILE` empties a list left by an earlier run if no genome is refused.
 - gCompress is no longer tied to GTDB. What that changes for GTDB's own files:
   - Accessions are kept exactly as given. A leading `RS_` or `GB_` is no longer removed, from the genome table or from
     lists, tables, genes tables and trees, so GTDB's taxonomy, metadata and tree files need it taken off first

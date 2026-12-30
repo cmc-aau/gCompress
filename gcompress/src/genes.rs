@@ -536,6 +536,8 @@ pub struct GeneInput<'a> {
     pub gff: &'a [u8],
     pub fna: Option<&'a [u8]>,
     pub faa: Option<&'a [u8]>,
+    /// The transcript FASTA (generic profiles only).
+    pub rna: Option<&'a [u8]>,
     pub table: Option<u32>,
 }
 
@@ -880,6 +882,10 @@ pub struct Want {
     pub gff: bool,
     pub fna: bool,
     pub faa: bool,
+    /// The transcripts (the generic profiles; Prodigal's genes have none).
+    pub rna: bool,
+    /// Whatever else the stored checksum is of: the transcripts too, for some genomes.
+    pub checked: bool,
     /// Write each gene's `gc_cont` as its gene caller computed it, not the GC of the gene itself
     /// (Prodigal's profile; see [`caller_gc`]). The files then differ from those the stored
     /// checksum is of.
@@ -887,8 +893,9 @@ pub struct Want {
 }
 
 impl Want {
-    pub const ALL: Want = Want { gff: true, fna: true, faa: true, caller_gc: false };
-    pub const NONE: Want = Want { gff: false, fna: false, faa: false, caller_gc: false };
+    /// The files that the stored checksum is of.
+    pub const ALL: Want = Want { gff: true, fna: true, faa: true, rna: false, checked: true, caller_gc: false };
+    pub const NONE: Want = Want { gff: false, fna: false, faa: false, rna: false, checked: false, caller_gc: false };
 }
 
 /// The files of one genome's genes.
@@ -897,13 +904,17 @@ pub struct Files {
     pub gff: Vec<u8>,
     pub fna: Vec<u8>,
     pub faa: Vec<u8>,
+    pub rna: Vec<u8>,
+    /// The genome's checksum is of the transcripts too.
+    pub rna_checked: bool,
 }
 
 impl Files {
-    /// The checksum stored for a genome: xxh3 over its GFF, gene FASTA and protein FASTA.
+    /// The checksum stored for a genome: xxh3 over its GFF, gene FASTA and protein FASTA, and its
+    /// transcript FASTA where it is stored with a form of its own.
     pub fn hash(&self) -> u64 {
         let mut h = Xxh3::new();
-        for f in [&self.gff, &self.fna, &self.faa] {
+        for f in [&self.gff, &self.fna, &self.faa].into_iter().chain(self.rna_checked.then_some(&self.rna)) {
             h.update(&(f.len() as u64).to_le_bytes());
             h.update(f);
         }
@@ -930,6 +941,9 @@ fn wrap(out: &mut Vec<u8>, s: &[u8], width: usize) {
 
 /// Write the files of a genome's genes: Prodigal's GFF, gene FASTA and protein FASTA.
 pub fn render(g: &GenomeGenes, contigs: &[Contig], want: Want) -> Result<Files> {
+    if want.rna {
+        bail!("these are Prodigal's genes, which have no transcripts");
+    }
     if want.fna || want.faa {
         let genes = g.genes.iter().fold(0u64, |n, x| n.saturating_add(x.end.saturating_sub(x.start) + 1));
         check_gene_bases(genes, contigs.iter().map(|c| c.seq.len() as u64).sum())?;
@@ -1530,13 +1544,14 @@ pub fn profile_by_name(name: &str) -> Result<u8> {
     }
 }
 
-/// The ends of the three file names of a genome's genes in a profile: GTDB's names for
-/// Prodigal's files, NCBI's for NCBI's, and `.gff`, `.ffn` and `.faa` for other callers'.
-pub fn file_suffixes(profile: u8) -> [&'static str; 3] {
+/// The ends of the file names of a genome's genes in a profile (GFF, genes, proteins and
+/// transcripts): GTDB's names for Prodigal's files, NCBI's for NCBI's, and `.gff`, `.ffn`, `.faa`
+/// and `.transcripts.fna` for other callers'.
+pub fn file_suffixes(profile: u8) -> [&'static str; 4] {
     match profile {
-        crate::gff::PROFILE_NCBI => ["_genomic.gff", "_cds_from_genomic.fna", "_translated_cds.faa"],
-        crate::gff::PROFILE_GFF => [".gff", ".ffn", ".faa"],
-        _ => ["_protein.gff", "_protein.fna", "_protein.faa"],
+        crate::gff::PROFILE_NCBI => ["_genomic.gff", "_cds_from_genomic.fna", "_translated_cds.faa", "_rna_from_genomic.fna"],
+        crate::gff::PROFILE_GFF => [".gff", ".ffn", ".faa", ".transcripts.fna"],
+        _ => ["_protein.gff", "_protein.fna", "_protein.faa", "_transcripts.fna"],
     }
 }
 
@@ -1550,7 +1565,7 @@ impl AnyBlob {
     pub fn parse(bytes: &[u8]) -> Result<AnyBlob> {
         match bytes.get(4) {
             Some(&GENE_VERSION | &GENE_VERSION_VARIANTS | &GENE_VERSION_CR) => Ok(AnyBlob::Prodigal(Blob::parse(bytes)?)),
-            Some(&crate::gff::BLOB_VERSION | &crate::gff::BLOB_VERSION_FORMS) => Ok(AnyBlob::Gff(crate::gff::GffBlob::parse(bytes)?)),
+            Some(&crate::gff::BLOB_VERSION | &crate::gff::BLOB_VERSION_FORMS | &crate::gff::BLOB_VERSION_RELATIONS) => Ok(AnyBlob::Gff(crate::gff::GffBlob::parse(bytes)?)),
             Some(v) if bytes.starts_with(GENE_MAGIC) => bail!("unsupported gene blob version {v}"),
             _ => bail!("not a gene blob"),
         }
@@ -1754,6 +1769,7 @@ pub struct GeneRow {
     pub table: Option<u32>,
     pub fna: Option<String>,
     pub faa: Option<String>,
+    pub rna: Option<String>,
 }
 
 /// Check the rows of a genes table: there are some, no genome is named twice, and `known` has
@@ -1782,7 +1798,7 @@ pub fn check_gene_rows(rows: &[GeneRow], known: &dyn Fn(&str) -> bool) -> Result
 }
 
 /// Read a genes table: tab-separated accession, GFF path, and optionally the translation table
-/// and the gene and protein FASTA paths (for the check at build). Empty fields are left out;
+/// and the gene, protein and transcript FASTA paths (for the check at build). Empty fields are left out;
 /// lines starting with `#`, and a header row (first column `accession`), are skipped.
 pub fn read_genes_table(path: &std::path::Path) -> Result<Vec<GeneRow>> {
     let text = read_text_file(&path.to_string_lossy())?;
@@ -1807,7 +1823,7 @@ pub fn read_genes_table(path: &std::path::Path) -> Result<Vec<GeneRow>> {
             Some(t) => Some(t.parse::<u32>().ok().filter(|&t| genetic_code(t).is_some()).with_context(|| format!("{} line {}: {t} is not a translation table gCompress knows", path.display(), i + 1))?),
             None => None,
         };
-        rows.push(GeneRow { accession: crate::catalog::normalize_accession(f[0]).to_string(), gff: f[1].to_string(), table, fna: opt(3), faa: opt(4) });
+        rows.push(GeneRow { accession: crate::catalog::normalize_accession(f[0]).to_string(), gff: f[1].to_string(), table, fna: opt(3), faa: opt(4), rna: opt(5) });
     }
     Ok(rows)
 }

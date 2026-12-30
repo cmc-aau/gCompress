@@ -28,8 +28,9 @@ decisions taken on 2026-12-21.
 - Genes are optional, genome by genome. R232's genes will be added to the current archive without rebuilding it.
 - NCBI's and PGAP's files are kept with `--profile ncbi` (§12). The GFF comes back exactly, and the gene and protein
   FASTA files are rebuilt from it byte for byte: every record of 15 PGAP runs and of NCBI's own files for the same 15
-  assemblies. That costs 13.8 bytes per gene for PGAP and 26.0 for NCBI's RefSeq files, against 33 and 44 for the
+  assemblies. That costs 12.7 bytes per gene for PGAP and 18.3 for NCBI's RefSeq files (§17), against 33 and 44 for the
   GFF alone under `xz -9e`, and about 640 for the three files gzipped.
+- Eukaryotes' genes are kept too, with their introns and transcripts (§16): all 673 annotated fungi of RefSeq, at 21.3 bytes per gene.
 - Every other caller's files are kept (§13). Pyrodigal's and Prodigal-gv's go in the Prodigal profile at 1.93 bytes
   per gene. Bakta's, Prokka's, FragGeneScan's, Balrog's and the converted Glimmer3, MetaGeneAnnotator and
   GeneMarkS-2 files go in `--profile gff`, at 1.9–14 bytes per gene. The GFF comes back exactly, and the gene and
@@ -234,7 +235,7 @@ before writing anything:
 - the rebuilt GFF matches the input as §4 describes.
 
 Every contig's Model Data line must state `transl_table`. A table may also be given in the genes table; if both are
-given they must agree. A genome with no stated table is refused; gCompress never assumes 11.
+given they must agree (in the generic profile, the one given is for CDS that state none: §16). A genome with no stated table is refused; gCompress never assumes 11.
 
 If any genome fails, the command stops with an error and writes nothing, so the archive is left as it was. The
 error lists the first ten genomes and why each failed, and counts the rest, as `build` does for unreadable inputs;
@@ -379,7 +380,8 @@ gcompress extract r232.gcz --genome GCF_000005845.2 --files proteins -c > ecoli.
 
 - **Genes table**: tab-separated columns.
   - Required: accession and GFF path.
-  - Optional: the translation table, and the gene and protein FASTA paths for the build check (§4).
+  - Optional: the translation table, and the gene and protein FASTA paths for the build check (§4); a sixth column
+    for the transcripts (§16).
   - gzip and zstd inputs are read directly.
   - For GTDB, the table is made from `genome_dirs.tsv` (`<dir>/prodigal/<acc>_protein.gff.gz`), as
     `bench/genes/make_genes_table.py` does for the gene files.
@@ -388,7 +390,7 @@ gcompress extract r232.gcz --genome GCF_000005845.2 --files proteins -c > ecoli.
 - **`--gene-scores`** keeps Prodigal's scores. It applies when a set is created; adding to a set uses the set's
   choice, and giving the flag against a set without scores is an error.
 - **`extract --files`** chooses what is written for each selected genome: `genome` (the default, as today), `gff`,
-  `genes` and `proteins`, in any combination.
+  `genes`, `proteins` and `transcripts` (§16), in any combination.
   - Gene files take GTDB's names: `<acc>_protein.gff`, `<acc>_protein.fna` and `<acc>_protein.faa`. A set of the
     `ncbi` profile takes NCBI's: `<acc>_genomic.gff`, `<acc>_cds_from_genomic.fna` and
     `<acc>_translated_cds.faa`. The genome stays `<acc>.fna`, as before.
@@ -580,7 +582,7 @@ gene and protein FASTA files from it.
 
 - A line with 9 tab-separated fields whose first is a contig name is a feature; any other line (comments,
   directives, `###`) is kept as text.
-- Each feature is split into columns, each compressed with zstd -19:
+- Each feature is split into columns, each compressed with zstd -19 (what they hold was changed in §17):
   - the contig, as a change from the line before;
   - the start, as a gap from the line before on the same contig;
   - a shape: source, type, strand, phase and the attribute keys in order, coded as an index into a dictionary;
@@ -637,9 +639,10 @@ middle bytes). None were needed on these 30 sets of files.
 
 - a seqid that is not a contig of the genome;
 - a `##sequence-region` of another length;
-- coordinates outside the contig, apart from an end beyond it on a CDS across the origin;
+- coordinates outside the contig, apart from an end beyond it on a CDS across the origin, or parts beyond it where the
+  GFF says `Is_circular=true` (§16);
 - a CDS whose lines lie on different contigs or strands;
-- a CDS without a translation table, or with one the genes table contradicts;
+- a CDS without a translation table (one that states another than the genes table was refused until §16);
 - a CDS that does not end in a stop codon of its table, unless it is a pseudo CDS, partial at its 3' end
   (`end_range`, or a 3' end within two codons of the contig's end, §13), or not the last part of its gene;
 - a `##FASTA` section that is not the genome (supported since §13);
@@ -811,3 +814,97 @@ stored as corrections, and `genes add` now warns and names the genomes.
 
 Rendering is faster in all profiles (E16): GFF alone no longer copies each gene, proteins are translated in place
 on either strand, and the generic profile uses the Prodigal profile's codon table.
+
+## 16. Eukaryotes: introns, transcripts and two genetic codes in one genome (2026-12-30)
+
+Tested on the RefSeq fungi of NCBI release 237: 674 assemblies, of which 673 have a GFF. NCBI's `_genomic.gff`,
+`_cds_from_genomic.fna`, `_translated_cds.faa` and `_rna_from_genomic.fna` were compared with what gCompress writes.
+
+**What did not work before, and does now:**
+
+- **Two genetic codes in one genome.** NCBI states `transl_table` only where it is not 1, as on mitochondrial genes, and a table
+  given in the genes table was refused if a CDS stated another. The table given is now for CDS that state none. No table is ever assumed.
+- **Transcripts.** `--files transcripts` writes what NCBI calls `rna_from_genomic.fna`: the joined exons of each transcript.
+  A sixth column of the genes table gives the file to check against. mRNAs with neither `transcript_id`, `product` nor a partial
+  end are left out, as NCBI does.
+- **The headers of the files NCBI publishes**, which differ from PGAP's (`STYLE_SITE`): `[partial=]` on any CDS cut off anywhere but at its
+  sequence's end, `[frame=]` where the phase is not 0, `[pseudogene=]`, and `db_xref` with the GeneID last. Records are ordered by contig, start,
+  and longest first. Lines are 80 wide. The residues B, Z and J stand for codons with two readings, and no start is looked for in a
+  CDS whose phase is not 0.
+- **A CDS partial at a sequence's first base** could be taken for one written in two lines across the origin (GCF_002117355.1).
+- **An exon wholly past the end of a circular sequence** (GCF_015533775.1, a mitochondrion) was refused. It is accepted if the GFF has
+  `Is_circular=true` for that sequence.
+
+Where NCBI's own order or records follow no rule, the order is stored, or a correction, but only if its files are given.
+PGAP's own output keeps its form.
+
+**Result**:
+
+| | From the GFF alone | With NCBI's three FASTA files given |
+|---|---|---|
+| Genomes stored | 673 of 673 | 673 of 673 |
+| CDS | 7,024,297 | 7,024,297 |
+| Stored, before §17 | 440.86 MB, 62.76 bytes per CDS | 440.92 MB, 62.77 |
+| Stored, with §17 | 149.88 MB, 21.34 bytes per CDS | 149.94 MB, 21.35 |
+| GFF byte for byte | 673 | 673 |
+| Gene and protein files byte for byte | 456 | 673 |
+| CDS or protein sequences that differ | 0 | 0 |
+| CDS headers that differ | 5,735 (0.08%) | 0 |
+| Transcript file byte for byte | 399 | 673 |
+| Transcripts that differ, or that are missing | 14,967 and 327 of 7.09 million | 0 |
+
+Of the differing headers, 5,158 (and 7,528 of the transcripts') are of *S. pombe*, whose `db_xref` also shows the references a CDS shares with
+its gene. Most others are a product name that ends in a blank, or partial ends of one base, which NCBI writes in two ways.
+The 19,910 corrections of the second set are of these.
+
+On the 15 genomes of §12 nothing changed for PGAP's files (all 45 byte for byte).
+
+## 17. What the lines of a gene say of each other (2026-12-30)
+
+Of the 62.75 bytes per CDS of the fungi, `Dbxref` took 12.5, `ID` 9.1, starts 9.0, lengths 9.0, `Name` 4.3, `start_range` and
+`end_range` 3.6, `Parent` 2.7. Most of it was said twice or more: the parts of a CDS are its exons, bar the untranslated
+ends; an accession is in the `ID`, `Parent`, `Name` and `Dbxref` of up to a dozen lines; the ranges repeat the coordinates;
+exons are numbered in order. Blobs of version 6 store what the lines before do not tell. `Relations` in `gff.rs` holds what
+they tell, and the encoder and the decoder take the same steps through it, the coordinates by one function for both.
+
+- **Coordinates.** A line whose `Parent` has been seen on its sequence goes by the parent's; any other goes by the end of the
+  line without a parent before it.
+  - An exon, a UTR or an intron: the gap to the part of its type before it, and whether it goes on to the parent's end, or else its
+    length. On the minus strand the parts may run either way, and the direction of the last gene is taken.
+  - A CDS part, if the parent has exons: how many exons on from the last part's, and what it leaves out of the exon at each end.
+  - Any other line: its distance from the parent's two ends.
+- **Strand and phase**, in the shape, have a mark for "the parent's" and "as follows from the part before".
+- **Values** have markers for the accession of the last transcript and of the last protein, the last GeneID, the line's start and
+  end, the digits of its locus tag, and its count among its siblings.
+- **New accessions, GeneIDs and locus tags** are steps from the last number after the same text, if the step is below 2^20. A
+  protein's step is stored as what it differs from its transcript's. The WP_ accessions of prokaryotes have no order and stay
+  text, which the related genomes in a pack repeat.
+- **A value formed as on the last line of its kind** (type and key; the later parts of a CDS are a kind of their own) is one byte,
+  whatever form that is.
+
+Each genome's head states how many values it has in the columns whose use depends on this. Every genome is read back from its columns
+when it is added, and compared, as before.
+
+| Files | Genomes | Before | Now | |
+|---|---|---|---|---|
+| RefSeq fungi | 673 | 62.76 | **21.34** | −66% |
+| NCBI, *E. coli* (100 RefSeq, 100 GenBank) in one pack | 200 | 8.93 | **5.37** | −40% |
+| NCBI, §12 | 15 | 26.10 | **18.25** | −30% |
+| PGAP | 15 | 13.78 | **12.73** | −8% |
+| Glimmer3 | 15 | 5.27 | 4.04 | −23% |
+| Balrog | 14 | 1.87 | 1.54 | −18% |
+| GeneMarkS-2 | 15 | 5.01 | 4.29 | −14% |
+| MetaGeneAnnotator, FragGeneScan, Pyrodigal | 11–15 | 14.16, 7.11, 16.98 | 13.47, 6.78, 16.19 | −5% |
+| Bakta, Prokka, Prodigal-gv | 15 | 10.01, 9.25, 16.45 | 9.67, 8.91, 16.03 | −3 to −4% |
+
+(Bytes per CDS. Pyrodigal and Prodigal-gv with `--profile gff`; the `prodigal` profile, which is not touched, stores them in 1.93.)
+
+Adding the fungi takes 106 s instead of 153 s, as there is less to compress, in the same memory. Writing the GFF files takes as long as
+before for the fungi and less for *E. coli* (14.5 s instead of 17.4 s on one thread).
+
+Blobs of versions 2 and 4 are still read; `tests/data/genes_v4.gcz` holds one, and `genes_v6.gcz` one of the new form. Damaged blobs
+were tried 720,000 times (`fuzz_gff`, 48 seeds) without a panic. That found a line whose end lies before its start past the end of a
+circular sequence, which the parser now refuses too.
+
+What is left of the fungi's 21.3 bytes is mostly what a gene has of its own: exon lengths 2.7 and introns 2.3, `product` 2.2, `Dbxref`
+1.9 (InterPro and the like), `Note` 1.8, the genes' starts and lengths 2.8, the shapes 1.1, and the four kinds of steps 2.5.

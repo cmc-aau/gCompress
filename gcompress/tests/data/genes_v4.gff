@@ -1,0 +1,8 @@
+##gff-version 3
+##sequence-region c1 1 52
+c1	RefSeq	region	1	52	.	+	.	ID=c1:1..52;Dbxref=taxon:1;gbkey=Src
+c1	.	gene	3	20	.	+	.	ID=gene-T_0001;Name=abc;gbkey=Gene;gene=abc;locus_tag=T_0001
+c1	Protein Homology	CDS	3	20	.	+	0	ID=cds-T_0001;Parent=gene-T_0001;Name=gnl|extdb|T_0001;Ontology_term=GO:0001;gbkey=CDS;gene=abc;go_function=x|0001||IEA;locus_tag=T_0001;product=a protein%2C small;protein_id=gnl|extdb|T_0001;transl_except=(pos:12..14%2Caa:Sec);transl_table=11
+c1	.	gene	29	49	.	-	.	ID=gene-T_0002;gbkey=Gene;locus_tag=T_0002;pseudo=true
+c1	Protein Homology	CDS	29	49	.	-	0	ID=cds-T_0002;Parent=gene-T_0002;gbkey=CDS;locus_tag=T_0002;product=gone;pseudo=true;transl_table=11
+c2	Protein Homology	CDS	1	9	0.5	+	0	ID=cds-T_0003;locus_tag=T_0003;product=tiny;protein_id=T_0003;transl_table=11

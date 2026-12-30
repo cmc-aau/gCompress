@@ -101,8 +101,9 @@ struct GenesAddArgs {
     /// Gene set: lowercase letters, digits and '_', e.g. prodigal. A new set is created
     set: String,
     /// Genes table, tab-separated: accession, GFF path, and optionally the translation table
-    /// and the gene and protein FASTA paths (checked against what gCompress writes, apart from
-    /// gene GC). Plain, gzip or zstd files
+    /// and the gene, protein and transcript FASTA paths (checked against what gCompress writes,
+    /// apart from gene GC). The table is for CDS whose GFF line states none; with the ncbi and
+    /// gff profiles, a CDS that states one keeps it. Plain, gzip or zstd files
     genes: PathBuf,
     /// Keep Prodigal's scores (decided when the set is created)
     #[arg(long)]
@@ -672,8 +673,10 @@ struct ExtractArgs {
     /// What to write for each genome, comma-separated: genome (its FASTA, <accession>.fna; the
     /// default), and from its genes gff, genes and proteins (the GFF, gene FASTA and protein
     /// FASTA: <accession>_protein.gff, .fna and .faa for Prodigal's genes;
-    /// <accession>_genomic.gff, _cds_from_genomic.fna and _translated_cds.faa for NCBI's)
-    #[arg(long, value_delimiter = ',', value_parser = ["genome", "gff", "genes", "proteins"], default_value = "genome")]
+    /// <accession>_genomic.gff, _cds_from_genomic.fna and _translated_cds.faa for NCBI's) and
+    /// transcripts (the RNAs of the GFF, spliced: <accession>_rna_from_genomic.fna for NCBI's,
+    /// .transcripts.fna for other callers'; Prodigal's genes have none)
+    #[arg(long, value_delimiter = ',', value_parser = ["genome", "gff", "genes", "proteins", "transcripts"], default_value = "genome")]
     files: Vec<String>,
     /// The gene set to write genes from, when the archive has several
     #[arg(long, value_name = "SET")]
@@ -1556,12 +1559,12 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
     }
     let gz = if a.gzip.is_some() { ".gz" } else { "" };
     let want_genome = a.files.iter().any(|f| f == "genome");
-    let want = gcompress::genes::Want { gff: a.files.iter().any(|f| f == "gff"), fna: a.files.iter().any(|f| f == "genes"), faa: a.files.iter().any(|f| f == "proteins"), caller_gc: a.caller_gc };
+    let want = gcompress::genes::Want { gff: a.files.iter().any(|f| f == "gff"), fna: a.files.iter().any(|f| f == "genes"), faa: a.files.iter().any(|f| f == "proteins"), rna: a.files.iter().any(|f| f == "transcripts"), checked: false, caller_gc: a.caller_gc };
     if a.caller_gc && !(want.gff || want.fna || want.faa) {
         bail!("--caller-gc applies to gene files (--files gff, genes or proteins)");
     }
-    let want_genes = want.gff || want.fna || want.faa;
-    let n_kinds = want_genome as usize + want.gff as usize + want.fna as usize + want.faa as usize;
+    let want_genes = want.gff || want.fna || want.faa || want.rna;
+    let n_kinds = want_genome as usize + want.gff as usize + want.fna as usize + want.faa as usize + want.rna as usize;
     if n_kinds > 1 && a.stdout && !a.tar {
         bail!("--stdout writes one kind of file; use -O or --tar for several");
     }
@@ -1570,6 +1573,9 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
         false => None,
     };
     if let Some(r) = &gene_reader {
+        if want.rna && r.profile() == gcompress::genes::PROFILE_PRODIGAL {
+            bail!("--files transcripts: these are Prodigal's genes, which have no transcripts");
+        }
         if a.caller_gc && r.profile() != gcompress::genes::PROFILE_PRODIGAL {
             bail!("--caller-gc applies to Prodigal's GFF files; this gene set has another profile, whose files have no gc_cont");
         }
@@ -1579,7 +1585,7 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
             bail!("{} of the selected genomes have no genes: {}{}", commas(without as u64), first.join(", "), if without > 10 { ", ..." } else { "" });
         }
     }
-    if let (Some(r), true, true, None) = (&gene_reader, a.stdout && !a.tar, want.fna || want.faa, &a.tag_headers) {
+    if let (Some(r), true, true, None) = (&gene_reader, a.stdout && !a.tar, want.fna || want.faa || want.rna, &a.tag_headers) {
         // gene names are those of the contigs with a number, and `contig_1` is in many genomes
         if ids.iter().filter(|&&id| r.has(&ar.catalog.genomes[id as usize])).take(2).count() > 1 {
             warn!("Writing the genes of several genomes to one stream: names such as contig_1_1 may occur in more than one of them. --tag-headers puts the genome's accession in front of each name.");
@@ -1603,14 +1609,14 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
     };
     // the names of a genome's files, from --files (no gene files for a genome without genes)
     let profile = gene_reader.as_ref().map_or(gcompress::genes::PROFILE_PRODIGAL, |r| r.profile());
-    let [sg, sn, sa] = gcompress::genes::file_suffixes(profile);
+    let [sg, sn, sa, sr] = gcompress::genes::file_suffixes(profile);
     let names_of = |g: &gcompress::catalog::GenomeEntry| -> Vec<String> {
         let mut v = Vec::new();
         if want_genome {
             v.push(format!("{}.fna{gz}", g.accession));
         }
         if gene_reader.as_ref().is_some_and(|r| r.has(g)) {
-            for (on, suffix) in [(want.gff, sg), (want.fna, sn), (want.faa, sa)] {
+            for (on, suffix) in [(want.gff, sg), (want.fna, sn), (want.faa, sa), (want.rna, sr)] {
                 if on {
                     v.push(format!("{}{suffix}{gz}", g.accession));
                 }
@@ -1690,12 +1696,12 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
             }
             out.flush()
         });
-        let sn_gz = format!("{sn}.gz");
+        let gene_gz = [format!("{sn}.gz"), format!("{sr}.gz")];
         // one file of one genome: tagged, compressed and sent where it goes
         let emit = |g: &gcompress::catalog::GenomeEntry, name: String, data: &mut Vec<u8>, fasta: bool| -> Result<()> {
             // genome FASTA, not the gene files, whose headers deflate's matches shorten. The level
             // is zlib's: this encoder has none
-            let dna = name.ends_with(".fna.gz") && !name.ends_with(sn_gz.as_str()) && !g.raw_mode && a.gzip.is_some() && gcompress::dnagz::suits(data);
+            let dna = name.ends_with(".fna.gz") && !gene_gz.iter().any(|x| name.ends_with(x.as_str())) && !g.raw_mode && a.gzip.is_some() && gcompress::dnagz::suits(data);
             bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
             if a.null {
                 return Ok(());
@@ -1796,7 +1802,7 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
                 emit(g, format!("{}.fna{gz}", g.accession), data, true)?;
             }
             if let Some(mut f) = files {
-                let [sg, sn, sa] = gcompress::genes::file_suffixes(gene_reader.as_ref().map_or(gcompress::genes::PROFILE_PRODIGAL, |r| r.profile()));
+                let [sg, sn, sa, sr] = gcompress::genes::file_suffixes(gene_reader.as_ref().map_or(gcompress::genes::PROFILE_PRODIGAL, |r| r.profile()));
                 if want.gff {
                     emit(g, format!("{}{sg}{gz}", g.accession), &mut f.gff, false)?;
                 }
@@ -1805,6 +1811,9 @@ fn cmd_extract(a: ExtractArgs) -> Result<()> {
                 }
                 if want.faa {
                     emit(g, format!("{}{sa}{gz}", g.accession), &mut f.faa, true)?;
+                }
+                if want.rna {
+                    emit(g, format!("{}{sr}{gz}", g.accession), &mut f.rna, true)?;
                 }
             }
             Ok(())
@@ -2221,7 +2230,7 @@ fn read_genes_arg(set: &str, file: &std::path::Path, profile: &str, scores: bool
     // also in --dry-run, and before the genomes are encoded: a genome listed twice, or one
     // that is not among the genomes
     gcompress::genes::check_gene_rows(&rows, held).with_context(|| format!("--genes {set}: {}", file.display()))?;
-    let files: Vec<(&str, &str)> = rows.iter().flat_map(|r| std::iter::once(&r.gff).chain(r.fna.iter()).chain(r.faa.iter()).map(|f| (r.accession.as_str(), f.as_str()))).collect();
+    let files: Vec<(&str, &str)> = rows.iter().flat_map(|r| std::iter::once(&r.gff).chain(r.fna.iter()).chain(r.faa.iter()).chain(r.rna.iter()).map(|f| (r.accession.as_str(), f.as_str()))).collect();
     info!("Checking that the {} gene files of set {set} can be read.", commas(files.len() as u64));
     gcompress::plan::check_files("Checking gene files", &files).with_context(|| format!("--genes {set}"))?;
     if let Some(s) = cat.and_then(|c| c.gene_sets.iter().find(|s| s.name == set)) {
@@ -2252,13 +2261,16 @@ fn add_genes_from(archive: &std::path::Path, set: &str, file: &std::path::Path, 
     info!("Checking and storing the genes of {} genomes in gene set {set}.", commas(rows.len() as u64));
     let opts = GeneAddOptions { set: set.to_string(), scores, replace, source: file_name(file), profile, skip_refused };
     let write_refused = |r: &[Refused]| -> Result<()> {
-        if let Some(path) = refused_out.filter(|_| !r.is_empty()) {
+        // a list from an earlier run must not stand for this one
+        if let Some(path) = refused_out.filter(|p| !r.is_empty() || p.is_file()) {
             let mut text = String::from(REFUSED_HEADER);
             for x in r {
                 text.push_str(&format!("{}\t{}\n", x.accession, x.reason.replace(['\n', '\t'], " ")));
             }
             std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
-            warn!("Wrote the {} refused genomes to {}.", commas(r.len() as u64), path.display());
+            if !r.is_empty() {
+                warn!("Wrote the {} refused genomes to {}.", commas(r.len() as u64), path.display());
+            }
         }
         Ok(())
     };
@@ -2274,8 +2286,8 @@ fn add_genes_from(archive: &std::path::Path, set: &str, file: &std::path::Path, 
     if !s.refused.is_empty() {
         let first: Vec<&str> = s.refused.iter().take(10).map(|r| r.accession.as_str()).collect();
         warn!("Skipped {} with refused genes: {}{}.", plural(s.refused.len() as u64, "genome", "genomes"), first.join(", "), if s.refused.len() > 10 { ", ..." } else { "" });
-        write_refused(&s.refused)?;
     }
+    write_refused(&s.refused)?;
     report_genes_added(set, &s);
     info!("Archive {:.3} -> {:.3} GB in {:.1} s.", s.old_bytes as f64 / 1e9, s.archive_bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
     Ok(())
@@ -2299,7 +2311,7 @@ fn report_genes_added(set: &str, s: &gcompress::archive::GeneAddSummary) {
         s.blob_bytes as f64 / s.genes.max(1) as f64
     );
     if s.fasta_records > 0 {
-        info!("Rebuilt {} of the {} gene and protein FASTA records given exactly by rule; {} have a stored correction.", commas(s.fasta_records - s.fasta_fixed), commas(s.fasta_records), commas(s.fasta_fixed));
+        info!("Rebuilt {} of the {} gene, protein and transcript FASTA records given exactly by rule; {} have a stored correction.", commas(s.fasta_records - s.fasta_fixed), commas(s.fasta_records), commas(s.fasta_fixed));
     }
     if !s.fasta_mismatched.is_empty() {
         let m = &s.fasta_mismatched;

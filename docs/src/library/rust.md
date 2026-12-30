@@ -121,7 +121,7 @@ let names: Vec<String> = sql.first_column("SELECT accession FROM genomes ORDER B
 ```rust
 use gcompress::genes::Want;
 
-let want = Want { faa: true, ..Want::NONE };            // or Want::ALL: .gff, .fna and .faa
+let want = Want { faa: true, ..Want::NONE };            // or Want::ALL: .gff, .fna and .faa; .rna: transcripts
 let proteins = ar.gene_files("GCF_000005845.2", None, want)?.faa;
 
 for item in ar.stream_gene_files(taxon.clone(), None, want, /* verify: */ false)? {

@@ -10,7 +10,7 @@
 //! df = t.to_pandas()                                      # or t["column"], t.to_polars()
 //! keep = ar.accessions(where="checkm2_completeness >= 95") # SQL, as `--where`
 //! counts = ar.sql("SELECT genus, count(*) FROM genomes GROUP BY genus").to_dict()
-//! faa = ar.gene_file("GCF_000005845.2", "proteins")     # from stored genes: gff, genes, proteins
+//! faa = ar.gene_file("GCF_000005845.2", "proteins")     # from stored genes: gff, genes, proteins, transcripts
 //! ```
 //!
 //! Decoding runs on the module's own thread pool with the interpreter lock released. The pool is
@@ -48,6 +48,7 @@ enum Kind {
     Gff,
     Genes,
     Proteins,
+    Transcripts,
 }
 
 impl Kind {
@@ -56,7 +57,8 @@ impl Kind {
             "gff" => Ok(Kind::Gff),
             "genes" => Ok(Kind::Genes),
             "proteins" => Ok(Kind::Proteins),
-            _ => Err(PyValueError::new_err(format!("kind must be gff, genes or proteins, not {kind:?}"))),
+            "transcripts" => Ok(Kind::Transcripts),
+            _ => Err(PyValueError::new_err(format!("kind must be gff, genes, proteins or transcripts, not {kind:?}"))),
         }
     }
 
@@ -66,6 +68,7 @@ impl Kind {
             Kind::Gff => Want { gff: true, ..none },
             Kind::Genes => Want { fna: true, ..none },
             Kind::Proteins => Want { faa: true, ..none },
+            Kind::Transcripts => Want { rna: true, ..none },
         }
     }
 
@@ -74,6 +77,7 @@ impl Kind {
             Kind::Gff => f.gff,
             Kind::Genes => f.fna,
             Kind::Proteins => f.faa,
+            Kind::Transcripts => f.rna,
         };
         String::from_utf8(text).map_err(|e| PyValueError::new_err(e.to_string()))
     }
@@ -634,8 +638,8 @@ impl Archive {
 
     /// One of a genome's gene files as text, rebuilt from its stored genes and its sequence:
     /// "gff" (the caller's GFF: Prodigal's, or NCBI's for a set of the ncbi profile), "genes"
-    /// (gene FASTA) or "proteins" (protein FASTA). `set` names the gene set when the archive
-    /// has several. With `caller_gc`, each gene's gc_cont is the gene caller's value, as in
+    /// (gene FASTA), "proteins" (protein FASTA) or "transcripts" (the RNAs of the GFF, spliced;
+    /// an error for Prodigal's genes). `set` names the gene set when the archive has several. With `caller_gc`, each gene's gc_cont is the gene caller's value, as in
     /// Prodigal's own files, not the GC of the gene itself; a ValueError for other sets.
     #[pyo3(signature = (accession, kind="proteins", set=None, caller_gc=false))]
     fn gene_file(&self, py: Python<'_>, accession: &str, kind: &str, set: Option<&str>, caller_gc: bool) -> PyResult<String> {

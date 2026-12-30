@@ -766,7 +766,7 @@ fn library_trims_accessions() {
     // genes
     let gff = dir.path().join("g.gff");
     std::fs::write(&gff, "##gff-version 3\nc1\tX\trRNA\t3\t60\t.\t+\t.\tID=r\n").unwrap();
-    let row = |a: &str| GeneRow { accession: a.into(), gff: gff.to_str().unwrap().into(), table: None, fna: None, faa: None };
+    let row = |a: &str| GeneRow { accession: a.into(), gff: gff.to_str().unwrap().into(), table: None, fna: None, faa: None, rna: None };
     let opts = GeneAddOptions { set: "x".into(), profile: gcompress::gff::PROFILE_GFF, ..Default::default() };
     assert!(add_genes(&out, &[row(" GCF_000000001.1"), row(accs[0])], &opts, None).err().unwrap().to_string().contains("twice"));
     assert_eq!(add_genes(&out, &[row(" GCF_000000001.1"), row(accs[1])], &opts, None).unwrap().genomes, 2);
@@ -813,7 +813,7 @@ fn library_order_and_gene_rows() {
     // genes: a genome twice, one that is not built, and genes that are not of the profile
     let gff = dir.path().join("g.gff");
     std::fs::write(&gff, "##gff-version 3\nc1\tX\trRNA\t3\t60\t.\t+\t.\tID=r\n").unwrap();
-    let row = |a: &str| GeneRow { accession: a.into(), gff: gff.to_str().unwrap().into(), table: None, fna: None, faa: None };
+    let row = |a: &str| GeneRow { accession: a.into(), gff: gff.to_str().unwrap().into(), table: None, fna: None, faa: None, rna: None };
     let b = dir.path().join("b.gcz");
     let build = |rows: Vec<GeneRow>, profile: u8| {
         let genes = Some(BuildGenes { rows, options: GeneAddOptions { set: "x".into(), profile, ..Default::default() } });

@@ -721,7 +721,12 @@ fn gff_mutations() {
         let (contigs, g) = genome_with_genes(&mut r);
         let fasta: Vec<u8> = contigs.iter().flat_map(|c| [b">".as_slice(), &c.header, b"\n", &c.seq, b"\n"].concat()).collect();
         let raw = raw_contigs(&fasta);
-        let gff = ncbi_gff(&contigs, &g);
+        let mut gff = ncbi_gff(&contigs, &g);
+        if case % 2 == 1 {
+            // as NCBI publishes it, with the genes' transcripts
+            let text = String::from_utf8(gff).unwrap().replacen("\tRefSeq\tregion\t", "\tRefSeq\ttRNA\t", 1).replacen("gbkey=Src", "gbkey=tRNA;product=t", 1);
+            gff = text.replacen("\n", "\n#!genome-build-accession NCBI_Assembly:GCA_1.1\n", 1).into_bytes();
+        }
         let (parsed, hash) = parse_ncbi(&GeneInput { gff: &gff, ..Default::default() }, &raw).unwrap_or_else(|e| panic!("case {case}: {e:#}"));
         let names = vec![raw.iter().map(|c| c.name.clone()).collect::<Vec<_>>()];
         let blob = encode_blob(&[BlobGenome { index: 3, genes: &parsed, hash }], &names, PROFILE_NCBI).unwrap();
@@ -742,7 +747,7 @@ fn gff_mutations() {
             run(&mut sites, "generic gene blob", &format!("case={case} it={it}"), || {
                 if let Ok(b) = GffBlob::parse(&m) {
                     if let Ok(gg) = b.genome(0, &raw) {
-                        let _ = gg.render(&raw, Want::ALL);
+                        let _ = gg.render(&raw, Want { rna: true, ..Want::ALL });
                     }
                 }
             });

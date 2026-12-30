@@ -108,3 +108,16 @@ fn gene_files_as_a_stream() {
         assert!(some.next().unwrap().is_ok());
     }
 }
+
+/// Gene blobs of the generic profile: version 4, which is no longer written, and version 6. The
+/// files are as given, and their checksums those of the build that stored them.
+#[test]
+fn gff_gene_blobs() {
+    for (name, transcripts) in [("genes_v4", 0), ("genes_v6", 2)] {
+        let ar = std::sync::Arc::new(Archive::open(&data(&format!("{name}.gcz"))).unwrap());
+        let (_, f) = ar.stream_gene_files(vec![0], None, Want { rna: true, ..Want::ALL }, true).unwrap().next().unwrap().unwrap();
+        assert_eq!(String::from_utf8(f.gff).unwrap(), std::fs::read_to_string(data(&format!("{name}.gff"))).unwrap());
+        assert_eq!(f.rna.split(|&b| b == b'\n').filter(|l| l.starts_with(b">")).count(), transcripts, "{name}");
+        assert!(f.fna.starts_with(b">lcl|c1_cds_") && f.faa.starts_with(b">lcl|c1_prot_"), "{name}");
+    }
+}

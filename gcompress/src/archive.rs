@@ -194,7 +194,8 @@ pub fn check_genes_of(data: &[u8], row: &GeneRow, profile: u8, scores: bool) -> 
         let gff = genes::read_text_file(&row.gff)?;
         let fna = row.fna.as_deref().map(genes::read_text_file).transpose()?;
         let faa = row.faa.as_deref().map(genes::read_text_file).transpose()?;
-        let input = genes::GeneInput { gff: &gff, fna: fna.as_deref(), faa: faa.as_deref(), table: row.table };
+        let rna = row.rna.as_deref().map(genes::read_text_file).transpose()?;
+        let input = genes::GeneInput { gff: &gff, fna: fna.as_deref(), faa: faa.as_deref(), rna: rna.as_deref(), table: row.table };
         if crate::gff::is_generic(profile) {
             crate::gff::parse_gff(&input, &crate::gff::raw_contigs(data), profile)?;
         } else {
@@ -3306,15 +3307,16 @@ fn add_genes_in(path: &Path, file: File, mut ar: Archive, tail: Option<Vec<u8>>,
                 let gff = genes::read_text_file(&row.gff)?;
                 let fna = row.fna.as_deref().map(genes::read_text_file).transpose()?;
                 let faa = row.faa.as_deref().map(genes::read_text_file).transpose()?;
+                let rna = row.rna.as_deref().map(genes::read_text_file).transpose()?;
                 let contigs = genes::contigs_of(data);
-                let input = genes::GeneInput { gff: &gff, fna: fna.as_deref(), faa: faa.as_deref(), table: row.table };
+                let input = genes::GeneInput { gff: &gff, fna: fna.as_deref(), faa: faa.as_deref(), rna: rna.as_deref(), table: row.table };
                 if crate::gff::is_generic(opts.profile) {
                     let raw = crate::gff::raw_contigs(data);
                     let (gg, hash) = crate::gff::parse_gff(&input, &raw, opts.profile)?;
                     let n_genes = gg.n_genes() as u32;
                     // the records of the caller's FASTA files (a gene FASTA may hold RNA genes too)
                     let count = |f: &Option<Vec<u8>>| f.as_deref().map_or(0, |f| f.starts_with(b">") as u64 + memchr::memmem::find_iter(f, b"\n>").count() as u64);
-                    let records = count(&fna) + count(&faa);
+                    let records = count(&fna) + count(&faa) + count(&rna);
                     let fixed = gg.fixed_records();
                     let names: Vec<Vec<u8>> = raw.into_iter().map(|c| c.name).collect();
                     if gg.foreign_fasta {
@@ -3596,7 +3598,7 @@ impl<'a> GeneReader<'a> {
         let blob = cell.get_or_init(|| self.load(bi));
         let result = (|| -> Result<genes::Files> {
             let blob = blob.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
-            let files = blob.files(slot as usize, fasta, if verify { genes::Want::ALL } else { want })?;
+            let files = blob.files(slot as usize, fasta, if verify { genes::Want { rna: want.rna, ..genes::Want::ALL } } else { want })?;
             if verify && Some(files.hash()) != blob.entries().get(slot as usize).map(|e| e.2) {
                 bail!("the gene files do not match their checksum");
             }

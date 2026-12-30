@@ -13,7 +13,7 @@ __all__ = ["Archive", "GeneFileIter", "GenomeIter", "Table", "set_threads", "__v
 
 __version__: str
 
-_Kind = Literal["gff", "genes", "proteins"]
+_Kind = Literal["gff", "genes", "proteins", "transcripts"]
 _Value = Union[None, bool, int, float, str, bytes]
 _Region = Union[Tuple[str, str], Tuple[str, str, int, int]]
 

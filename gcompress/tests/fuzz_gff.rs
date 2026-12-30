@@ -210,7 +210,7 @@ fn ncbi_gff(contigs: &[gcompress::genes::Contig], g: &gcompress::genes::GenomeGe
 fn parts4(blob: &[u8]) -> (u8, Vec<(u64, u64, u64, u64, u64)>, Vec<(String, Vec<u8>)>) {
     let mut r = Reader::new(blob);
     assert_eq!(r.fixed(4).unwrap(), b"GCZG");
-    assert_eq!(r.u8().unwrap(), 4);
+    assert_eq!(r.u8().unwrap(), 6);
     let p = r.u8().unwrap();
     let n = r.uvar().unwrap();
     let e = (0..n).map(|_| (r.uvar().unwrap(), r.uvar().unwrap(), r.uvar().unwrap(), r.uvar().unwrap(), r.u64le().unwrap())).collect();
@@ -222,7 +222,7 @@ fn parts4(blob: &[u8]) -> (u8, Vec<(u64, u64, u64, u64, u64)>, Vec<(String, Vec<
 fn blob4(p: u8, e: &[(u64, u64, u64, u64, u64)], cols: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut w = Writer::new();
     w.fixed(b"GCZG");
-    w.u8(4);
+    w.u8(6);
     w.u8(p);
     w.uvar(e.len() as u64);
     for &(a, b, c, d, h) in e {
@@ -254,12 +254,51 @@ fn generic_gene_column_mutations() {
     let mut sites = BTreeMap::new();
     let (mut parsed, mut ok, mut slow) = (0, 0, 0f64);
     let made: Vec<_> = (0..3)
-        .map(|_| {
+        .map(|i| {
             let (c, g) = genome_with_genes(&mut r);
             let fasta: Vec<u8> = c.iter().flat_map(|c| [b">".as_slice(), &c.header, b"\n", &c.seq, b"\n"].concat()).collect();
             let raw = raw_contigs(&fasta);
             let _ = render(&g, &c, Want::ALL);
             let mut gff = ncbi_gff(&c, &g);
+            if i > 0 {
+                // a genome with transcripts, in a file of the kind NCBI publishes
+                let mrna = |l: &str| l.replace("\tgene\t", "\tmRNA\t").replace("ID=gene-", "ID=rna-").replace("gbkey=Gene", "gbkey=mRNA;product=x");
+                // spliced in genome 2: each gene in two exons, listed from its 5' end
+                let two = |l: &str, id: [&str; 2], cds: bool| -> String {
+                    let f: Vec<&str> = l.split('\t').collect();
+                    let (s, e, minus): (u64, u64, bool) = (f[3].parse().unwrap(), f[4].parse().unwrap(), f[6] == "-");
+                    let m = s + (e - s) / 2;
+                    let mut parts = [(s, m), (m + 1, e)];
+                    if minus {
+                        parts.reverse();
+                    }
+                    let phase = (3 - (parts[0].1 - parts[0].0 + 1) % 3) % 3;
+                    let line = |k: usize| {
+                        let ph = if !cds { ".".to_string() } else if k == 0 { "0".into() } else { phase.to_string() };
+                        format!("{}\t{}\t{}\t{}\t{}\t.\t{}\t{ph}\t{}\n", f[0], f[1], if cds { "CDS" } else { "exon" }, parts[k].0, parts[k].1, f[6], id[k])
+                    };
+                    line(0) + &line(1)
+                };
+                let exons = |l: &str| {
+                    let tag = l.split("locus_tag=").nth(1).unwrap().split(';').next().unwrap();
+                    let id = |k| format!("ID=exon-{tag}-{k};Parent=rna-{tag};Dbxref=GeneID:{};locus_tag={tag}", 100 + tag.len());
+                    two(l, [&id(1), &id(2)], false)
+                };
+                let split = |l: &str| {
+                    let a = l.split('\t').nth(8).unwrap().replace("Parent=gene-", "Parent=rna-");
+                    two(l, [&a, &a], true)
+                };
+                let text = String::from_utf8(gff).unwrap().replace("annotwriter\n", "annotwriter\n#!genome-build-accession NCBI_Assembly:GCF_1.1\n");
+                gff = text
+                    .lines()
+                    .map(|l| match (l.contains("\tgene\t"), i > 1 && l.contains("\tCDS\t")) {
+                        (true, _) => format!("{l}\n{}\n{}", mrna(l), if i > 1 { exons(l) } else { String::new() }),
+                        (_, true) => split(l),
+                        _ => format!("{l}\n"),
+                    })
+                    .collect::<String>()
+                    .into_bytes();
+            }
             gff.extend_from_slice(b"##FASTA\n");
             for x in &raw {
                 gff.extend_from_slice(&[b">".as_slice(), &x.name, b"\n"].concat());
@@ -271,13 +310,23 @@ fn generic_gene_column_mutations() {
             let inp = GeneInput { gff: &gff, ..Default::default() };
             let (p, _) = parse_gff(&inp, &raw, PROFILE_GFF).unwrap();
             // the records in another order, and one edited: order and corrections
-            let f = p.render(&raw, Want::ALL).unwrap();
+            let f = p.render(&raw, Want { rna: true, ..Want::ALL }).unwrap();
             let t = String::from_utf8(f.faa).unwrap();
             let mut recs: Vec<String> = t.split('>').skip(1).map(|x| format!(">{x}")).collect();
             recs.reverse();
             recs[1] = recs[1].replacen("K", "W", 1);
             let faa = recs.concat();
-            let (p, h) = parse_gff(&GeneInput { gff: &gff, fna: Some(&f.fna), faa: Some(faa.as_bytes()), table: None }, &raw, PROFILE_GFF).unwrap();
+            // and some transcripts, one edited
+            let t = String::from_utf8(f.rna).unwrap();
+            let mut recs: Vec<String> = t.split('>').skip(1).map(|x| format!(">{x}")).collect();
+            if i > 0 {
+                recs.swap(0, 2);
+                recs.pop();
+                recs[1] = recs[1].replacen("product=x", "product=y", 1);
+            }
+            let rna = recs.concat();
+            let input = GeneInput { gff: &gff, fna: Some(&f.fna), faa: Some(faa.as_bytes()), rna: (i > 0).then_some(rna.as_bytes()), ..Default::default() };
+            let (p, h) = parse_gff(&input, &raw, PROFILE_GFF).unwrap();
             (raw, p, h)
         })
         .collect();
@@ -317,7 +366,7 @@ fn generic_gene_column_mutations() {
                 for w in [&made[slot], &made[(slot + 1) % 3]] {
                     if let Ok(g) = b.genome(slot, &w.0) {
                         let _ = g.fixed_records();
-                        if g.render(&w.0, Want::ALL).is_ok() {
+                        if g.render(&w.0, Want { rna: true, ..Want::ALL }).is_ok() {
                             ok += 1;
                         }
                     }

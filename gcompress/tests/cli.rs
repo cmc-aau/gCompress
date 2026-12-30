@@ -1047,6 +1047,62 @@ fn ncbi_genes_add_extract_and_refusals() {
     assert_eq!(std::fs::read(&archive).unwrap(), before);
 }
 
+/// The genes of a eukaryote: spliced, with a genetic code per CDS and transcripts, from the GFF
+/// alone and with the caller's own files to check against.
+#[test]
+fn transcripts_and_mixed_genetic_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+    let acc = "GCF_000000001.1";
+    // the gene in 3 exons, 1..10, 21..21 and 31..40; the mitochondrial one with a TGA (table 4)
+    let n1 = format!("ATGAAACCCGGTAAGTTCAGCGTAATTCAGTTGGGTTTAA{}", "ACGTTGCA".repeat(60));
+    std::fs::write(p("g.fna"), format!(">n1\n{n1}\n>m1\nATGTGAAAATAA\n")).unwrap();
+    std::fs::write(p("g.tsv"), format!("{acc}\t{}\t{}\n", p("g.fna"), TAXA[0])).unwrap();
+    let feature = |kind: &str, (s, e): (u32, u32), phase: &str, attrs: &str| format!("n1\tRefSeq\t{kind}\t{s}\t{e}\t.\t+\t{phase}\t{attrs}\n");
+    let mut gff = String::from("##gff-version 3\n#!genome-build-accession NCBI_Assembly:GCF_000000001.1\n");
+    gff += &feature("gene", (1, 40), ".", "ID=gene-E1;Dbxref=GeneID:1;gbkey=Gene;locus_tag=E1");
+    gff += &feature("mRNA", (1, 40), ".", "ID=rna-XM_1.1;Parent=gene-E1;Dbxref=GeneID:1;gbkey=mRNA;locus_tag=E1;product=one;transcript_id=XM_1.1");
+    for (i, part) in [(1, 10), (21, 21), (31, 40)].into_iter().enumerate() {
+        gff += &feature("exon", part, ".", &format!("ID=exon-XM_1.1-{i};Parent=rna-XM_1.1;gbkey=mRNA"));
+    }
+    for (part, phase) in [((1, 10), "0"), ((21, 21), "2"), ((31, 40), "1")] {
+        gff += &feature("CDS", part, phase, "ID=cds-XP_1.1;Parent=rna-XM_1.1;Dbxref=GeneID:1;gbkey=CDS;locus_tag=E1;product=one;protein_id=XP_1.1");
+    }
+    gff += "m1\tRefSeq\tCDS\t1\t12\t.\t+\t0\tID=cds-YP_2.1;gbkey=CDS;locus_tag=E2;product=two;protein_id=YP_2.1;transl_table=4\n";
+    std::fs::write(p("g.gff"), &gff).unwrap();
+    let archive = p("a.gcz");
+    ok(&["build", "-g", &p("g.tsv"), "-o", &archive, "-q"]);
+    std::fs::write(p("none.tsv"), format!("{acc}\t{}\n", p("g.gff"))).unwrap();
+    fails(&["genes", "add", &archive, "ncbi", &p("none.tsv"), "--profile", "ncbi", "-q"], "no translation table");
+    std::fs::write(p("one.tsv"), format!("{acc}\t{}\t1\n", p("g.gff"))).unwrap();
+    ok(&["genes", "add", &archive, "ncbi", &p("one.tsv"), "--profile", "ncbi", "-q"]);
+    let names = ["_genomic.gff", "_cds_from_genomic.fna", "_translated_cds.faa", "_rna_from_genomic.fna"];
+    let read = |out: &str| names.map(|n| std::fs::read_to_string(format!("{out}/{acc}{n}")).unwrap());
+    ok(&["extract", &archive, "--all", "--files", "gff,genes,proteins,transcripts", "-O", &p("out"), "--verify", "-q"]);
+    let [g, fna, faa, rna] = read(&p("out"));
+    assert_eq!(g, gff);
+    assert!(fna.contains("[location=join(1..10,21,31..40)] [gbkey=CDS]\nATGAAACCCGCTTGGGTTTAA\n"), "{fna}");
+    assert_eq!(faa.lines().filter(|l| !l.starts_with('>')).collect::<Vec<_>>(), ["MKPAWV", "MWK"]);
+    assert_eq!(rna, ">lcl|n1_mrna_XM_1.1_1 [locus_tag=E1] [db_xref=GeneID:1] [product=one] [transcript_id=XM_1.1] [location=join(1..10,21,31..40)] [gbkey=mRNA]\nATGAAACCCGCTTGGGTTTAA\n");
+    // one kind of file, on stdout and under tags
+    assert_eq!(text_of(&["extract", &archive, "--all", "--files", "transcripts", "-c", "-q"]), rna);
+    assert!(text_of(&["extract", &archive, "--all", "--files", "transcripts", "-c", "--tag-headers", "-q"]).starts_with(&format!(">{acc}|lcl|n1_mrna")));
+    let gz = ok(&["extract", &archive, "--all", "--files", "transcripts", "-c", "--gzip", "6", "-q"]);
+    std::fs::write(p("rna.gz"), gz).unwrap();
+    assert_eq!(gunzip(Path::new(&p("rna.gz"))), rna.as_bytes());
+    // the caller's own transcripts, edited: they come back so, and the checksum is of them too
+    std::fs::write(p("rna.fna"), rna.replace("product=one", "product=another")).unwrap();
+    std::fs::write(p("own.tsv"), format!("{acc}\t{}\t1\t\t\t{}\n", p("g.gff"), p("rna.fna"))).unwrap();
+    ok(&["genes", "add", &archive, "own", &p("own.tsv"), "--profile", "ncbi", "-q"]);
+    ok(&["extract", &archive, "--all", "--set", "own", "--files", "gff,genes,proteins,transcripts", "-O", &p("own"), "--verify", "-q"]);
+    assert_eq!(read(&p("own")), [gff.clone(), fna, faa, rna.replace("product=one", "product=another")]);
+    ok(&["verify", &archive, "-q"]);
+    // a transcript FASTA that is not there is told before anything is read
+    std::fs::write(p("gone.tsv"), format!("{acc}\t{}\t1\t\t\t{}\n", p("g.gff"), p("gone.fna"))).unwrap();
+    fails(&["genes", "add", &archive, "gone", &p("gone.tsv"), "--profile", "ncbi", "-q"], "gone.fna");
+}
+
 /// Second review, B20, B22, B24, B25 and B26: a genome removed before `genes add` is restored,
 /// a failed final rename keeps the finished archive, output errors are reported, `--all` does
 /// not mix with other selectors, and `--where` stays inside its filter.
@@ -1249,6 +1305,10 @@ fn prodigal_genes_add_extract_replace_and_drop() {
     let err = String::from_utf8(gcompress(&["genes", "add", &two, "prodigal", &p("two.tsv"), "--skip-refused", "--refused", &p("refused2.tsv")]).stderr).unwrap();
     assert!(err.contains(&format!("Skipped 1 genome with refused genes: {acc}")), "{err}");
     assert!(std::fs::read_to_string(p("refused2.tsv")).unwrap().contains(acc));
+    // the list of one run does not stand for the next, which refuses nothing
+    std::fs::write(p("good.tsv"), format!("GCF_900000002.1\t{}\n", file("gff"))).unwrap();
+    ok(&["genes", "add", &two, "prodigal", &p("good.tsv"), "--replace", "--refused", &p("refused2.tsv"), "-q"]);
+    assert_eq!(std::fs::read_to_string(p("refused2.tsv")).unwrap(), "accession\treason\n");
     assert_eq!(text_of(&["list", &two, "--columns", "accession,genes", "--no-header"]), format!("{acc}\t\nGCF_900000002.1\t{n_genes}\n"));
     ok(&["verify", &two, "-q"]);
     // replaced from the GFF alone, the set keeps its scores
