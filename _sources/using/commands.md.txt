@@ -170,7 +170,7 @@ gcompress extract [OPTIONS] <ARCHIVE>
 : Decode but discard output (throughput test)
 
 `--files <FILES>`
-: What to write for each genome, comma-separated: genome (its FASTA, \<accession\>.fna; the default), and from its genes gff, genes and proteins (the GFF, gene FASTA and protein FASTA: \<accession\>\_protein.gff, .fna and .faa for Prodigal's genes; \<accession\>\_genomic.gff, \_cds\_from\_genomic.fna and \_translated\_cds.faa for NCBI's) \[default: genome\] \[possible values: genome, gff, genes, proteins\]
+: What to write for each genome, comma-separated: genome (its FASTA, \<accession\>.fna; the default), and from its genes gff, genes and proteins (the GFF, gene FASTA and protein FASTA: \<accession\>\_protein.gff, .fna and .faa for Prodigal's genes; \<accession\>\_genomic.gff, \_cds\_from\_genomic.fna and \_translated\_cds.faa for NCBI's) and transcripts (the RNAs of the GFF, spliced: \<accession\>\_rna\_from\_genomic.fna for NCBI's, .transcripts.fna for other callers'; Prodigal's genes have none) \[default: genome\] \[possible values: genome, gff, genes, proteins, transcripts\]
 
 `--set <SET>`
 : The gene set to write genes from, when the archive has several
@@ -611,7 +611,7 @@ gcompress genes add [OPTIONS] <ARCHIVE> <SET> <GENES>
 : Gene set: lowercase letters, digits and '\_', e.g. prodigal. A new set is created
 
 `<GENES>`
-: Genes table, tab-separated: accession, GFF path, and optionally the translation table and the gene and protein FASTA paths (checked against what gCompress writes, apart from gene GC). Plain, gzip or zstd files
+: Genes table, tab-separated: accession, GFF path, and optionally the translation table and the gene, protein and transcript FASTA paths (checked against what gCompress writes, apart from gene GC). The table is for CDS whose GFF line states none; with the ncbi and gff profiles, a CDS that states one keeps it. Plain, gzip or zstd files
 
 `--gene-scores`
 : Keep Prodigal's scores (decided when the set is created)

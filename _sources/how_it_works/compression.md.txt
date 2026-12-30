@@ -181,6 +181,12 @@ Each field of all genes in a pack is a column, compressed with zstd. Relatives h
 gene takes 0.95 bytes on average for GTDB R232. Before genes are stored, the files are rebuilt from what would be stored and
 compared with the originals.
 
+A GFF file from elsewhere is stored line by line, each attribute as a column of its own, so that it comes back exactly. Only what the
+lines before do not tell is stored: the exons of a gene follow each other, the parts of a coding sequence lie in the exons, and an
+accession stands in the attributes of a dozen lines. Coding sequences
+and transcripts are joined from their parts on the genome when asked for. A record that these rules do not write as in the
+file given is stored as a correction.
+
 ## Further reading
 
 The [design notes](https://github.com/cmc-aau/gCompress/blob/main/docs/DESIGN.md) in the repository record how these choices

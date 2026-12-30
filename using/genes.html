@@ -138,10 +138,13 @@ needs genes. The genes table is tab-separated:</p>
 <td><p>its GFF file: plain, gzip or zstd</p></td>
 </tr>
 <tr class="row-even"><td><p>3</p></td>
-<td><p>optional: the translation table</p></td>
+<td><p>optional: the translation table, for coding sequences whose GFF line states none</p></td>
 </tr>
 <tr class="row-odd"><td><p>4, 5</p></td>
 <td><p>optional: the gene and the protein FASTA files, which are then checked against what gCompress would write</p></td>
+</tr>
+<tr class="row-even"><td><p>6</p></td>
+<td><p>optional: the transcript FASTA file, checked likewise (not for the <code class="docutils literal notranslate"><span class="pre">prodigal</span></code> profile)</p></td>
 </tr>
 </tbody>
 </table>
@@ -173,11 +176,28 @@ added and the genes are not.</p>
 <section id="translation-tables">
 <h3>Translation tables<a class="headerlink" href="#translation-tables" title="Link to this heading"></a></h3>
 <p>Proteins are translated with <a class="reference external" href="https://www.ncbi.nlm.nih.gov/Taxonomy/Utils/wprintgc.cgi">NCBI’s genetic codes</a>, tables 1–6, 9–16
-and 21–33. The table must be stated, by the GFF file as Prodigal does, or by the third column.</p>
+and 21–33. The table must be stated, by the GFF file as Prodigal does, or by the third column; gCompress never assumes one. A
+coding sequence that states its own table keeps it, whatever the third column says. So for a fungus, give table 1 (or 12 or
+26 for the yeasts that use them): NCBI’s GFF files state a table only where it is not 1, as for the genes of mitochondria.</p>
 <p>Prodigal 2.6.3 has three tables wrong: TGA is W in its table 10 (NCBI: C), TAG is a stop in its table 16 (NCBI: L), and its table 24
 reads AGA and AGG as R (NCBI: S and K) and TGA as a stop (NCBI: W). For tables 10 and 16, a GFF file is stored with a warning, and
 Prodigal’s protein file is refused. Its genes of table 24 are refused. GFF files of
 versions before 2.6.3 are stored with a warning, as a few proteins of genes cut off at their start may differ.</p>
+</section>
+<section id="eukaryotes">
+<h3>Eukaryotes<a class="headerlink" href="#eukaryotes" title="Link to this heading"></a></h3>
+<p>Genes with introns, several transcripts of one gene, exons and non-coding RNAs are stored from GFF files of NCBI
+(<code class="docutils literal notranslate"><span class="pre">--profile</span> <span class="pre">ncbi</span></code>) or any other source (<code class="docutils literal notranslate"><span class="pre">--profile</span> <span class="pre">gff</span></code>). The coding sequence is joined from its parts, and so is each transcript from
+its exons. This was tested on all 673 fungal genomes of RefSeq with an annotation (7.0 million coding sequences):</p>
+<ul class="simple">
+<li><p>every GFF file came back byte for byte;</p></li>
+<li><p>every coding sequence and protein sequence was written from the GFF file and the genome alone as in NCBI’s files;</p></li>
+<li><p>with NCBI’s <code class="docutils literal notranslate"><span class="pre">cds_from_genomic</span></code>, <code class="docutils literal notranslate"><span class="pre">translated_cds</span></code> and <code class="docutils literal notranslate"><span class="pre">rna_from_genomic</span></code> files in columns 4 to 6 of the genes table, these came
+back byte for byte too. Without them, 456 of the 673 genomes still give NCBI’s gene and protein files exactly. In the others, 0.08% of
+the headers differ, nearly all in the cross-references of one genome (<em>Schizosaccharomyces pombe</em>), or a few records come in another
+order. Of the transcripts, 0.2% differ or are missing.</p></li>
+</ul>
+<p>They took 21 bytes per gene. Prokaryotic genes from NCBI take 18 for unrelated genomes, and 5 for 200 of <em>E. coli</em>.</p>
 </section>
 </section>
 <section id="extracting-genes">
@@ -186,9 +206,38 @@ versions before 2.6.3 are stored with a warning, as a few proteins of genes cut 
 gcompress<span class="w"> </span>extract<span class="w"> </span>collection.gcz<span class="w"> </span>--genome<span class="w"> </span>GCF_000005845.2<span class="w"> </span>--files<span class="w"> </span>proteins<span class="w"> </span>-c<span class="w"> </span>&gt;<span class="w"> </span>ecoli.faa
 </pre></div>
 </div>
-<p><code class="docutils literal notranslate"><span class="pre">--files</span></code> takes any of <code class="docutils literal notranslate"><span class="pre">genome</span></code>, <code class="docutils literal notranslate"><span class="pre">gff</span></code>, <code class="docutils literal notranslate"><span class="pre">genes</span></code> and <code class="docutils literal notranslate"><span class="pre">proteins</span></code>. For the <code class="docutils literal notranslate"><span class="pre">prodigal</span></code> profile the files are named
+<p><code class="docutils literal notranslate"><span class="pre">--files</span></code> takes any of <code class="docutils literal notranslate"><span class="pre">genome</span></code>, <code class="docutils literal notranslate"><span class="pre">gff</span></code>, <code class="docutils literal notranslate"><span class="pre">genes</span></code>, <code class="docutils literal notranslate"><span class="pre">proteins</span></code> and <code class="docutils literal notranslate"><span class="pre">transcripts</span></code>. For the <code class="docutils literal notranslate"><span class="pre">prodigal</span></code> profile the files are named
 <code class="docutils literal notranslate"><span class="pre">NAME_protein.gff</span></code>, <code class="docutils literal notranslate"><span class="pre">NAME_protein.fna</span></code> and <code class="docutils literal notranslate"><span class="pre">NAME_protein.faa</span></code>, as GTDB names them.</p>
-<p>They are Prodigal’s files byte for byte, with two differences:</p>
+<p>For the other two profiles:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p><code class="docutils literal notranslate"><span class="pre">--files</span></code></p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">ncbi</span></code></p></th>
+<th class="head"><p><code class="docutils literal notranslate"><span class="pre">gff</span></code></p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">gff</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">NAME_genomic.gff</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">NAME.gff</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">genes</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">NAME_cds_from_genomic.fna</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">NAME.ffn</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">proteins</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">NAME_translated_cds.faa</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">NAME.faa</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">transcripts</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">NAME_rna_from_genomic.fna</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">NAME.transcripts.fna</span></code></p></td>
+</tr>
+</tbody>
+</table>
+<p><code class="docutils literal notranslate"><span class="pre">transcripts</span></code> writes the sequence of every mRNA, tRNA, rRNA and other RNA of the GFF file, with its introns removed. Prodigal
+predicts no transcripts, so its gene sets have none.</p>
+<p>The files of the <code class="docutils literal notranslate"><span class="pre">prodigal</span></code> profile are Prodigal’s byte for byte, with two differences:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">gc_cont</span></code> is the GC content of the gene itself, where Prodigal reports that of a neighbouring window.
 <code class="docutils literal notranslate"><span class="pre">--caller-gc</span></code> writes Prodigal’s value.</p></li>

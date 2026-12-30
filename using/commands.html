@@ -234,7 +234,7 @@
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">--null</span></code></dt><dd><p>Decode but discard output (throughput test)</p>
 </dd>
-<dt><code class="docutils literal notranslate"><span class="pre">--files</span> <span class="pre">&lt;FILES&gt;</span></code></dt><dd><p>What to write for each genome, comma-separated: genome (its FASTA, &lt;accession&gt;.fna; the default), and from its genes gff, genes and proteins (the GFF, gene FASTA and protein FASTA: &lt;accession&gt;_protein.gff, .fna and .faa for Prodigal’s genes; &lt;accession&gt;_genomic.gff, _cds_from_genomic.fna and _translated_cds.faa for NCBI’s) [default: genome] [possible values: genome, gff, genes, proteins]</p>
+<dt><code class="docutils literal notranslate"><span class="pre">--files</span> <span class="pre">&lt;FILES&gt;</span></code></dt><dd><p>What to write for each genome, comma-separated: genome (its FASTA, &lt;accession&gt;.fna; the default), and from its genes gff, genes and proteins (the GFF, gene FASTA and protein FASTA: &lt;accession&gt;_protein.gff, .fna and .faa for Prodigal’s genes; &lt;accession&gt;_genomic.gff, _cds_from_genomic.fna and _translated_cds.faa for NCBI’s) and transcripts (the RNAs of the GFF, spliced: &lt;accession&gt;_rna_from_genomic.fna for NCBI’s, .transcripts.fna for other callers’; Prodigal’s genes have none) [default: genome] [possible values: genome, gff, genes, proteins, transcripts]</p>
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">--set</span> <span class="pre">&lt;SET&gt;</span></code></dt><dd><p>The gene set to write genes from, when the archive has several</p>
 </dd>
@@ -592,7 +592,7 @@
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">&lt;SET&gt;</span></code></dt><dd><p>Gene set: lowercase letters, digits and ‘_’, e.g. prodigal. A new set is created</p>
 </dd>
-<dt><code class="docutils literal notranslate"><span class="pre">&lt;GENES&gt;</span></code></dt><dd><p>Genes table, tab-separated: accession, GFF path, and optionally the translation table and the gene and protein FASTA paths (checked against what gCompress writes, apart from gene GC). Plain, gzip or zstd files</p>
+<dt><code class="docutils literal notranslate"><span class="pre">&lt;GENES&gt;</span></code></dt><dd><p>Genes table, tab-separated: accession, GFF path, and optionally the translation table and the gene, protein and transcript FASTA paths (checked against what gCompress writes, apart from gene GC). The table is for CDS whose GFF line states none; with the ncbi and gff profiles, a CDS that states one keeps it. Plain, gzip or zstd files</p>
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">--gene-scores</span></code></dt><dd><p>Keep Prodigal’s scores (decided when the set is created)</p>
 </dd>

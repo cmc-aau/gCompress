@@ -81,7 +81,7 @@ Positions count from 1, and both ends are included. `contigs` decodes no sequenc
 
 ```python
 ar.gene_sets                                                       # ["prodigal"]
-ar.gene_file("GCF_000005845.2", "proteins")                        # str: "gff", "genes" or "proteins"
+ar.gene_file("GCF_000005845.2", "proteins")                        # str: "gff", "genes", "proteins" or "transcripts"
 ar.gene_files(ar.accessions(taxon="g__Escherichia"), "proteins")   # {accession: str}, all in memory
 
 for accession, text in ar.iter_gene_files(kind="proteins", taxon="c__Bacilli"):   # one at a time

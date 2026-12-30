@@ -132,6 +132,9 @@ drop withdrawn genomes. <code class="docutils literal notranslate"><span class="
 <li><p>Tables of per-genome metadata in the archive, selection with <code class="docutils literal notranslate"><span class="pre">--where</span></code>, and SQL queries with <code class="docutils literal notranslate"><span class="pre">sql</span></code>.</p></li>
 <li><p>Genes stored as coordinates, from Prodigal, NCBI, PGAP and other callers. The GFF, gene and protein
 files are written from them on request; <code class="docutils literal notranslate"><span class="pre">--gene-scores</span></code> also keeps Prodigal’s scores.</p></li>
+<li><p>Genes of eukaryotes: <code class="docutils literal notranslate"><span class="pre">--files</span> <span class="pre">transcripts</span></code> (Python: <code class="docutils literal notranslate"><span class="pre">&quot;transcripts&quot;</span></code>) writes the mRNA, tRNA, rRNA and other transcripts of a GFF file, as
+NCBI’s <code class="docutils literal notranslate"><span class="pre">rna_from_genomic.fna</span></code>, and a sixth column of the genes table gives a transcript file to check against. The
+files of the 673 annotated fungal genomes of RefSeq come back byte for byte.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">build</span> <span class="pre">--shared-reference</span> <span class="pre">[BASES]</span></code>: a species larger than one pack gets a reference pack that its other packs copy from,
 so that what its genomes have in common is stored once. For collections with very many genomes of a species: 7,759
 <em>E. coli</em> genomes take 104 MB instead of 176 MB, and one of them takes 1.8 s to read instead of 0.8 s. The plan that
@@ -152,6 +155,12 @@ representatives, and <code class="docutils literal notranslate"><span class="pre
 <section id="changed">
 <h3>Changed<a class="headerlink" href="#changed" title="Link to this heading"></a></h3>
 <ul class="simple">
+<li><p>The translation table given in the genes table is for coding sequences that state none in a GFF file of the <code class="docutils literal notranslate"><span class="pre">ncbi</span></code> and <code class="docutils literal notranslate"><span class="pre">gff</span></code>
+profiles. One that states another, as in mitochondria, keeps it; it used to be refused.</p></li>
+<li><p>The gene and protein files of GFF files published by NCBI follow NCBI’s own: their headers, order and line width.</p></li>
+<li><p>Genes from GFF files other than Prodigal’s take less space: 21 bytes per gene instead of 63 for RefSeq’s fungi, 5 instead of 9 for 200
+<em>E. coli</em> genomes from NCBI, 13 instead of 14 for PGAP. Earlier builds cannot read such genes added by this version; this version reads theirs.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">genes</span> <span class="pre">add</span> <span class="pre">--refused</span> <span class="pre">FILE</span></code> empties a list left by an earlier run if no genome is refused.</p></li>
 <li><p>gCompress is no longer tied to GTDB. What that changes for GTDB’s own files:</p>
 <ul>
 <li><p>Accessions are kept exactly as given. A leading <code class="docutils literal notranslate"><span class="pre">RS_</span></code> or <code class="docutils literal notranslate"><span class="pre">GB_</span></code> is no longer removed, from the genome table or from

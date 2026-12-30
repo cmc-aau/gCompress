@@ -145,8 +145,8 @@ the columns, each compressed with zstd
 ```
 
 A blob holds the genes of the genomes of one pack. [](compression.md#genes) says what is stored of a gene. The version
-depends on where the genes came from: 1, 3 and 5 for Prodigal and its relatives, 2 for files from NCBI, and 4 for any other
-GFF3.
+depends on where the genes came from: 1, 3 and 5 for Prodigal and its relatives, and 6 for other
+GFF3 files. Versions 2 and 4 are earlier forms of the latter, which are still read.
 
 ## Checksums
 
